@@ -47,6 +47,37 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
         log: None,
     };
 
+    // TS `normalizeProcessActionArgs` (index.client.mjs:7399-7408): check the
+    // sendWith list before any read or write. Checked later, a bad list would
+    // fail the call after the new transaction is committed and queued, and a
+    // caller who retried would pay twice.
+    let send_with = normalize_post_txids(&args.send_with)?;
+    if args.is_send_with == send_with.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "isSendWith".to_string(),
+            must_be: "match whether sendWith contains transaction IDs".to_string(),
+        });
+    }
+    if args.is_new_tx {
+        if send_with.len() >= MAX_POST_BEEF_TXIDS {
+            return Err(WalletError::InvalidParameter {
+                parameter: "sendWith".to_string(),
+                must_be: format!(
+                    "at most {} transaction IDs when the new transaction joins the broadcast set",
+                    MAX_POST_BEEF_TXIDS - 1
+                ),
+            });
+        }
+        if let Some(txid) = &args.txid {
+            if send_with.contains(&txid.to_ascii_lowercase()) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "sendWith".to_string(),
+                    must_be: "exclude the new transaction ID that storage appends".to_string(),
+                });
+            }
+        }
+    }
+
     if !args.is_new_tx {
         // A sendWith-only call releases durable noSend requests without
         // creating a new transaction. Immediate (`acceptDelayedBroadcast: false`)
@@ -59,18 +90,8 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
                 must_be: "true for sendWith-only actions (immediate broadcast of sendWith-only batches is not yet supported)".to_string(),
             });
         }
-        r.send_with_results = Some(schedule_send_with(storage, &args.send_with).await?);
+        r.send_with_results = Some(schedule_send_with(storage, &send_with).await?);
         return Ok(r);
-    }
-
-    if args.send_with.len() >= MAX_POST_BEEF_TXIDS {
-        return Err(WalletError::InvalidParameter {
-            parameter: "sendWith".to_string(),
-            must_be: format!(
-                "at most {} transaction IDs when the new transaction joins the broadcast set",
-                MAX_POST_BEEF_TXIDS - 1
-            ),
-        });
     }
 
     let reference = args
@@ -213,7 +234,7 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     // a standalone noSend action. The delayed path is deliberately durable:
     // queued requests become `unsent` and TaskSendWaiting owns retries after
     // this function returns or the process restarts.
-    let mut txids_to_schedule = args.send_with.clone();
+    let mut txids_to_schedule = send_with.clone();
     if !(args.is_no_send && !args.is_send_with) {
         txids_to_schedule.push(txid.clone());
     }
@@ -221,7 +242,7 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     // the initial status selection above. Run the batch classifier only when
     // sendWith was explicitly requested, so ordinary delayed actions retain
     // their established result contract.
-    if !args.send_with.is_empty() {
+    if !send_with.is_empty() {
         r.send_with_results = Some(schedule_send_with(storage, &txids_to_schedule).await?);
     }
 
@@ -248,7 +269,7 @@ struct ReqDetail {
 ///
 /// Rejects batches over `MAX_POST_BEEF_TXIDS`, non-64-hex txids, and duplicate txids
 /// with `WalletError::InvalidParameter`.
-fn normalize_post_txids(txids: &[String]) -> WalletResult<Vec<String>> {
+pub(crate) fn normalize_post_txids(txids: &[String]) -> WalletResult<Vec<String>> {
     if txids.len() > MAX_POST_BEEF_TXIDS {
         return Err(WalletError::InvalidParameter {
             parameter: "sendWith".to_string(),
@@ -277,15 +298,18 @@ fn normalize_post_txids(txids: &[String]) -> WalletResult<Vec<String>> {
 }
 
 /// Parse `notify.transactionIds` from a `ProvenTxReq`'s JSON `notify` field.
-fn extract_notify_transaction_ids(notify: &str) -> Vec<i64> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(notify) else {
-        return vec![];
-    };
-    value
-        .get("transactionIds")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
-        .unwrap_or_default()
+///
+/// Returns `None` when `notify` is not JSON. TS `JSON.parse` throws there,
+/// which fails that txid, so `schedule_send_with` classifies it as `Error`.
+fn extract_notify_transaction_ids(notify: &str) -> Option<Vec<i64>> {
+    let value = serde_json::from_str::<serde_json::Value>(notify).ok()?;
+    Some(
+        value
+            .get("transactionIds")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+            .unwrap_or_default(),
+    )
 }
 
 /// Classify all txids in a `sendWith` batch and durably schedule them all-or-nothing
@@ -295,8 +319,8 @@ fn extract_notify_transaction_ids(notify: &str) -> Vec<i64> {
 /// 1. Normalizes txids and rejects duplicates / malformed entries with `InvalidParameter`
 ///    (TS `normalizePostTxids`).
 /// 2. Classifies every txid **before any write** (checking `ProvenTx` first, then
-///    `ProvenTxReq` status plus non-empty `raw_tx`, per TS
-///    `getReqDetailsForDelayedShare` and `classifyReqStatus`; unlike TS, Rust
+///    `ProvenTxReq` status plus non-empty `raw_tx` and a `notify` that parses as
+///    JSON, per TS `getReqDetailsForDelayedShare` and `classifyReqStatus`; unlike TS, Rust
 ///    `storage_create_action` does not persist merged `input_beef` on wallet-funded
 ///    transactions and `attempt_to_post_reqs_to_network` rebuilds BEEF on demand
 ///    from storage, so `input_beef` may legitimately be `None`).
@@ -306,6 +330,13 @@ fn extract_notify_transaction_ids(notify: &str) -> Vec<i64> {
 /// 4. Otherwise, atomically updates all ready `ProvenTxReq` rows to `Unsent` (with a
 ///    shared batch ID when `txids.len() > 1`) and updates the transactions listed in
 ///    their `notify.transactionIds` to `Sending`.
+///
+/// A storage error while looking up any txid aborts the whole call and rolls back,
+/// with no `sendWithResults`. TS instead fails only that txid and returns per-txid
+/// results. Both refuse the batch; only the error's shape differs.
+///
+/// `storage_process_action` has already normalized the list, so on the new-tx path
+/// the normalization here cannot fail after the new transaction is committed.
 ///
 /// Immediate (`acceptDelayedBroadcast: false`) broadcast on the `!is_new_tx` path is
 /// not supported here and is refused with `InvalidParameter` in `storage_process_action`.
@@ -375,7 +406,9 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
                     // as `None` for wallet-funded actions without external caller inputs, and
                     // `monitor::helpers::attempt_to_post_reqs_to_network` rebuilds BEEF on demand
                     // from storage. Only `raw_tx` is required here.
-                    if !req.raw_tx.is_empty() {
+                    if !req.raw_tx.is_empty()
+                        && extract_notify_transaction_ids(&req.notify).is_some()
+                    {
                         ReqDetailStatus::ReadyToSend(Box::new(req))
                     } else {
                         ReqDetailStatus::Error
@@ -442,7 +475,7 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
                 Some(&trx),
             )
             .await?;
-        transaction_ids.extend(extract_notify_transaction_ids(&req.notify));
+        transaction_ids.extend(extract_notify_transaction_ids(&req.notify).unwrap_or_default());
     }
 
     for transaction_id in transaction_ids {
@@ -622,6 +655,63 @@ mod tests {
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].txid, Some(fake_txid));
         assert_eq!(txs[0].status, TransactionStatus::Unprocessed);
+    }
+
+    /// A bad sendWith on a new transaction is refused before anything is
+    /// written. Refused after the commit, the transaction would be queued for
+    /// broadcast while the caller saw a failure, and a retry would pay twice.
+    #[tokio::test]
+    async fn test_bad_send_with_on_a_new_tx_writes_nothing() {
+        let (storage, user_id, tx_id, reference) = setup_test_storage().await;
+        let new_txid = "cd".repeat(32);
+        let held = "aa".repeat(32);
+
+        let args = StorageProcessActionArgs {
+            is_new_tx: true,
+            is_send_with: true,
+            is_no_send: false,
+            is_delayed: true,
+            reference: Some(reference),
+            txid: Some(new_txid.clone()),
+            raw_tx: Some(vec![0x01, 0x00, 0x00, 0x00, 0x00]),
+            send_with: vec![held.clone(), held],
+        };
+        let err = storage_process_action(&storage, user_id, &args, None)
+            .await
+            .expect_err("a duplicate sendWith txid is refused");
+        assert!(
+            matches!(err, WalletError::InvalidParameter { .. }),
+            "{err:?}"
+        );
+
+        let reqs = storage
+            .find_proven_tx_reqs(
+                &FindProvenTxReqsArgs {
+                    partial: ProvenTxReqPartial {
+                        txid: Some(new_txid),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("find reqs");
+        assert!(reqs.is_empty(), "no req may be committed for the new tx");
+        let txs = storage
+            .find_transactions(
+                &FindTransactionsArgs {
+                    partial: TransactionPartial {
+                        transaction_id: Some(tx_id),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("find txs");
+        assert_eq!(txs[0].status, TransactionStatus::Unsigned);
     }
 
     #[tokio::test]

@@ -793,6 +793,31 @@ fn linkage_unsupported_under_delegation(method: &str) -> SdkWalletError {
 // Error conversion: crate::error::WalletError -> bsv::wallet::error::WalletError
 // ---------------------------------------------------------------------------
 
+/// Check a caller's `sendWith` before anything is signed or stored (TS
+/// `validateSendWith` and the new-transaction limit, validationHelpers.js
+/// 69-75, 574-576 and 636-638). Storage repeats the check, but by then the
+/// signer has dropped a signAction's pending entry, which cannot be rebuilt.
+fn validate_send_with(
+    send_with: Option<&[String]>,
+    joins_broadcast_set: bool,
+) -> Result<(), SdkWalletError> {
+    let Some(txids) = send_with else {
+        return Ok(());
+    };
+    if joins_broadcast_set && txids.len() >= crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS {
+        return Err(to_sdk_error(WalletError::InvalidParameter {
+            parameter: "sendWith".to_string(),
+            must_be: format!(
+                "at most {} transaction IDs when the new transaction joins the broadcast set",
+                crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS - 1
+            ),
+        }));
+    }
+    crate::storage::methods::process_action::normalize_post_txids(txids)
+        .map(|_| ())
+        .map_err(to_sdk_error)
+}
+
 fn to_sdk_error(e: WalletError) -> SdkWalletError {
     match e {
         WalletError::InvalidParameter { parameter, must_be } => {
@@ -1673,20 +1698,7 @@ impl ContextualWallet for Wallet {
             outputs_slice,
             Some(&options),
         );
-        if flags.is_new_tx
-            && options
-                .send_with
-                .as_deref()
-                .is_some_and(|v| v.len() >= crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS)
-        {
-            return Err(to_sdk_error(WalletError::InvalidParameter {
-                parameter: "sendWith".to_string(),
-                must_be: format!(
-                    "at most {} transaction IDs when the new transaction joins the broadcast set",
-                    crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS - 1
-                ),
-            }));
-        }
+        validate_send_with(options.send_with.as_deref(), flags.is_new_tx)?;
         let no_send = *options.no_send;
         let accept_delayed = *options.accept_delayed_broadcast;
 
@@ -1830,6 +1842,11 @@ impl ContextualWallet for Wallet {
                 ));
             }
         }
+        // A signed transaction always joins the broadcast set (TS 636-638).
+        validate_send_with(
+            args.options.as_ref().and_then(|o| o.send_with.as_deref()),
+            true,
+        )?;
 
         // `args.reference` is the RAW bytes the wire's Base64String decoded to
         // (SDK `bytes_as_base64`), while createAction stored the base64 TEXT as
