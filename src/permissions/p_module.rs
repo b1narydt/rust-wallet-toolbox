@@ -4,6 +4,10 @@
 //! matching the TypeScript `@bsv/wallet-toolbox-client` (2.15.1) BRC-98/99/111
 //! permission module contract, plus [`with_brc205_capabilities`] for BRC-205
 //! `getVersion` capability attributes.
+//!
+//! Note: Rust has no built-in `brc177-nosend` module, so `getVersion` omits
+//! `brc177-nosend=2` compared to the TypeScript `WalletPermissionsManager`
+//! unless a caller registers such a module.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -324,7 +328,7 @@ fn cmp_utf16(a: &str, b: &str) -> Ordering {
 /// UTF-16 code-unit order so the result is deterministic. Attributes already
 /// present in `version` are kept and their keys are not repeated; invalid keys
 /// or values, or entries that would exceed BRC-205 limits (64-byte key,
-/// 256-byte value, 24 attributes, 2048 bytes total), are omitted. When nothing
+/// 256-byte value, 24 attributes, 2048 UTF-16 code units total), are omitted. When nothing
 /// is added, `version` is returned unchanged.
 pub fn with_brc205_capabilities(
     version: &str,
@@ -368,14 +372,19 @@ pub fn with_brc205_capabilities(
                 continue;
             }
             let attribute = format!("{key}={value}");
+            let base_len = base.encode_utf16().count();
+            let attr_len = attribute.encode_utf16().count();
             let candidate_len = if attributes.is_empty() {
-                base.len() + 2 + attribute.len() + 1
+                base_len + 2 + attr_len + 1
             } else {
-                base.len()
+                base_len
                     + 2
-                    + attributes.iter().map(String::len).sum::<usize>()
+                    + attributes
+                        .iter()
+                        .map(|a| a.encode_utf16().count())
+                        .sum::<usize>()
                     + 2 * attributes.len()
-                    + attribute.len()
+                    + attr_len
                     + 1
             };
             if candidate_len > BRC205_MAX_BYTES {

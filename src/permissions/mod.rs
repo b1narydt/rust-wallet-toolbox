@@ -3,6 +3,14 @@
 //! Provides the `WalletPermissionsManager` which wraps an inner
 //! `WalletInterface` implementation and intercepts calls to enforce
 //! permission checks based on originator identity.
+//!
+//! ## Known difference from TypeScript `getVersion`
+//!
+//! Unlike `@bsv/wallet-toolbox-client`, which installs a built-in
+//! `brc177-nosend` permission module (advertising `brc177-nosend=2` in
+//! `getVersion`), Rust installs no built-in `brc177-nosend` module. Unless a
+//! caller registers one explicitly, `get_version` output will differ from
+//! TypeScript by the absence of that attribute.
 
 /// BRC-114 action time label parsing utilities.
 pub mod brc114;
@@ -253,6 +261,7 @@ impl WalletPermissionsManager {
         let next = PermissionsModuleNext::from_slot(scheme_id.to_string(), Arc::clone(&next_slot));
 
         if let Some(handled) = module.handle_request(&request, next).await? {
+            let _ = next_slot.lock().unwrap().take();
             return Ok(handled);
         }
 
@@ -1054,14 +1063,32 @@ impl WalletInterface for WalletPermissionsManager {
                 return Err(e);
             }
 
-            if let Ok(beef) = Beef::from_binary(&mut Cursor::new(&signable.tx)) {
-                if let Ok(transaction) = beef.into_transaction() {
+            let parsed_tx = Beef::from_binary(&mut Cursor::new(&signable.tx))
+                .map_err(|e| {
+                    bsv::wallet::error::WalletError::Internal(format!(
+                        "Failed to parse signableTransaction BEEF: {e}"
+                    ))
+                })
+                .and_then(|beef| {
+                    beef.into_transaction().map_err(|e| {
+                        bsv::wallet::error::WalletError::Internal(format!(
+                            "Failed to extract transaction from signableTransaction BEEF: {e}"
+                        ))
+                    })
+                });
+            match parsed_tx {
+                Ok(transaction) => {
                     self.pending_actions
                         .lock()
                         .unwrap()
                         .templates
                         .insert(reference.clone(), transaction);
                 }
+                Err(err) if !p_modules.is_empty() => {
+                    self.block_and_abort_action(&reference).await;
+                    return Err(err);
+                }
+                Err(_) => {}
             }
 
             if !p_modules.is_empty() && !is_sign_action {
