@@ -31,13 +31,15 @@ mod tests_parity;
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use indexmap::IndexMap;
 
 use bsv::transaction::beef::Beef;
+use bsv::transaction::Transaction;
 
 use bsv::wallet::interfaces::{
     AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AuthenticatedResult, Certificate,
@@ -46,16 +48,21 @@ use bsv::wallet::interfaces::{
     DiscoverByIdentityKeyArgs, DiscoverCertificatesResult, EncryptArgs, EncryptResult,
     GetHeaderArgs, GetHeaderResult, GetHeightResult, GetNetworkResult, GetPublicKeyArgs,
     GetPublicKeyResult, GetVersionResult, InternalizeActionArgs, InternalizeActionResult,
-    ListActionsArgs, ListActionsResult, ListCertificatesArgs, ListCertificatesResult,
-    ListOutputsArgs, ListOutputsResult, ProveCertificateArgs, ProveCertificateResult,
-    RelinquishCertificateArgs, RelinquishCertificateResult, RelinquishOutputArgs,
-    RelinquishOutputResult, RevealCounterpartyKeyLinkageArgs, RevealCounterpartyKeyLinkageResult,
-    RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SignActionArgs, SignActionResult,
-    VerifyHmacArgs, VerifyHmacResult, VerifySignatureArgs, VerifySignatureResult, WalletInterface,
+    InternalizeOutput, ListActionsArgs, ListActionsResult, ListCertificatesArgs,
+    ListCertificatesResult, ListOutputsArgs, ListOutputsResult, ProveCertificateArgs,
+    ProveCertificateResult, RelinquishCertificateArgs, RelinquishCertificateResult,
+    RelinquishOutputArgs, RelinquishOutputResult, RevealCounterpartyKeyLinkageArgs,
+    RevealCounterpartyKeyLinkageResult, RevealSpecificKeyLinkageArgs,
+    RevealSpecificKeyLinkageResult, SignActionArgs, SignActionResult, VerifyHmacArgs,
+    VerifyHmacResult, VerifySignatureArgs, VerifySignatureResult, WalletInterface,
 };
 
 use config::PermissionsManagerConfig;
-use p_module::PermissionsModule;
+pub use p_module::{
+    with_brc205_capabilities, PermissionsModule, PermissionsModuleAction, PermissionsModuleArgs,
+    PermissionsModuleNext, PermissionsModuleRequest, PermissionsModuleResponseContext,
+    PermissionsModuleResult,
+};
 use types::{
     GroupedPermissions, PermissionRequest, PermissionResponse, PermissionToken, PermissionType,
 };
@@ -69,6 +76,13 @@ use types::{
 /// Intercepts calls from external applications (identified by originators),
 /// checks if the request is allowed, and proxies the actual call to the
 /// underlying wallet. The admin originator bypasses all permission checks.
+struct PendingActionModules {
+    modules: Vec<Arc<dyn PermissionsModule>>,
+    transaction: Transaction,
+    no_send: bool,
+    create_args: Option<CreateActionArgs>,
+}
+
 pub struct WalletPermissionsManager {
     /// The wrapped inner wallet.
     inner: Arc<dyn WalletInterface + Send + Sync>,
@@ -78,6 +92,8 @@ pub struct WalletPermissionsManager {
     config: PermissionsManagerConfig,
     /// Registered P-Module handlers, keyed by scheme ID.
     permission_modules: HashMap<String, Arc<dyn PermissionsModule>>,
+    /// Pending `createAction` P-module state keyed by `signableTransaction.reference`.
+    pending_action_modules: Mutex<HashMap<Vec<u8>, PendingActionModules>>,
     /// Optional async callbacks for permission request events.
     callbacks: Option<Arc<dyn callbacks::PermissionCallbacks>>,
     /// Permission cache for manifest entries, recent grants, and deduplication.
@@ -104,6 +120,7 @@ impl WalletPermissionsManager {
             },
             config,
             permission_modules: HashMap::new(),
+            pending_action_modules: Mutex::new(HashMap::new()),
             callbacks: None,
             cache: cache::PermissionCache::new(),
         }
@@ -126,8 +143,131 @@ impl WalletPermissionsManager {
     }
 
     /// Check if a P-Module is registered for the given scheme ID.
-    pub(crate) fn has_permission_module(&self, scheme_id: &str) -> bool {
+    pub fn has_permission_module(&self, scheme_id: &str) -> bool {
         self.permission_modules.contains_key(scheme_id)
+    }
+
+    /// Look up and record a P-module by `scheme_id`, returning an error if unregistered.
+    fn add_p_module_by_scheme(
+        &self,
+        scheme_id: &str,
+        kind: &str,
+        out: &mut IndexMap<String, Arc<dyn PermissionsModule>>,
+    ) -> Result<(), bsv::wallet::error::WalletError> {
+        if out.contains_key(scheme_id) {
+            return Ok(());
+        }
+        let module = self
+            .permission_modules
+            .get(scheme_id)
+            .cloned()
+            .ok_or_else(|| {
+                bsv::wallet::error::WalletError::InvalidParameter(format!(
+                    "Unsupported P-{kind} scheme: p {scheme_id}"
+                ))
+            })?;
+        out.insert(scheme_id.to_string(), module);
+        Ok(())
+    }
+
+    /// Splits labels into non-P labels and registers any P-modules referenced by
+    /// BRC-111 P-labels (`p <moduleId> <payload>`).
+    fn split_labels_by_permission_module(
+        &self,
+        labels: Option<&[String]>,
+        out: &mut IndexMap<String, Arc<dyn PermissionsModule>>,
+    ) -> Result<Vec<String>, bsv::wallet::error::WalletError> {
+        let mut non_p_labels = Vec::new();
+        let Some(labels) = labels else {
+            return Ok(non_p_labels);
+        };
+        for label in labels {
+            if let Some(remainder) = label.strip_prefix("p ") {
+                let Some(sep) = remainder.find(' ') else {
+                    return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                        "Invalid P-label format: {label}"
+                    )));
+                };
+                if sep == 0 || sep == remainder.len() - 1 || remainder.as_bytes()[sep + 1] == b' ' {
+                    return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                        "Invalid P-label format: {label}"
+                    )));
+                }
+                let scheme_id = &remainder[..sep];
+                self.add_p_module_by_scheme(scheme_id, "label", out)?;
+            } else {
+                non_p_labels.push(label.clone());
+            }
+        }
+        Ok(non_p_labels)
+    }
+
+    /// Delegates a single-scheme P-protocol or P-basket request to its registered
+    /// [`PermissionsModule`], following TypeScript `delegateToPModuleIfNeeded`.
+    ///
+    /// When the module handles the request via [`PermissionsModule::handle_request`],
+    /// `on_request` and `on_response` are not invoked. Otherwise the manager runs
+    /// `on_request` -> `underlying_call` -> `on_response`.
+    async fn delegate_to_p_module<F, Fut>(
+        &self,
+        basket_or_protocol_name: &str,
+        method: &str,
+        args: PermissionsModuleArgs,
+        originator: &str,
+        underlying_call: F,
+    ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError>
+    where
+        F: FnOnce(PermissionsModuleArgs) -> Fut + Send + 'static,
+        Fut: std::future::Future<
+                Output = Result<PermissionsModuleResult, bsv::wallet::error::WalletError>,
+            > + Send
+            + 'static,
+    {
+        let scheme_id = p_module::extract_p_scheme(basket_or_protocol_name);
+        let module = self
+            .permission_modules
+            .get(scheme_id)
+            .cloned()
+            .ok_or_else(|| {
+                bsv::wallet::error::WalletError::InvalidParameter(format!(
+                    "Unsupported P-module scheme: p {scheme_id}"
+                ))
+            })?;
+
+        let request = PermissionsModuleRequest {
+            method: method.to_string(),
+            args,
+            originator: originator.to_string(),
+            action: None,
+        };
+
+        let next_slot: Arc<Mutex<Option<p_module::NextFn>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |a| {
+                Box::pin(underlying_call(a))
+            }))));
+        let next = PermissionsModuleNext::from_slot(scheme_id.to_string(), Arc::clone(&next_slot));
+
+        if let Some(handled) = module.handle_request(&request, next).await? {
+            return Ok(handled);
+        }
+
+        let transformed_args = module.on_request(request).await?;
+        let call = next_slot.lock().unwrap().take().ok_or_else(|| {
+            bsv::wallet::error::WalletError::Internal(format!(
+                "P-module p {scheme_id} invoked next and returned None from handle_request"
+            ))
+        })?;
+        let raw_result = call(transformed_args).await?;
+        module
+            .on_response(
+                raw_result,
+                PermissionsModuleResponseContext {
+                    method: method.to_string(),
+                    originator: originator.to_string(),
+                    action: None,
+                },
+            )
+            .await
     }
 
     /// Get a reference to the configuration.
@@ -476,15 +616,19 @@ impl WalletInterface for WalletPermissionsManager {
         &self,
         originator: Option<&str>,
     ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
-        self.inner.get_version(originator).await
+        let mut result = self.inner.get_version(originator).await?;
+        result.version =
+            p_module::with_brc205_capabilities(&result.version, &self.permission_modules);
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
     // Action methods
     // -----------------------------------------------------------------------
 
-    /// Checks spending authorization and basket access before delegating.
-    /// If `config.encrypt_wallet_metadata` is true, encrypts the description.
+    /// Checks basket/label permissions, routes P-baskets and P-labels through
+    /// registered permission modules, checks spending authorization, and encrypts
+    /// metadata if configured.
     async fn create_action(
         &self,
         mut args: CreateActionArgs,
@@ -492,26 +636,43 @@ impl WalletInterface for WalletPermissionsManager {
     ) -> Result<CreateActionResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
 
-        // Check basket access for each output that has a basket
+        // Collect P-modules referenced by P-baskets and P-labels (matches TS createAction).
+        let mut p_modules_by_scheme: IndexMap<String, Arc<dyn PermissionsModule>> = IndexMap::new();
+        let mut non_p_baskets: Vec<String> = Vec::new();
         for output in args.outputs.as_deref().unwrap_or(&[]) {
             if let Some(ref basket) = output.basket {
-                ensure::ensure_basket_access(self, o, basket, "insertion").await?;
+                if basket.starts_with("p ") {
+                    let scheme_id = p_module::extract_p_scheme(basket);
+                    self.add_p_module_by_scheme(scheme_id, "basket", &mut p_modules_by_scheme)?;
+                } else {
+                    non_p_baskets.push(basket.clone());
+                }
             }
         }
+        let non_p_labels = self
+            .split_labels_by_permission_module(args.labels.as_deref(), &mut p_modules_by_scheme)?;
 
-        // Check spending authorization if there are outputs with satoshis
+        // Authorize non-P baskets and non-P labels.
+        for basket in &non_p_baskets {
+            ensure::ensure_basket_access(self, o, basket, "insertion").await?;
+        }
+        if !non_p_labels.is_empty() {
+            ensure::ensure_label_access(self, o, &non_p_labels, "apply").await?;
+        }
+
+        // Check spending authorization if there are outputs with satoshis.
         let total_output_sats: u64 = args
             .outputs
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .map(|o| o.satoshis)
+            .map(|out| out.satoshis)
             .sum();
         if total_output_sats > 0 {
             ensure::ensure_spending_authorization(self, o, total_output_sats).await?;
         }
 
-        // Encrypt metadata if configured
+        // Encrypt description and non-P-basket custom instructions if configured.
         if self.config.encrypt_wallet_metadata {
             args.description = metadata::encrypt_action_metadata(
                 self.inner.as_ref(),
@@ -519,12 +680,31 @@ impl WalletInterface for WalletPermissionsManager {
                 &self.admin_originator,
             )
             .await?;
+            if let Some(outputs) = args.outputs.as_mut() {
+                for output in outputs.iter_mut() {
+                    let is_p_basket = output
+                        .basket
+                        .as_deref()
+                        .is_some_and(|b| b.starts_with("p "));
+                    if !is_p_basket {
+                        if let Some(ref ci) = output.custom_instructions {
+                            output.custom_instructions = Some(
+                                metadata::encrypt_action_metadata(
+                                    self.inner.as_ref(),
+                                    ci,
+                                    &self.admin_originator,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Stamp the action with admin originator + month labels so
         // `query_spent_since` can accumulate this originator's monthly spend and
-        // enforce the DSAP cap (matches TS createAction). Without these, the
-        // monthly spend query finds nothing and limits never accumulate.
+        // enforce the DSAP cap (matches TS createAction).
         let labels = args.labels.get_or_insert_with(Vec::new);
         labels.push(format!("admin originator {o}"));
         labels.push(format!(
@@ -532,71 +712,259 @@ impl WalletInterface for WalletPermissionsManager {
             token_crud::current_month_year_utc()
         ));
 
-        // Capture the caller-requested (locking script, satoshis) pairs before
-        // `args` is consumed. Metadata encryption above only rewrites description
-        // fields, never the locking scripts or amounts, so these are the values
-        // the caller actually asked to pay.
-        let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = args
-            .outputs
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|out| (out.locking_script.clone(), out.satoshis))
-            .collect();
+        let no_send = args.options.as_ref().is_some_and(|opts| *opts.no_send);
+        let p_modules: Vec<Arc<dyn PermissionsModule>> =
+            p_modules_by_scheme.into_values().collect();
 
-        let result = self.inner.create_action(args, originator).await?;
+        let (result, module_args) = if !p_modules.is_empty() {
+            let mut transformed = args;
+            for module in &p_modules {
+                match module
+                    .on_request(PermissionsModuleRequest {
+                        method: "createAction".to_string(),
+                        args: PermissionsModuleArgs::CreateAction(transformed),
+                        originator: o.to_string(),
+                        action: None,
+                    })
+                    .await?
+                {
+                    PermissionsModuleArgs::CreateAction(next_args) => transformed = next_args,
+                    other => {
+                        return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                            "P-module returned {} args for createAction",
+                            other.method()
+                        )));
+                    }
+                }
+            }
+            let module_args = transformed.clone();
 
-        // SECURITY (GHSA-36f9-7rg5-cpf8) defense-in-depth: confirm every
-        // caller-requested output actually appears in the signable transaction
-        // the inner wallet produced before we authorize or sign it. The locking
-        // scripts in that transaction originate from storage; a malicious or
-        // compromised remote storage provider could substitute a recipient
-        // script, which would then be signed and broadcast while the caller/UI
-        // still shows the requested recipient. The signer
-        // (`verify_requested_outputs_unchanged`) rejects this at the source; this
-        // is an independent check at the permissions layer, mirroring the TS
-        // `WalletPermissionsManager.verifyRequestedOutputsPresent`.
-        if let Some(signable) = result.signable_transaction.as_ref() {
-            if let Err(e) = verify_requested_outputs_present(&signable.tx, &requested_outputs) {
-                // Mirror TS: abort the pending action before surfacing the error
-                // so storage does not retain a spendable, tampered transaction.
-                // Abort is best-effort — the verification error is the meaningful
-                // one to return regardless of whether the abort itself succeeds.
-                let _ = self
-                    .inner
-                    .abort_action(
-                        AbortActionArgs {
-                            reference: signable.reference.clone(),
+            // Encrypt P-basket custom instructions as the permission modules left them.
+            if self.config.encrypt_wallet_metadata {
+                if let Some(outputs) = transformed.outputs.as_mut() {
+                    for output in outputs.iter_mut() {
+                        let is_p_basket = output
+                            .basket
+                            .as_deref()
+                            .is_some_and(|b| b.starts_with("p "));
+                        if is_p_basket {
+                            if let Some(ref ci) = output.custom_instructions {
+                                output.custom_instructions = Some(
+                                    metadata::encrypt_action_metadata(
+                                        self.inner.as_ref(),
+                                        ci,
+                                        &self.admin_originator,
+                                    )
+                                    .await?,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = transformed
+                .outputs
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|out| (out.locking_script.clone(), out.satoshis))
+                .collect();
+
+            let mut create_result = self.inner.create_action(transformed, originator).await?;
+
+            for module in p_modules.iter().rev() {
+                match module
+                    .on_response(
+                        PermissionsModuleResult::CreateAction(create_result),
+                        PermissionsModuleResponseContext {
+                            method: "createAction".to_string(),
+                            originator: o.to_string(),
+                            action: None,
                         },
-                        originator,
                     )
-                    .await;
-                return Err(e);
+                    .await?
+                {
+                    PermissionsModuleResult::CreateAction(next_res) => create_result = next_res,
+                    _ => {
+                        return Err(bsv::wallet::error::WalletError::Internal(
+                            "P-module returned mismatched result type for createAction".into(),
+                        ));
+                    }
+                }
+            }
+
+            if let Some(signable) = create_result.signable_transaction.as_ref() {
+                if let Err(e) = verify_requested_outputs_present(&signable.tx, &requested_outputs) {
+                    let _ = self
+                        .inner
+                        .abort_action(
+                            AbortActionArgs {
+                                reference: signable.reference.clone(),
+                            },
+                            originator,
+                        )
+                        .await;
+                    return Err(e);
+                }
+            }
+
+            (create_result, Some(module_args))
+        } else {
+            // Capture the caller-requested (locking script, satoshis) pairs before
+            // `args` is consumed.
+            let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = args
+                .outputs
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|out| (out.locking_script.clone(), out.satoshis))
+                .collect();
+
+            let create_result = self.inner.create_action(args, originator).await?;
+
+            // SECURITY (GHSA-36f9-7rg5-cpf8) defense-in-depth: confirm every
+            // caller-requested output actually appears in the signable transaction.
+            if let Some(signable) = create_result.signable_transaction.as_ref() {
+                if let Err(e) = verify_requested_outputs_present(&signable.tx, &requested_outputs) {
+                    let _ = self
+                        .inner
+                        .abort_action(
+                            AbortActionArgs {
+                                reference: signable.reference.clone(),
+                            },
+                            originator,
+                        )
+                        .await;
+                    return Err(e);
+                }
+            }
+
+            (create_result, None)
+        };
+
+        // Record pending P-modules for signAction if createAction returned a signable transaction.
+        if !p_modules.is_empty() {
+            if let Some(signable) = result.signable_transaction.as_ref() {
+                if let Ok(beef) = Beef::from_binary(&mut Cursor::new(&signable.tx)) {
+                    if let Ok(transaction) = beef.into_transaction() {
+                        self.pending_action_modules.lock().unwrap().insert(
+                            signable.reference.clone(),
+                            PendingActionModules {
+                                modules: p_modules,
+                                transaction,
+                                no_send,
+                                create_args: module_args,
+                            },
+                        );
+                    }
+                }
             }
         }
 
         Ok(result)
     }
 
-    /// Permission checked on create_action, not here.
+    /// Passes `signAction` through any P-modules that handled the action's `createAction`.
     async fn sign_action(
         &self,
         args: SignActionArgs,
         originator: Option<&str>,
     ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
-        self.inner.sign_action(args, originator).await
+        let o = orig(originator);
+        let pending = {
+            let guard = self.pending_action_modules.lock().unwrap();
+            guard.get(&args.reference).map(|p| {
+                let no_send = args
+                    .options
+                    .as_ref()
+                    .and_then(|opts| opts.no_send.0)
+                    .unwrap_or(p.no_send);
+                let action = PermissionsModuleAction {
+                    reference: args.reference.clone(),
+                    transaction: p.transaction.clone(),
+                    no_send,
+                    create_args: p.create_args.clone(),
+                };
+                (p.modules.clone(), action)
+            })
+        };
+
+        let Some((p_modules, action)) = pending else {
+            return self.inner.sign_action(args, originator).await;
+        };
+
+        let reference = args.reference.clone();
+        let mut transformed = args;
+        for module in &p_modules {
+            match module
+                .on_request(PermissionsModuleRequest {
+                    method: "signAction".to_string(),
+                    args: PermissionsModuleArgs::SignAction(transformed),
+                    originator: o.to_string(),
+                    action: Some(action.clone()),
+                })
+                .await?
+            {
+                PermissionsModuleArgs::SignAction(next_args) => transformed = next_args,
+                other => {
+                    return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                        "P-module returned {} args for signAction",
+                        other.method()
+                    )));
+                }
+            }
+        }
+
+        let mut result = self.inner.sign_action(transformed, originator).await?;
+        self.pending_action_modules
+            .lock()
+            .unwrap()
+            .remove(&reference);
+
+        for module in p_modules.iter().rev() {
+            match module
+                .on_response(
+                    PermissionsModuleResult::SignAction(result),
+                    PermissionsModuleResponseContext {
+                        method: "signAction".to_string(),
+                        originator: o.to_string(),
+                        action: Some(action.clone()),
+                    },
+                )
+                .await?
+            {
+                PermissionsModuleResult::SignAction(next_res) => result = next_res,
+                _ => {
+                    return Err(bsv::wallet::error::WalletError::Internal(
+                        "P-module returned mismatched result type for signAction".into(),
+                    ));
+                }
+            }
+        }
+
+        Ok(result)
     }
 
-    /// No permission check needed for abort.
+    /// Aborts a pending action and clears any associated pending P-module state.
     async fn abort_action(
         &self,
         args: AbortActionArgs,
         originator: Option<&str>,
     ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
-        self.inner.abort_action(args, originator).await
+        let reference = args.reference.clone();
+        let result = self.inner.abort_action(args, originator).await?;
+        if result.aborted {
+            self.pending_action_modules
+                .lock()
+                .unwrap()
+                .remove(&reference);
+        }
+        Ok(result)
     }
 
-    /// Checks label access before delegating. Decrypts metadata if configured.
+    /// Parses BRC-114 time labels, routes P-labels through registered modules,
+    /// checks label access for non-P labels, and decrypts metadata if configured.
     async fn list_actions(
         &self,
         args: ListActionsArgs,
@@ -604,12 +972,67 @@ impl WalletInterface for WalletPermissionsManager {
     ) -> Result<ListActionsResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
 
-        // Check label access for requested labels
-        if !args.labels.is_empty() {
-            ensure::ensure_label_access(self, o, &args.labels, "list").await?;
+        let parsed = brc114::parse_brc114_action_time_labels(&args.labels)
+            .map_err(|e| bsv::wallet::error::WalletError::InvalidParameter(e.to_string()))?;
+
+        let mut p_modules_by_scheme: IndexMap<String, Arc<dyn PermissionsModule>> = IndexMap::new();
+        let non_p_labels = self.split_labels_by_permission_module(
+            Some(&parsed.remaining_labels),
+            &mut p_modules_by_scheme,
+        )?;
+
+        if !non_p_labels.is_empty() {
+            ensure::ensure_label_access(self, o, &non_p_labels, "list").await?;
         }
 
-        let mut result = self.inner.list_actions(args, originator).await?;
+        let mut result = if !p_modules_by_scheme.is_empty() {
+            let p_modules: Vec<Arc<dyn PermissionsModule>> =
+                p_modules_by_scheme.into_values().collect();
+            let mut transformed = args;
+            for module in &p_modules {
+                match module
+                    .on_request(PermissionsModuleRequest {
+                        method: "listActions".to_string(),
+                        args: PermissionsModuleArgs::ListActions(transformed),
+                        originator: o.to_string(),
+                        action: None,
+                    })
+                    .await?
+                {
+                    PermissionsModuleArgs::ListActions(next_args) => transformed = next_args,
+                    other => {
+                        return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                            "P-module returned {} args for listActions",
+                            other.method()
+                        )));
+                    }
+                }
+            }
+            let mut results = self.inner.list_actions(transformed, originator).await?;
+            for module in p_modules.iter().rev() {
+                match module
+                    .on_response(
+                        PermissionsModuleResult::ListActions(results),
+                        PermissionsModuleResponseContext {
+                            method: "listActions".to_string(),
+                            originator: o.to_string(),
+                            action: None,
+                        },
+                    )
+                    .await?
+                {
+                    PermissionsModuleResult::ListActions(next_res) => results = next_res,
+                    _ => {
+                        return Err(bsv::wallet::error::WalletError::Internal(
+                            "P-module returned mismatched result type for listActions".into(),
+                        ));
+                    }
+                }
+            }
+            results
+        } else {
+            self.inner.list_actions(args, originator).await?
+        };
 
         // Decrypt metadata if configured
         if self.config.encrypt_wallet_metadata {
@@ -626,16 +1049,129 @@ impl WalletInterface for WalletPermissionsManager {
         Ok(result)
     }
 
-    /// Checks basket access for each output's target basket.
+    /// Routes P-baskets and P-labels through registered modules and checks basket/label
+    /// access for non-P targets.
     async fn internalize_action(
         &self,
-        args: InternalizeActionArgs,
+        mut args: InternalizeActionArgs,
         originator: Option<&str>,
     ) -> Result<InternalizeActionResult, bsv::wallet::error::WalletError> {
-        // Basket access checks would apply to the target baskets in args.outputs.
-        // The InternalizeActionArgs structure is complex; for now we delegate
-        // as the specific basket extraction requires deeper args inspection
-        // that Plan 05 will complete with full integration tests.
+        let o = orig(originator);
+
+        let mut p_modules_by_scheme: IndexMap<String, Arc<dyn PermissionsModule>> = IndexMap::new();
+        let mut non_p_baskets: Vec<(usize, String)> = Vec::new();
+        for (idx, output) in args.outputs.iter().enumerate() {
+            if let InternalizeOutput::BasketInsertion { insertion, .. } = output {
+                if insertion.basket.starts_with("p ") {
+                    let scheme_id = p_module::extract_p_scheme(&insertion.basket);
+                    self.add_p_module_by_scheme(scheme_id, "basket", &mut p_modules_by_scheme)?;
+                } else {
+                    non_p_baskets.push((idx, insertion.basket.clone()));
+                }
+            }
+        }
+        let non_p_labels = self
+            .split_labels_by_permission_module(args.labels.as_deref(), &mut p_modules_by_scheme)?;
+
+        for (idx, basket) in non_p_baskets {
+            ensure::ensure_basket_access(self, o, &basket, "insertion").await?;
+            if self.config.encrypt_wallet_metadata {
+                if let InternalizeOutput::BasketInsertion {
+                    ref mut insertion, ..
+                } = args.outputs[idx]
+                {
+                    if let Some(ref ci) = insertion.custom_instructions {
+                        if !ci.is_empty() {
+                            insertion.custom_instructions = Some(
+                                metadata::encrypt_action_metadata(
+                                    self.inner.as_ref(),
+                                    ci,
+                                    &self.admin_originator,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !non_p_labels.is_empty() {
+            ensure::ensure_label_access(self, o, &non_p_labels, "apply").await?;
+        }
+
+        if !p_modules_by_scheme.is_empty() {
+            let p_modules: Vec<Arc<dyn PermissionsModule>> =
+                p_modules_by_scheme.into_values().collect();
+            let mut transformed = args;
+            for module in &p_modules {
+                match module
+                    .on_request(PermissionsModuleRequest {
+                        method: "internalizeAction".to_string(),
+                        args: PermissionsModuleArgs::InternalizeAction(transformed),
+                        originator: o.to_string(),
+                        action: None,
+                    })
+                    .await?
+                {
+                    PermissionsModuleArgs::InternalizeAction(next_args) => transformed = next_args,
+                    other => {
+                        return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                            "P-module returned {} args for internalizeAction",
+                            other.method()
+                        )));
+                    }
+                }
+            }
+            if self.config.encrypt_wallet_metadata {
+                for output in &mut transformed.outputs {
+                    if let InternalizeOutput::BasketInsertion {
+                        ref mut insertion, ..
+                    } = output
+                    {
+                        if insertion.basket.starts_with("p ") {
+                            if let Some(ref ci) = insertion.custom_instructions {
+                                if !ci.is_empty() {
+                                    insertion.custom_instructions = Some(
+                                        metadata::encrypt_action_metadata(
+                                            self.inner.as_ref(),
+                                            ci,
+                                            &self.admin_originator,
+                                        )
+                                        .await?,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut result = self
+                .inner
+                .internalize_action(transformed, originator)
+                .await?;
+            for module in p_modules.iter().rev() {
+                match module
+                    .on_response(
+                        PermissionsModuleResult::InternalizeAction(result),
+                        PermissionsModuleResponseContext {
+                            method: "internalizeAction".to_string(),
+                            originator: o.to_string(),
+                            action: None,
+                        },
+                    )
+                    .await?
+                {
+                    PermissionsModuleResult::InternalizeAction(next_res) => result = next_res,
+                    _ => {
+                        return Err(bsv::wallet::error::WalletError::Internal(
+                            "P-module returned mismatched result type for internalizeAction".into(),
+                        ));
+                    }
+                }
+            }
+            return Ok(result);
+        }
+
         self.inner.internalize_action(args, originator).await
     }
 
@@ -643,13 +1179,64 @@ impl WalletInterface for WalletPermissionsManager {
     // Output methods
     // -----------------------------------------------------------------------
 
-    /// Checks basket access before delegating. Decrypts metadata if configured.
+    /// Delegates P-baskets to their registered module, otherwise checks basket
+    /// access and decrypts metadata if configured.
     async fn list_outputs(
         &self,
         args: ListOutputsArgs,
         originator: Option<&str>,
     ) -> Result<ListOutputsResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.basket.starts_with("p ") {
+            let basket = args.basket.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let encrypt_metadata = self.config.encrypt_wallet_metadata;
+            let admin = self.admin_originator.clone();
+            let result = self
+                .delegate_to_p_module(
+                    &basket,
+                    "listOutputs",
+                    PermissionsModuleArgs::ListOutputs(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::ListOutputs(a) => {
+                                let mut res = inner.list_outputs(a, orig_owned.as_deref()).await?;
+                                if encrypt_metadata {
+                                    for output in &mut res.outputs {
+                                        if let Some(ref instructions) = output.custom_instructions {
+                                            output.custom_instructions = Some(
+                                                metadata::decrypt_action_metadata(
+                                                    inner.as_ref(),
+                                                    instructions,
+                                                    &admin,
+                                                )
+                                                .await?,
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(PermissionsModuleResult::ListOutputs(res))
+                            }
+                            other => {
+                                Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                                    "P-module returned {} args for listOutputs",
+                                    other.method()
+                                )))
+                            }
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::ListOutputs(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for listOutputs".into(),
+                )),
+            };
+        }
+
         ensure::ensure_basket_access(self, o, &args.basket, "listing").await?;
 
         let mut result = self.inner.list_outputs(args, originator).await?;
@@ -673,13 +1260,47 @@ impl WalletInterface for WalletPermissionsManager {
         Ok(result)
     }
 
-    /// Checks basket access before delegating.
+    /// Delegates P-baskets to their registered module, otherwise checks basket access.
     async fn relinquish_output(
         &self,
         args: RelinquishOutputArgs,
         originator: Option<&str>,
     ) -> Result<RelinquishOutputResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.basket.starts_with("p ") {
+            let basket = args.basket.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &basket,
+                    "relinquishOutput",
+                    PermissionsModuleArgs::RelinquishOutput(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::RelinquishOutput(a) => inner
+                                .relinquish_output(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::RelinquishOutput),
+                            other => {
+                                Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                                    "P-module returned {} args for relinquishOutput",
+                                    other.method()
+                                )))
+                            }
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::RelinquishOutput(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for relinquishOutput".into(),
+                )),
+            };
+        }
+
         ensure::ensure_basket_access(self, o, &args.basket, "relinquishing").await?;
         self.inner.relinquish_output(args, originator).await
     }
@@ -688,7 +1309,7 @@ impl WalletInterface for WalletPermissionsManager {
     // Key/Crypto methods
     // -----------------------------------------------------------------------
 
-    /// Checks protocol permission if config flag is set.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn get_public_key(
         &self,
         args: GetPublicKeyArgs,
@@ -696,6 +1317,40 @@ impl WalletInterface for WalletPermissionsManager {
     ) -> Result<GetPublicKeyResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
         if let Some(ref proto) = args.protocol_id {
+            if proto.protocol.starts_with("p ") {
+                let proto_name = proto.protocol.clone();
+                let inner = Arc::clone(&self.inner);
+                let orig_owned = originator.map(str::to_string);
+                let result = self
+                    .delegate_to_p_module(
+                        &proto_name,
+                        "getPublicKey",
+                        PermissionsModuleArgs::GetPublicKey(args),
+                        o,
+                        move |transformed| async move {
+                            match transformed {
+                                PermissionsModuleArgs::GetPublicKey(a) => inner
+                                    .get_public_key(a, orig_owned.as_deref())
+                                    .await
+                                    .map(PermissionsModuleResult::GetPublicKey),
+                                other => {
+                                    Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                                        "P-module returned {} args for getPublicKey",
+                                        other.method()
+                                    )))
+                                }
+                            }
+                        },
+                    )
+                    .await?;
+                return match result {
+                    PermissionsModuleResult::GetPublicKey(r) => Ok(r),
+                    _ => Err(bsv::wallet::error::WalletError::Internal(
+                        "P-module returned mismatched result type for getPublicKey".into(),
+                    )),
+                };
+            }
+
             let (name, sec) = protocol_info(proto);
             let cpty = args
                 .counterparty
@@ -759,13 +1414,44 @@ impl WalletInterface for WalletPermissionsManager {
             .await
     }
 
-    /// Checks protocol permission for encryption.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn encrypt(
         &self,
         args: EncryptArgs,
         originator: Option<&str>,
     ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.protocol_id.protocol.starts_with("p ") {
+            let proto_name = args.protocol_id.protocol.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &proto_name,
+                    "encrypt",
+                    PermissionsModuleArgs::Encrypt(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::Encrypt(a) => inner
+                                .encrypt(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::Encrypt),
+                            other => Err(bsv::wallet::error::WalletError::InvalidParameter(
+                                format!("P-module returned {} args for encrypt", other.method()),
+                            )),
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::Encrypt(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for encrypt".into(),
+                )),
+            };
+        }
+
         let (name, sec) = protocol_info(&args.protocol_id);
         let cpty = counterparty_str(&args.counterparty);
         ensure::ensure_protocol_permission(
@@ -781,13 +1467,44 @@ impl WalletInterface for WalletPermissionsManager {
         self.inner.encrypt(args, originator).await
     }
 
-    /// Checks protocol permission for decryption.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn decrypt(
         &self,
         args: DecryptArgs,
         originator: Option<&str>,
     ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.protocol_id.protocol.starts_with("p ") {
+            let proto_name = args.protocol_id.protocol.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &proto_name,
+                    "decrypt",
+                    PermissionsModuleArgs::Decrypt(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::Decrypt(a) => inner
+                                .decrypt(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::Decrypt),
+                            other => Err(bsv::wallet::error::WalletError::InvalidParameter(
+                                format!("P-module returned {} args for decrypt", other.method()),
+                            )),
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::Decrypt(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for decrypt".into(),
+                )),
+            };
+        }
+
         let (name, sec) = protocol_info(&args.protocol_id);
         let cpty = counterparty_str(&args.counterparty);
         ensure::ensure_protocol_permission(
@@ -803,13 +1520,44 @@ impl WalletInterface for WalletPermissionsManager {
         self.inner.decrypt(args, originator).await
     }
 
-    /// Checks protocol permission for HMAC creation.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn create_hmac(
         &self,
         args: CreateHmacArgs,
         originator: Option<&str>,
     ) -> Result<CreateHmacResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.protocol_id.protocol.starts_with("p ") {
+            let proto_name = args.protocol_id.protocol.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &proto_name,
+                    "createHmac",
+                    PermissionsModuleArgs::CreateHmac(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::CreateHmac(a) => inner
+                                .create_hmac(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::CreateHmac),
+                            other => Err(bsv::wallet::error::WalletError::InvalidParameter(
+                                format!("P-module returned {} args for createHmac", other.method()),
+                            )),
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::CreateHmac(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for createHmac".into(),
+                )),
+            };
+        }
+
         let (name, sec) = protocol_info(&args.protocol_id);
         let cpty = counterparty_str(&args.counterparty);
         ensure::ensure_protocol_permission(self, o, &name, sec, &cpty, args.privileged, "hmac")
@@ -817,13 +1565,44 @@ impl WalletInterface for WalletPermissionsManager {
         self.inner.create_hmac(args, originator).await
     }
 
-    /// Checks protocol permission for HMAC verification.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn verify_hmac(
         &self,
         args: VerifyHmacArgs,
         originator: Option<&str>,
     ) -> Result<VerifyHmacResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.protocol_id.protocol.starts_with("p ") {
+            let proto_name = args.protocol_id.protocol.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &proto_name,
+                    "verifyHmac",
+                    PermissionsModuleArgs::VerifyHmac(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::VerifyHmac(a) => inner
+                                .verify_hmac(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::VerifyHmac),
+                            other => Err(bsv::wallet::error::WalletError::InvalidParameter(
+                                format!("P-module returned {} args for verifyHmac", other.method()),
+                            )),
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::VerifyHmac(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for verifyHmac".into(),
+                )),
+            };
+        }
+
         let (name, sec) = protocol_info(&args.protocol_id);
         let cpty = counterparty_str(&args.counterparty);
         ensure::ensure_protocol_permission(
@@ -839,13 +1618,47 @@ impl WalletInterface for WalletPermissionsManager {
         self.inner.verify_hmac(args, originator).await
     }
 
-    /// Checks protocol permission for signature creation.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn create_signature(
         &self,
         args: CreateSignatureArgs,
         originator: Option<&str>,
     ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.protocol_id.protocol.starts_with("p ") {
+            let proto_name = args.protocol_id.protocol.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &proto_name,
+                    "createSignature",
+                    PermissionsModuleArgs::CreateSignature(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::CreateSignature(a) => inner
+                                .create_signature(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::CreateSignature),
+                            other => {
+                                Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                                    "P-module returned {} args for createSignature",
+                                    other.method()
+                                )))
+                            }
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::CreateSignature(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for createSignature".into(),
+                )),
+            };
+        }
+
         let (name, sec) = protocol_info(&args.protocol_id);
         let cpty = counterparty_str(&args.counterparty);
         ensure::ensure_protocol_permission(self, o, &name, sec, &cpty, args.privileged, "signing")
@@ -853,13 +1666,47 @@ impl WalletInterface for WalletPermissionsManager {
         self.inner.create_signature(args, originator).await
     }
 
-    /// Checks protocol permission for signature verification.
+    /// Delegates P-protocols to their registered module, otherwise checks protocol permission.
     async fn verify_signature(
         &self,
         args: VerifySignatureArgs,
         originator: Option<&str>,
     ) -> Result<VerifySignatureResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
+        if args.protocol_id.protocol.starts_with("p ") {
+            let proto_name = args.protocol_id.protocol.clone();
+            let inner = Arc::clone(&self.inner);
+            let orig_owned = originator.map(str::to_string);
+            let result = self
+                .delegate_to_p_module(
+                    &proto_name,
+                    "verifySignature",
+                    PermissionsModuleArgs::VerifySignature(args),
+                    o,
+                    move |transformed| async move {
+                        match transformed {
+                            PermissionsModuleArgs::VerifySignature(a) => inner
+                                .verify_signature(a, orig_owned.as_deref())
+                                .await
+                                .map(PermissionsModuleResult::VerifySignature),
+                            other => {
+                                Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                                    "P-module returned {} args for verifySignature",
+                                    other.method()
+                                )))
+                            }
+                        }
+                    },
+                )
+                .await?;
+            return match result {
+                PermissionsModuleResult::VerifySignature(r) => Ok(r),
+                _ => Err(bsv::wallet::error::WalletError::Internal(
+                    "P-module returned mismatched result type for verifySignature".into(),
+                )),
+            };
+        }
+
         let (name, sec) = protocol_info(&args.protocol_id);
         let cpty = counterparty_str(&args.counterparty);
         ensure::ensure_protocol_permission(
@@ -1023,7 +1870,6 @@ impl WalletInterface for WalletPermissionsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::WalletError;
 
     // -----------------------------------------------------------------------
     // MockWalletInterface
@@ -1351,19 +2197,17 @@ mod tests {
         impl PermissionsModule for TestModule {
             async fn on_request(
                 &self,
-                _request: &types::PermissionRequest,
-                _originator: &str,
-            ) -> Result<types::PermissionResponse, WalletError> {
-                Ok(types::PermissionResponse::EphemeralGrant)
+                req: PermissionsModuleRequest,
+            ) -> Result<PermissionsModuleArgs, bsv::wallet::error::WalletError> {
+                Ok(req.args)
             }
 
             async fn on_response(
                 &self,
-                _request: &types::PermissionRequest,
-                result: serde_json::Value,
-                _originator: &str,
-            ) -> Result<serde_json::Value, WalletError> {
-                Ok(result)
+                res: PermissionsModuleResult,
+                _context: PermissionsModuleResponseContext,
+            ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError> {
+                Ok(res)
             }
         }
 

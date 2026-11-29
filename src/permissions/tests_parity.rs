@@ -827,15 +827,18 @@ async fn test_create_action_passes_when_all_requested_outputs_present() {
 }
 
 // ---------------------------------------------------------------------------
-// P-Module fail-open regression
+// P-Module contract and routing tests (BRC-98/99/111 + BRC-205)
 // ---------------------------------------------------------------------------
 
 /// A P-module registered for `"sdx"` that refuses every request must prevent
-/// an unpermitted originator's `encrypt` under `"p sdx"` from reaching the
-/// inner wallet.
+/// an unpermitted originator's `encrypt` under `"p sdx"` and `"p sdx ..."` from
+/// reaching the inner wallet, and must surface the module's refusal error.
 #[tokio::test]
 async fn test_p_module_refusing_encrypt_does_not_fail_open() {
-    use super::p_module::PermissionsModule;
+    use super::p_module::{
+        PermissionsModule, PermissionsModuleArgs, PermissionsModuleNext, PermissionsModuleRequest,
+        PermissionsModuleResponseContext, PermissionsModuleResult,
+    };
     use bsv::wallet::types::{Counterparty, CounterpartyType, Protocol};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1044,21 +1047,33 @@ async fn test_p_module_refusing_encrypt_does_not_fail_open() {
 
     #[async_trait]
     impl PermissionsModule for RefuseAllModule {
+        async fn handle_request(
+            &self,
+            _req: &PermissionsModuleRequest,
+            _next: PermissionsModuleNext,
+        ) -> Result<Option<PermissionsModuleResult>, bsv::wallet::error::WalletError> {
+            Err(bsv::wallet::error::WalletError::InvalidParameter(
+                "refused by module".into(),
+            ))
+        }
+
         async fn on_request(
             &self,
-            _request: &PermissionRequest,
-            _originator: &str,
-        ) -> Result<super::types::PermissionResponse, crate::WalletError> {
-            Err(crate::WalletError::Unauthorized("refused by module".into()))
+            _req: PermissionsModuleRequest,
+        ) -> Result<PermissionsModuleArgs, bsv::wallet::error::WalletError> {
+            Err(bsv::wallet::error::WalletError::InvalidParameter(
+                "refused by module".into(),
+            ))
         }
 
         async fn on_response(
             &self,
-            _request: &PermissionRequest,
-            _result: serde_json::Value,
-            _originator: &str,
-        ) -> Result<serde_json::Value, crate::WalletError> {
-            Err(crate::WalletError::Unauthorized("refused by module".into()))
+            _res: PermissionsModuleResult,
+            _context: PermissionsModuleResponseContext,
+        ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError> {
+            Err(bsv::wallet::error::WalletError::InvalidParameter(
+                "refused by module".into(),
+            ))
         }
     }
 
@@ -1073,34 +1088,825 @@ async fn test_p_module_refusing_encrypt_does_not_fail_open() {
     );
     mgr.register_module("sdx".to_string(), Arc::new(RefuseAllModule));
 
-    let result = mgr
+    for proto in ["p sdx", "p sdx key write 00000000000000000000000000000000"] {
+        let result = mgr
+            .encrypt(
+                EncryptArgs {
+                    protocol_id: Protocol {
+                        security_level: 2,
+                        protocol: proto.to_string(),
+                    },
+                    key_id: "1".to_string(),
+                    counterparty: Counterparty {
+                        counterparty_type: CounterpartyType::Self_,
+                        public_key: None,
+                    },
+                    plaintext: b"secret".to_vec(),
+                    privileged: false,
+                    privileged_reason: None,
+                    seek_permission: None,
+                },
+                Some("unpermitted.example.com"),
+            )
+            .await;
+
+        let err = result.expect_err("refusing p-module must refuse encrypt");
+        assert!(
+            err.to_string().contains("refused by module"),
+            "expected module refusal for {proto}, got: {err}"
+        );
+    }
+
+    assert_eq!(
+        wallet.encrypt_calls.load(Ordering::SeqCst),
+        0,
+        "refused p-module calls must never reach the inner wallet"
+    );
+}
+
+/// Table over all routed BRC-100 methods:
+/// - All 9 single-scheme methods reach `handle_request` (and do NOT invoke
+///   `on_request`/`on_response`, even when both are implemented).
+/// - All 4 multi-module action methods (`createAction`, `signAction`,
+///   `listActions`, `internalizeAction`) route via `on_request`/`on_response`.
+/// - Unregistered `p <scheme>` protocols/baskets/labels and malformed P-labels
+///   are refused.
+/// - `next.call` runs once and rejects a second call.
+#[tokio::test]
+async fn test_p_module_routed_methods_table() {
+    use super::p_module::{
+        PermissionsModule, PermissionsModuleArgs, PermissionsModuleNext, PermissionsModuleRequest,
+        PermissionsModuleResponseContext, PermissionsModuleResult,
+    };
+    use bsv::wallet::interfaces::{BasketInsertion, InternalizeOutput, OutputInclude};
+    use bsv::wallet::types::{
+        BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol,
+    };
+    use std::collections::HashMap;
+
+    struct RecordingHandleModule {
+        handled: Mutex<Vec<String>>,
+        on_req_called: Mutex<Vec<String>>,
+        on_res_called: Mutex<Vec<String>>,
+        sign_action_had_context: Mutex<bool>,
+    }
+
+    impl RecordingHandleModule {
+        fn new() -> Self {
+            Self {
+                handled: Mutex::new(Vec::new()),
+                on_req_called: Mutex::new(Vec::new()),
+                on_res_called: Mutex::new(Vec::new()),
+                sign_action_had_context: Mutex::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PermissionsModule for RecordingHandleModule {
+        async fn handle_request(
+            &self,
+            req: &PermissionsModuleRequest,
+            next: PermissionsModuleNext,
+        ) -> Result<Option<PermissionsModuleResult>, bsv::wallet::error::WalletError> {
+            self.handled.lock().unwrap().push(req.method.clone());
+            // For encrypt, verify `next.call` works once and refuses a second call.
+            if req.method == "encrypt" {
+                let first = next.call(req.args.clone()).await?;
+                let second = next.call(req.args.clone()).await;
+                assert!(
+                    second.is_err(),
+                    "calling next more than once must be rejected"
+                );
+                return Ok(Some(first));
+            }
+            let res = match &req.args {
+                PermissionsModuleArgs::ListOutputs(_) => {
+                    PermissionsModuleResult::ListOutputs(ListOutputsResult {
+                        total_outputs: 0,
+                        beef: None,
+                        outputs: vec![],
+                    })
+                }
+                PermissionsModuleArgs::RelinquishOutput(_) => {
+                    PermissionsModuleResult::RelinquishOutput(RelinquishOutputResult {
+                        relinquished: true,
+                    })
+                }
+                PermissionsModuleArgs::GetPublicKey(_) => {
+                    PermissionsModuleResult::GetPublicKey(GetPublicKeyResult {
+                        public_key: PrivateKey::from_hex("1").unwrap().to_public_key(),
+                    })
+                }
+                PermissionsModuleArgs::Decrypt(_) => {
+                    PermissionsModuleResult::Decrypt(DecryptResult {
+                        plaintext: b"handled".to_vec(),
+                    })
+                }
+                PermissionsModuleArgs::CreateHmac(_) => {
+                    PermissionsModuleResult::CreateHmac(CreateHmacResult {
+                        hmac: vec![0xaa; 32],
+                    })
+                }
+                PermissionsModuleArgs::VerifyHmac(_) => {
+                    PermissionsModuleResult::VerifyHmac(VerifyHmacResult { valid: true })
+                }
+                PermissionsModuleArgs::CreateSignature(_) => {
+                    PermissionsModuleResult::CreateSignature(CreateSignatureResult {
+                        signature: vec![0x30, 0x06],
+                    })
+                }
+                PermissionsModuleArgs::VerifySignature(_) => {
+                    PermissionsModuleResult::VerifySignature(VerifySignatureResult { valid: true })
+                }
+                other => {
+                    return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+                        "unexpected method in handle_request: {}",
+                        other.method()
+                    )));
+                }
+            };
+            Ok(Some(res))
+        }
+
+        async fn on_request(
+            &self,
+            req: PermissionsModuleRequest,
+        ) -> Result<PermissionsModuleArgs, bsv::wallet::error::WalletError> {
+            self.on_req_called.lock().unwrap().push(req.method.clone());
+            if req.method == "signAction" && req.action.is_some() {
+                *self.sign_action_had_context.lock().unwrap() = true;
+            }
+            Ok(req.args)
+        }
+
+        async fn on_response(
+            &self,
+            res: PermissionsModuleResult,
+            context: PermissionsModuleResponseContext,
+        ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError> {
+            self.on_res_called
+                .lock()
+                .unwrap()
+                .push(context.method.clone());
+            Ok(res)
+        }
+    }
+
+    let wallet = Arc::new(StatefulWallet::new());
+    let mut mgr =
+        WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), config_no_metadata());
+    let module = Arc::new(RecordingHandleModule::new());
+    mgr.register_module("demo".to_string(), module.clone());
+
+    let proto = Protocol {
+        security_level: 2,
+        protocol: "p demo subop".to_string(),
+    };
+    let cpty = Counterparty {
+        counterparty_type: CounterpartyType::Self_,
+        public_key: None,
+    };
+    let app = Some("app.example.com");
+
+    // All 9 single-scheme methods must reach handle_request (and NOT on_request/on_response).
+    mgr.list_outputs(
+        ListOutputsArgs {
+            basket: "p demo basket".to_string(),
+            tags: vec![],
+            tag_query_mode: None,
+            include: Some(OutputInclude::LockingScripts),
+            include_custom_instructions: BooleanDefaultFalse(Some(false)),
+            include_tags: BooleanDefaultFalse(Some(false)),
+            include_labels: BooleanDefaultFalse(Some(false)),
+            limit: None,
+            offset: None,
+            seek_permission: BooleanDefaultTrue(Some(false)),
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.relinquish_output(
+        RelinquishOutputArgs {
+            basket: "p demo basket".to_string(),
+            output: "00".repeat(32) + ".0",
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.get_public_key(
+        GetPublicKeyArgs {
+            identity_key: false,
+            protocol_id: Some(proto.clone()),
+            key_id: Some("1".to_string()),
+            counterparty: Some(cpty.clone()),
+            privileged: false,
+            privileged_reason: None,
+            for_self: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.encrypt(
+        EncryptArgs {
+            protocol_id: proto.clone(),
+            key_id: "1".to_string(),
+            counterparty: cpty.clone(),
+            plaintext: b"hello".to_vec(),
+            privileged: false,
+            privileged_reason: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.decrypt(
+        DecryptArgs {
+            protocol_id: proto.clone(),
+            key_id: "1".to_string(),
+            counterparty: cpty.clone(),
+            ciphertext: b"hello".to_vec(),
+            privileged: false,
+            privileged_reason: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.create_hmac(
+        CreateHmacArgs {
+            protocol_id: proto.clone(),
+            key_id: "1".to_string(),
+            counterparty: cpty.clone(),
+            data: b"msg".to_vec(),
+            privileged: false,
+            privileged_reason: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.verify_hmac(
+        VerifyHmacArgs {
+            protocol_id: proto.clone(),
+            key_id: "1".to_string(),
+            counterparty: cpty.clone(),
+            data: b"msg".to_vec(),
+            hmac: vec![0xaa; 32],
+            privileged: false,
+            privileged_reason: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.create_signature(
+        CreateSignatureArgs {
+            protocol_id: proto.clone(),
+            key_id: "1".to_string(),
+            counterparty: cpty.clone(),
+            data: Some(b"msg".to_vec()),
+            hash_to_directly_sign: None,
+            privileged: false,
+            privileged_reason: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    mgr.verify_signature(
+        VerifySignatureArgs {
+            protocol_id: proto.clone(),
+            key_id: "1".to_string(),
+            counterparty: cpty.clone(),
+            for_self: None,
+            signature: vec![0x30, 0x06],
+            data: Some(b"msg".to_vec()),
+            hash_to_directly_verify: None,
+            privileged: false,
+            privileged_reason: None,
+            seek_permission: None,
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        *module.handled.lock().unwrap(),
+        vec![
+            "listOutputs",
+            "relinquishOutput",
+            "getPublicKey",
+            "encrypt",
+            "decrypt",
+            "createHmac",
+            "verifyHmac",
+            "createSignature",
+            "verifySignature",
+        ],
+        "all 9 single-scheme methods must reach handle_request"
+    );
+    assert!(
+        module.on_req_called.lock().unwrap().is_empty(),
+        "on_request must not be called when handle_request handles the call"
+    );
+    assert!(
+        module.on_res_called.lock().unwrap().is_empty(),
+        "on_response must not be called when handle_request handles the call"
+    );
+
+    // Multi-module action methods: createAction -> signAction, listActions, internalizeAction.
+    let script = p2pkh_script(0x42);
+    wallet.set_signable_outputs(vec![(script.clone(), 0)]);
+    let mut create_args = args_with_outputs(vec![bsv::wallet::interfaces::CreateActionOutput {
+        locking_script: Some(script),
+        satoshis: 0,
+        output_description: "p-basket out".to_string(),
+        basket: Some("p demo tokens".to_string()),
+        custom_instructions: None,
+        tags: None,
+    }]);
+    create_args.labels = Some(vec!["p demo payload".to_string()]);
+    let created = mgr.create_action(create_args, app).await.unwrap();
+    let reference = created.signable_transaction.unwrap().reference;
+
+    // signAction receives the pending action context from createAction.
+    // Note: StatefulWallet::sign_action returns NotImplemented; verify on_request ran with action context.
+    let _ = mgr
+        .sign_action(
+            SignActionArgs {
+                reference,
+                spends: HashMap::new(),
+                options: None,
+            },
+            app,
+        )
+        .await;
+    assert!(
+        *module.sign_action_had_context.lock().unwrap(),
+        "signAction on_request must receive PermissionsModuleAction"
+    );
+
+    mgr.list_actions(
+        ListActionsArgs {
+            labels: vec!["p demo tag".to_string()],
+            label_query_mode: None,
+            include_labels: BooleanDefaultFalse(Some(false)),
+            include_inputs: BooleanDefaultFalse(Some(false)),
+            include_outputs: BooleanDefaultFalse(Some(false)),
+            include_input_source_locking_scripts: BooleanDefaultFalse(Some(false)),
+            include_input_unlocking_scripts: BooleanDefaultFalse(Some(false)),
+            include_output_locking_scripts: BooleanDefaultFalse(Some(false)),
+            limit: None,
+            offset: None,
+            seek_permission: BooleanDefaultTrue(Some(false)),
+        },
+        app,
+    )
+    .await
+    .unwrap();
+
+    // StatefulWallet::internalize_action returns NotImplemented; verify on_request ran.
+    let _ = mgr
+        .internalize_action(
+            InternalizeActionArgs {
+                tx: vec![],
+                description: "internalize p-basket".to_string(),
+                labels: Some(vec!["p demo lbl".to_string()]),
+                seek_permission: BooleanDefaultTrue(Some(false)),
+                outputs: vec![InternalizeOutput::BasketInsertion {
+                    output_index: 0,
+                    insertion: BasketInsertion {
+                        basket: "p demo vault".to_string(),
+                        custom_instructions: None,
+                        tags: vec![],
+                    },
+                }],
+            },
+            app,
+        )
+        .await;
+
+    assert_eq!(
+        *module.on_req_called.lock().unwrap(),
+        vec![
+            "createAction",
+            "signAction",
+            "listActions",
+            "internalizeAction"
+        ]
+    );
+    assert_eq!(
+        *module.on_res_called.lock().unwrap(),
+        vec!["createAction", "listActions"]
+    );
+
+    // Unregistered p-scheme must be refused (even for ADMIN).
+    let unreg_err = mgr
         .encrypt(
             EncryptArgs {
                 protocol_id: Protocol {
                     security_level: 2,
-                    protocol: "p sdx".to_string(),
+                    protocol: "p unknown op".to_string(),
+                },
+                key_id: "1".to_string(),
+                counterparty: cpty,
+                plaintext: b"x".to_vec(),
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            Some(ADMIN),
+        )
+        .await
+        .expect_err("unregistered p-module scheme must be refused");
+    assert!(unreg_err
+        .to_string()
+        .contains("Unsupported P-module scheme: p unknown"));
+
+    // Invalid BRC-111 P-label format must be refused.
+    let bad_label_err = mgr
+        .list_actions(
+            ListActionsArgs {
+                labels: vec!["p demo".to_string()], // missing payload
+                label_query_mode: None,
+                include_labels: BooleanDefaultFalse(Some(false)),
+                include_inputs: BooleanDefaultFalse(Some(false)),
+                include_outputs: BooleanDefaultFalse(Some(false)),
+                include_input_source_locking_scripts: BooleanDefaultFalse(Some(false)),
+                include_input_unlocking_scripts: BooleanDefaultFalse(Some(false)),
+                include_output_locking_scripts: BooleanDefaultFalse(Some(false)),
+                limit: None,
+                offset: None,
+                seek_permission: BooleanDefaultTrue(Some(false)),
+            },
+            app,
+        )
+        .await
+        .expect_err("malformed P-label must be refused");
+    assert!(bad_label_err.to_string().contains("Invalid P-label format"));
+}
+
+/// When a module does NOT implement `handle_request`, the manager runs
+/// `on_request` -> inner wallet -> `on_response`, passing transformed args to
+/// the inner wallet and returning the transformed response.
+#[tokio::test]
+async fn test_p_module_on_request_on_response_pipeline() {
+    use super::p_module::{
+        PermissionsModule, PermissionsModuleArgs, PermissionsModuleRequest,
+        PermissionsModuleResponseContext, PermissionsModuleResult,
+    };
+    use bsv::wallet::types::{Counterparty, CounterpartyType, Protocol};
+
+    struct TransformModule;
+
+    #[async_trait]
+    impl PermissionsModule for TransformModule {
+        async fn on_request(
+            &self,
+            req: PermissionsModuleRequest,
+        ) -> Result<PermissionsModuleArgs, bsv::wallet::error::WalletError> {
+            assert_eq!(req.method, "encrypt");
+            assert_eq!(req.originator, "app.example.com");
+            match req.args {
+                PermissionsModuleArgs::Encrypt(mut args) => {
+                    args.plaintext.extend_from_slice(b"-req");
+                    Ok(PermissionsModuleArgs::Encrypt(args))
+                }
+                other => Ok(other),
+            }
+        }
+
+        async fn on_response(
+            &self,
+            res: PermissionsModuleResult,
+            context: PermissionsModuleResponseContext,
+        ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError> {
+            assert_eq!(context.method, "encrypt");
+            assert_eq!(context.originator, "app.example.com");
+            match res {
+                PermissionsModuleResult::Encrypt(mut enc) => {
+                    enc.ciphertext.extend_from_slice(b"-res");
+                    Ok(PermissionsModuleResult::Encrypt(enc))
+                }
+                other => Ok(other),
+            }
+        }
+    }
+
+    let wallet = Arc::new(StatefulWallet::new());
+    let mut mgr = WalletPermissionsManager::new(
+        wallet,
+        ADMIN.to_string(),
+        PermissionsManagerConfig::default(),
+    );
+    mgr.register_module("xform".to_string(), Arc::new(TransformModule));
+
+    let out = mgr
+        .encrypt(
+            EncryptArgs {
+                protocol_id: Protocol {
+                    security_level: 2,
+                    protocol: "p xform test".to_string(),
                 },
                 key_id: "1".to_string(),
                 counterparty: Counterparty {
                     counterparty_type: CounterpartyType::Self_,
                     public_key: None,
                 },
-                plaintext: b"secret".to_vec(),
+                plaintext: b"body".to_vec(),
                 privileged: false,
                 privileged_reason: None,
                 seek_permission: None,
             },
-            Some("unpermitted.example.com"),
+            Some("app.example.com"),
         )
-        .await;
+        .await
+        .expect("on_request -> inner -> on_response must succeed");
 
-    assert!(
-        result.is_err(),
-        "unpermitted encrypt under a registered p-module scheme must be refused, got: {result:?}"
+    // StatefulWallet::encrypt is the identity transform, so body -> body-req -> body-req-res.
+    assert_eq!(out.ciphertext, b"body-req-res");
+}
+
+/// `get_version` appends BRC-205 capability attributes of registered modules
+/// in deterministic UTF-16 order and omits invalid or duplicate keys.
+#[tokio::test]
+async fn test_get_version_appends_brc205_capabilities() {
+    use super::p_module::{
+        PermissionsModule, PermissionsModuleArgs, PermissionsModuleRequest,
+        PermissionsModuleResponseContext, PermissionsModuleResult,
+    };
+    use std::collections::HashMap;
+
+    struct VersionWallet(String);
+
+    #[async_trait]
+    impl WalletInterface for VersionWallet {
+        async fn is_authenticated(
+            &self,
+            _: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn wait_for_authentication(
+            &self,
+            _: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn get_height(
+            &self,
+            _: Option<&str>,
+        ) -> Result<GetHeightResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn get_header_for_height(
+            &self,
+            _: GetHeaderArgs,
+            _: Option<&str>,
+        ) -> Result<GetHeaderResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn get_network(
+            &self,
+            _: Option<&str>,
+        ) -> Result<GetNetworkResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn get_version(
+            &self,
+            _: Option<&str>,
+        ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
+            Ok(GetVersionResult {
+                version: self.0.clone(),
+            })
+        }
+        async fn create_action(
+            &self,
+            _: CreateActionArgs,
+            _: Option<&str>,
+        ) -> Result<CreateActionResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn sign_action(
+            &self,
+            _: SignActionArgs,
+            _: Option<&str>,
+        ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn abort_action(
+            &self,
+            _: AbortActionArgs,
+            _: Option<&str>,
+        ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn list_actions(
+            &self,
+            _: ListActionsArgs,
+            _: Option<&str>,
+        ) -> Result<ListActionsResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn internalize_action(
+            &self,
+            _: InternalizeActionArgs,
+            _: Option<&str>,
+        ) -> Result<InternalizeActionResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn list_outputs(
+            &self,
+            _: ListOutputsArgs,
+            _: Option<&str>,
+        ) -> Result<ListOutputsResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn relinquish_output(
+            &self,
+            _: RelinquishOutputArgs,
+            _: Option<&str>,
+        ) -> Result<RelinquishOutputResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn get_public_key(
+            &self,
+            _: GetPublicKeyArgs,
+            _: Option<&str>,
+        ) -> Result<GetPublicKeyResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            _: RevealCounterpartyKeyLinkageArgs,
+            _: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            _: RevealSpecificKeyLinkageArgs,
+            _: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn encrypt(
+            &self,
+            _: EncryptArgs,
+            _: Option<&str>,
+        ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn decrypt(
+            &self,
+            _: DecryptArgs,
+            _: Option<&str>,
+        ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn create_hmac(
+            &self,
+            _: CreateHmacArgs,
+            _: Option<&str>,
+        ) -> Result<CreateHmacResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn verify_hmac(
+            &self,
+            _: VerifyHmacArgs,
+            _: Option<&str>,
+        ) -> Result<VerifyHmacResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn create_signature(
+            &self,
+            _: CreateSignatureArgs,
+            _: Option<&str>,
+        ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn verify_signature(
+            &self,
+            _: VerifySignatureArgs,
+            _: Option<&str>,
+        ) -> Result<VerifySignatureResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn acquire_certificate(
+            &self,
+            _: AcquireCertificateArgs,
+            _: Option<&str>,
+        ) -> Result<Certificate, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn list_certificates(
+            &self,
+            _: ListCertificatesArgs,
+            _: Option<&str>,
+        ) -> Result<ListCertificatesResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn prove_certificate(
+            &self,
+            _: ProveCertificateArgs,
+            _: Option<&str>,
+        ) -> Result<ProveCertificateResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn relinquish_certificate(
+            &self,
+            _: RelinquishCertificateArgs,
+            _: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn discover_by_identity_key(
+            &self,
+            _: DiscoverByIdentityKeyArgs,
+            _: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+        async fn discover_by_attributes(
+            &self,
+            _: DiscoverByAttributesArgs,
+            _: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            unimplemented!()
+        }
+    }
+
+    struct CapOnlyModule(HashMap<String, String>);
+
+    #[async_trait]
+    impl PermissionsModule for CapOnlyModule {
+        fn capabilities(&self) -> HashMap<String, String> {
+            self.0.clone()
+        }
+        async fn on_request(
+            &self,
+            req: PermissionsModuleRequest,
+        ) -> Result<PermissionsModuleArgs, bsv::wallet::error::WalletError> {
+            Ok(req.args)
+        }
+        async fn on_response(
+            &self,
+            res: PermissionsModuleResult,
+            _: PermissionsModuleResponseContext,
+        ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError> {
+            Ok(res)
+        }
+    }
+
+    let mut mgr = WalletPermissionsManager::new(
+        Arc::new(VersionWallet("wallet-0.11.0; brc99-base=1;".to_string())),
+        ADMIN.to_string(),
+        PermissionsManagerConfig::default(),
     );
+
+    // No modules registered -> version returned verbatim.
     assert_eq!(
-        wallet.encrypt_calls.load(Ordering::SeqCst),
-        0,
-        "refused p-module call must never reach the inner wallet"
+        mgr.get_version(Some("app.com")).await.unwrap().version,
+        "wallet-0.11.0; brc99-base=1;"
+    );
+
+    mgr.register_module(
+        "sdx".to_string(),
+        Arc::new(CapOnlyModule(HashMap::from([
+            ("brc206-sdx".to_string(), "1".to_string()),
+            ("brc99-base".to_string(), "ignored-duplicate".to_string()),
+            ("INVALID".to_string(), "x".to_string()),
+        ]))),
+    );
+    mgr.register_module(
+        "alpha".to_string(),
+        Arc::new(CapOnlyModule(HashMap::from([(
+            "brc100-alpha".to_string(),
+            "2.0".to_string(),
+        )]))),
+    );
+
+    assert_eq!(
+        mgr.get_version(Some("app.com")).await.unwrap().version,
+        "wallet-0.11.0; brc99-base=1; brc100-alpha=2.0; brc206-sdx=1;"
     );
 }
