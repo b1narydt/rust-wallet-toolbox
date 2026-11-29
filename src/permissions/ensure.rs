@@ -14,7 +14,6 @@ use super::cache::{DeduplicateResult, PermissionCache, MANIFEST_CACHE_TTL};
 use super::callbacks::fire_permission_callback;
 use super::config::PermissionsManagerConfig;
 use super::originator::normalize_originator;
-use super::p_module::detect_p_module_scheme;
 use super::token_crud::{lookup_permission_tokens, query_spent_since, TokenLookupFilters};
 use super::types::{PermissionRequest, PermissionResponse, PermissionType};
 use super::WalletPermissionsManager;
@@ -224,7 +223,7 @@ async fn resolve_permission(
 /// Ensure the originator has protocol usage permission (DPACP).
 ///
 /// Flow: admin bypass -> security level 0 bypass -> admin protocol block ->
-/// config flag check -> P-Module delegation -> cache -> token -> callback.
+/// config flag check -> cache -> token -> callback.
 pub async fn ensure_protocol_permission(
     mgr: &WalletPermissionsManager,
     originator: &str,
@@ -267,13 +266,6 @@ pub async fn ensure_protocol_permission(
     // 4. Config flag check
     if !config_requires_protocol_check(mgr.config(), usage_type) {
         return Ok(());
-    }
-
-    // 5. P-Module delegation
-    if let Some(scheme_id) = detect_p_module_scheme(protocol) {
-        if mgr.has_permission_module(scheme_id) {
-            return Ok(());
-        }
     }
 
     // Build cache key and filters. The privileged flag is part of the cache key

@@ -825,3 +825,282 @@ async fn test_create_action_passes_when_all_requested_outputs_present() {
         "a valid action must not be aborted"
     );
 }
+
+// ---------------------------------------------------------------------------
+// P-Module fail-open regression
+// ---------------------------------------------------------------------------
+
+/// A P-module registered for `"sdx"` that refuses every request must prevent
+/// an unpermitted originator's `encrypt` under `"p sdx"` from reaching the
+/// inner wallet.
+#[tokio::test]
+async fn test_p_module_refusing_encrypt_does_not_fail_open() {
+    use super::p_module::PermissionsModule;
+    use bsv::wallet::types::{Counterparty, CounterpartyType, Protocol};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingWallet {
+        inner: StatefulWallet,
+        encrypt_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WalletInterface for CountingWallet {
+        async fn is_authenticated(
+            &self,
+            o: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            self.inner.is_authenticated(o).await
+        }
+        async fn wait_for_authentication(
+            &self,
+            o: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            self.inner.wait_for_authentication(o).await
+        }
+        async fn get_height(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetHeightResult, bsv::wallet::error::WalletError> {
+            self.inner.get_height(o).await
+        }
+        async fn get_header_for_height(
+            &self,
+            a: GetHeaderArgs,
+            o: Option<&str>,
+        ) -> Result<GetHeaderResult, bsv::wallet::error::WalletError> {
+            self.inner.get_header_for_height(a, o).await
+        }
+        async fn get_network(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetNetworkResult, bsv::wallet::error::WalletError> {
+            self.inner.get_network(o).await
+        }
+        async fn get_version(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
+            self.inner.get_version(o).await
+        }
+        async fn create_action(
+            &self,
+            a: CreateActionArgs,
+            o: Option<&str>,
+        ) -> Result<CreateActionResult, bsv::wallet::error::WalletError> {
+            self.inner.create_action(a, o).await
+        }
+        async fn sign_action(
+            &self,
+            a: SignActionArgs,
+            o: Option<&str>,
+        ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
+            self.inner.sign_action(a, o).await
+        }
+        async fn abort_action(
+            &self,
+            a: AbortActionArgs,
+            o: Option<&str>,
+        ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
+            self.inner.abort_action(a, o).await
+        }
+        async fn list_actions(
+            &self,
+            a: ListActionsArgs,
+            o: Option<&str>,
+        ) -> Result<ListActionsResult, bsv::wallet::error::WalletError> {
+            self.inner.list_actions(a, o).await
+        }
+        async fn internalize_action(
+            &self,
+            a: InternalizeActionArgs,
+            o: Option<&str>,
+        ) -> Result<InternalizeActionResult, bsv::wallet::error::WalletError> {
+            self.inner.internalize_action(a, o).await
+        }
+        async fn list_outputs(
+            &self,
+            a: ListOutputsArgs,
+            o: Option<&str>,
+        ) -> Result<ListOutputsResult, bsv::wallet::error::WalletError> {
+            self.inner.list_outputs(a, o).await
+        }
+        async fn relinquish_output(
+            &self,
+            a: RelinquishOutputArgs,
+            o: Option<&str>,
+        ) -> Result<RelinquishOutputResult, bsv::wallet::error::WalletError> {
+            self.inner.relinquish_output(a, o).await
+        }
+        async fn get_public_key(
+            &self,
+            a: GetPublicKeyArgs,
+            o: Option<&str>,
+        ) -> Result<GetPublicKeyResult, bsv::wallet::error::WalletError> {
+            self.inner.get_public_key(a, o).await
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            a: RevealCounterpartyKeyLinkageArgs,
+            o: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, bsv::wallet::error::WalletError> {
+            self.inner.reveal_counterparty_key_linkage(a, o).await
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            a: RevealSpecificKeyLinkageArgs,
+            o: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, bsv::wallet::error::WalletError> {
+            self.inner.reveal_specific_key_linkage(a, o).await
+        }
+        async fn encrypt(
+            &self,
+            a: EncryptArgs,
+            o: Option<&str>,
+        ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
+            self.encrypt_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.encrypt(a, o).await
+        }
+        async fn decrypt(
+            &self,
+            a: DecryptArgs,
+            o: Option<&str>,
+        ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
+            self.inner.decrypt(a, o).await
+        }
+        async fn create_hmac(
+            &self,
+            a: CreateHmacArgs,
+            o: Option<&str>,
+        ) -> Result<CreateHmacResult, bsv::wallet::error::WalletError> {
+            self.inner.create_hmac(a, o).await
+        }
+        async fn verify_hmac(
+            &self,
+            a: VerifyHmacArgs,
+            o: Option<&str>,
+        ) -> Result<VerifyHmacResult, bsv::wallet::error::WalletError> {
+            self.inner.verify_hmac(a, o).await
+        }
+        async fn create_signature(
+            &self,
+            a: CreateSignatureArgs,
+            o: Option<&str>,
+        ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
+            self.inner.create_signature(a, o).await
+        }
+        async fn verify_signature(
+            &self,
+            a: VerifySignatureArgs,
+            o: Option<&str>,
+        ) -> Result<VerifySignatureResult, bsv::wallet::error::WalletError> {
+            self.inner.verify_signature(a, o).await
+        }
+        async fn acquire_certificate(
+            &self,
+            a: AcquireCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<Certificate, bsv::wallet::error::WalletError> {
+            self.inner.acquire_certificate(a, o).await
+        }
+        async fn list_certificates(
+            &self,
+            a: ListCertificatesArgs,
+            o: Option<&str>,
+        ) -> Result<ListCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.list_certificates(a, o).await
+        }
+        async fn prove_certificate(
+            &self,
+            a: ProveCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<ProveCertificateResult, bsv::wallet::error::WalletError> {
+            self.inner.prove_certificate(a, o).await
+        }
+        async fn relinquish_certificate(
+            &self,
+            a: RelinquishCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, bsv::wallet::error::WalletError> {
+            self.inner.relinquish_certificate(a, o).await
+        }
+        async fn discover_by_identity_key(
+            &self,
+            a: DiscoverByIdentityKeyArgs,
+            o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.discover_by_identity_key(a, o).await
+        }
+        async fn discover_by_attributes(
+            &self,
+            a: DiscoverByAttributesArgs,
+            o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.discover_by_attributes(a, o).await
+        }
+    }
+
+    struct RefuseAllModule;
+
+    #[async_trait]
+    impl PermissionsModule for RefuseAllModule {
+        async fn on_request(
+            &self,
+            _request: &PermissionRequest,
+            _originator: &str,
+        ) -> Result<super::types::PermissionResponse, crate::WalletError> {
+            Err(crate::WalletError::Unauthorized("refused by module".into()))
+        }
+
+        async fn on_response(
+            &self,
+            _request: &PermissionRequest,
+            _result: serde_json::Value,
+            _originator: &str,
+        ) -> Result<serde_json::Value, crate::WalletError> {
+            Err(crate::WalletError::Unauthorized("refused by module".into()))
+        }
+    }
+
+    let wallet = Arc::new(CountingWallet {
+        inner: StatefulWallet::new(),
+        encrypt_calls: AtomicUsize::new(0),
+    });
+    let mut mgr = WalletPermissionsManager::new(
+        wallet.clone(),
+        ADMIN.to_string(),
+        PermissionsManagerConfig::default(),
+    );
+    mgr.register_module("sdx".to_string(), Arc::new(RefuseAllModule));
+
+    let result = mgr
+        .encrypt(
+            EncryptArgs {
+                protocol_id: Protocol {
+                    security_level: 2,
+                    protocol: "p sdx".to_string(),
+                },
+                key_id: "1".to_string(),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Self_,
+                    public_key: None,
+                },
+                plaintext: b"secret".to_vec(),
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            Some("unpermitted.example.com"),
+        )
+        .await;
+
+    assert!(
+        result.is_err(),
+        "unpermitted encrypt under a registered p-module scheme must be refused, got: {result:?}"
+    );
+    assert_eq!(
+        wallet.encrypt_calls.load(Ordering::SeqCst),
+        0,
+        "refused p-module call must never reach the inner wallet"
+    );
+}
