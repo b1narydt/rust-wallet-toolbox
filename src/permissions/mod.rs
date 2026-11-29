@@ -1091,7 +1091,7 @@ impl WalletInterface for WalletPermissionsManager {
                 Err(_) => {}
             }
 
-            if !p_modules.is_empty() && !is_sign_action {
+            if !is_sign_action {
                 let action = self.signing_action(&reference, no_send);
                 let sign_options = SignActionOptions {
                     accept_delayed_broadcast: orig_options
