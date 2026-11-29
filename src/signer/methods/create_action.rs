@@ -155,12 +155,50 @@ pub async fn signer_create_action(
     args: &ValidCreateActionArgs,
     ctx: &crate::signer::signing_context::SigningContext,
 ) -> WalletResult<(SignerCreateActionResult, Option<PendingSignAction>)> {
-    // --- Step 1: Storage create action ---
     let auth_id = AuthId {
         identity_key: auth.to_string(),
         user_id: None,
         is_active: None,
     };
+
+    // Mirrors TS createActionCore$1 (index.client.mjs:11167-11202) and
+    // processAction (index.client.mjs:11314-11329): when !is_new_tx (e.g. a
+    // sendWith-only release with no inputs or outputs), skip storage create,
+    // tx build, signing, and new-tx broadcast, and go straight to storage
+    // process_action with is_new_tx = false. Local Rust storage currently
+    // refuses `is_delayed == false` (`acceptDelayedBroadcast: false`) on this
+    // path with `InvalidParameter` rather than silently queuing delayed send.
+    if !args.is_new_tx {
+        let process_args = StorageProcessActionArgs {
+            is_new_tx: false,
+            is_send_with: args.is_send_with,
+            is_no_send: args.is_no_send,
+            is_delayed: args.is_delayed,
+            reference: None,
+            txid: None,
+            raw_tx: None,
+            send_with: if args.is_send_with {
+                args.options.send_with.clone().unwrap_or_default()
+            } else {
+                vec![]
+            },
+        };
+        let process_result = {
+            let _spend_guard = storage.acquire_spend_lock().await?;
+            storage.process_action(&auth_id, &process_args).await?
+        };
+        let result = SignerCreateActionResult {
+            txid: None,
+            tx: None,
+            no_send_change: vec![],
+            send_with_results: process_result.send_with_results.unwrap_or_default(),
+            signable_transaction: None,
+            not_delayed_results: process_result.not_delayed_results,
+        };
+        return Ok((result, None));
+    }
+
+    // --- Step 1: Storage create action ---
     let storage_args = to_storage_args(args);
     // The spend lock serializes UTXO allocation across concurrent callers.
     // It covers exactly the allocating call (and the read-back of what was

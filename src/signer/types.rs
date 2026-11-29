@@ -7,17 +7,73 @@
 use serde::{Deserialize, Serialize};
 
 use bsv::wallet::interfaces::{
-    CreateActionOptions, CreateActionOutput, InternalizeOutput, ReviewActionResult, SendWithResult,
-    SignActionOptions, SignActionSpend,
+    CreateActionInput, CreateActionOptions, CreateActionOutput, InternalizeOutput,
+    ReviewActionResult, SendWithResult, SignActionOptions, SignActionSpend,
 };
 use bsv::wallet::types::{
-    DescriptionString5to50Bytes, LabelStringUnder300Bytes, OutpointString, TXIDHexString,
+    BooleanDefaultFalse, BooleanDefaultTrue, DescriptionString5to50Bytes, LabelStringUnder300Bytes,
+    OutpointString, TXIDHexString,
 };
 
 use crate::storage::action_types::StorageCreateActionResult;
 
 /// Default fee rate in satoshis per kilobyte.
 pub const DEFAULT_FEE_RATE_SAT_PER_KB: u64 = 100;
+
+/// Maximum total transactions in a broadcast batch (TS `MAXIMUM_SEND_WITH_TRANSACTIONS = 1000`,
+/// `@bsv/sdk` `validationHelpers.js:12`). When a new transaction joins the batch, `sendWith`
+/// may hold at most `MAXIMUM_SEND_WITH_TRANSACTIONS - 1` entries (`validationHelpers.js:574-576`).
+pub(crate) const MAXIMUM_SEND_WITH_TRANSACTIONS: usize = 1000;
+
+/// Derived `createAction` control flags matching TypeScript `validateCreateActionArgs`
+/// (`@bsv/sdk` `validationHelpers.js:571-580`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreateActionFlags {
+    /// True if `options.sendWith` is non-empty.
+    pub is_send_with: bool,
+    /// True if a new transaction must be created (inputs, outputs, or remix-change).
+    pub is_new_tx: bool,
+    /// True if `createAction` should stop at a `SignableTransaction`.
+    pub is_sign_action: bool,
+}
+
+/// Compute `is_send_with`, `is_new_tx`, and `is_sign_action` from `createAction`
+/// inputs, outputs, and options.
+///
+/// Mirrors TypeScript `validateCreateActionArgs` (`validationHelpers.js:571-580`):
+/// - `isSendWith = options.sendWith.length > 0`
+/// - `isRemixChange = !isSendWith && inputs.length === 0 && outputs.length === 0`
+/// - `isNewTx = isRemixChange || inputs.length > 0 || outputs.length > 0`
+/// - `isSignAction = isNewTx && (!options.signAndProcess || inputs.some(i => i.unlockingScript === undefined))`
+pub(crate) fn compute_create_action_flags(
+    inputs: &[CreateActionInput],
+    outputs: &[CreateActionOutput],
+    options: Option<&CreateActionOptions>,
+) -> CreateActionFlags {
+    let is_send_with = options
+        .and_then(|opts| opts.send_with.as_deref())
+        .is_some_and(|v| !v.is_empty());
+    let is_remix_change = !is_send_with && inputs.is_empty() && outputs.is_empty();
+    let is_new_tx = is_remix_change || !inputs.is_empty() || !outputs.is_empty();
+    let sign_and_process = options.map(|opts| *opts.sign_and_process).unwrap_or(true);
+    let has_unsigned_input = inputs.iter().any(|i| i.unlocking_script.is_none());
+    let is_sign_action = is_new_tx && (!sign_and_process || has_unsigned_input);
+    CreateActionFlags {
+        is_send_with,
+        is_new_tx,
+        is_sign_action,
+    }
+}
+
+/// Return `SignActionOptions` with every field unset (`None`); `Default::default()` fills explicit `Some(true)`/`Some(false)` values that override inherited `createAction` options.
+pub(crate) fn unset_sign_action_options() -> SignActionOptions {
+    SignActionOptions {
+        accept_delayed_broadcast: BooleanDefaultTrue::none(),
+        return_txid_only: BooleanDefaultFalse::none(),
+        no_send: BooleanDefaultFalse::none(),
+        send_with: None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Validated argument types (received from Wallet layer after validation)

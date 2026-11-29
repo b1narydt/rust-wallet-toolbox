@@ -1781,6 +1781,60 @@ async fn empty_spends_sign_action_completes_a_wallet_signed_deferred_action() {
     tx.to_binary(&mut raw).expect("serialize signed tx");
     assert_eq!(txid_hex(&raw), txid, "returned txid hashes the returned tx");
     assert_eq!(w.services.posted_count(), 0, "noSend must stay unbroadcast");
+
+    // SF-1: when signAction omits options (`options: None`), it must inherit
+    // `returnTXIDOnly: true` from createAction and return `tx == None`.
+    let created_txid_only = w
+        .setup
+        .wallet
+        .create_action(
+            CreateActionArgs {
+                description: "returnTXIDOnly inherit probe".to_string(),
+                input_beef: None,
+                inputs: None,
+                outputs: Some(vec![bsv::wallet::interfaces::CreateActionOutput {
+                    locking_script: Some(vec![0x00, 0x6a, 0x04, b't', b'e', b's', b't']),
+                    satoshis: 0,
+                    output_description: "op-return".to_string(),
+                    basket: None,
+                    custom_instructions: None,
+                    tags: None,
+                }]),
+                lock_time: None,
+                version: None,
+                labels: None,
+                options: Some(bsv::wallet::interfaces::CreateActionOptions {
+                    no_send: bsv::wallet::types::BooleanDefaultFalse(Some(true)),
+                    sign_and_process: bsv::wallet::types::BooleanDefaultTrue(Some(false)),
+                    return_txid_only: bsv::wallet::types::BooleanDefaultFalse(Some(true)),
+                    ..Default::default()
+                }),
+                reference: None,
+            },
+            None,
+        )
+        .await
+        .expect("createAction returnTXIDOnly");
+    let signable2 = created_txid_only
+        .signable_transaction
+        .expect("signableTransaction");
+    let signed2 = w
+        .setup
+        .wallet
+        .sign_action(
+            SignActionArgs {
+                reference: signable2.reference,
+                spends: std::collections::HashMap::new(),
+                options: None,
+            },
+            None,
+        )
+        .await
+        .expect("signAction with options: None");
+    assert!(
+        signed2.tx.is_none(),
+        "signAction with options: None must inherit returnTXIDOnly: true from createAction"
+    );
 }
 
 /// abortAction must find the action by the very reference createAction

@@ -24,6 +24,8 @@ pub struct PermissionsManagerConfig {
     pub require_protocol_permission_for_key_linkage: bool,
     /// Require protocol permission for `get_public_key`.
     pub require_protocol_permission_for_public_key: bool,
+    /// Require protocol permission for `get_public_key({identity_key: true})`.
+    pub require_permission_for_identity_key: bool,
     /// Require protocol permission for `verify_signature`.
     pub require_protocol_permission_for_signature_verification: bool,
     /// Require protocol permission for `verify_hmac`.
@@ -72,6 +74,7 @@ impl Default for PermissionsManagerConfig {
             require_protocol_permission_for_hmac: true,
             require_protocol_permission_for_key_linkage: true,
             require_protocol_permission_for_public_key: true,
+            require_permission_for_identity_key: true,
             require_protocol_permission_for_signature_verification: true,
             require_protocol_permission_for_hmac_verification: true,
             require_protocol_permission_for_decryption: true,
@@ -104,6 +107,7 @@ mod tests {
         assert!(config.require_protocol_permission_for_hmac);
         assert!(config.require_protocol_permission_for_key_linkage);
         assert!(config.require_protocol_permission_for_public_key);
+        assert!(config.require_permission_for_identity_key);
         assert!(config.require_protocol_permission_for_signature_verification);
         assert!(config.require_protocol_permission_for_hmac_verification);
         assert!(config.require_protocol_permission_for_decryption);

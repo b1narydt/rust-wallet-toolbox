@@ -469,8 +469,23 @@ pub async fn lookup_permission_tokens(
                     }
                     let sec_str = decrypt_token_field(inner, &fields[3], admin_originator).await?;
                     let sec_level = sec_str.parse::<u8>().unwrap_or(0);
+                    if let Some(want_sec) = filters.security_level {
+                        if sec_level != want_sec {
+                            continue;
+                        }
+                    }
                     let proto = decrypt_token_field(inner, &fields[4], admin_originator).await?;
+                    if let Some(ref want_proto) = filters.protocol {
+                        if &proto != want_proto {
+                            continue;
+                        }
+                    }
                     let cpty = decrypt_token_field(inner, &fields[5], admin_originator).await?;
+                    if let Some(ref want_cpty) = filters.counterparty {
+                        if sec_level == 2 && &cpty != want_cpty {
+                            continue;
+                        }
+                    }
 
                     if !filters.include_expired && is_token_expired(expiry_val) {
                         continue;

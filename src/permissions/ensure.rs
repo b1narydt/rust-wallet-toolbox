@@ -14,7 +14,6 @@ use super::cache::{DeduplicateResult, PermissionCache, MANIFEST_CACHE_TTL};
 use super::callbacks::fire_permission_callback;
 use super::config::PermissionsManagerConfig;
 use super::originator::normalize_originator;
-use super::p_module::detect_p_module_scheme;
 use super::token_crud::{lookup_permission_tokens, query_spent_since, TokenLookupFilters};
 use super::types::{PermissionRequest, PermissionResponse, PermissionType};
 use super::WalletPermissionsManager;
@@ -33,10 +32,11 @@ fn config_requires_protocol_check(config: &PermissionsManagerConfig, usage_type:
         "encrypting" => config.require_protocol_permission_for_encrypting,
         "hmac" => config.require_protocol_permission_for_hmac,
         "publicKey" => config.require_protocol_permission_for_public_key,
+        "identityKey" => config.require_permission_for_identity_key,
         "signatureVerification" => config.require_protocol_permission_for_signature_verification,
         "hmacVerification" => config.require_protocol_permission_for_hmac_verification,
         "decryption" => config.require_protocol_permission_for_decryption,
-        "keyLinkage" => config.require_protocol_permission_for_key_linkage,
+        "linkageRevelation" | "keyLinkage" => config.require_protocol_permission_for_key_linkage,
         _ => true, // Default: require check
     }
 }
@@ -224,7 +224,7 @@ async fn resolve_permission(
 /// Ensure the originator has protocol usage permission (DPACP).
 ///
 /// Flow: admin bypass -> security level 0 bypass -> admin protocol block ->
-/// config flag check -> P-Module delegation -> cache -> token -> callback.
+/// config flag check -> cache -> token -> callback.
 pub async fn ensure_protocol_permission(
     mgr: &WalletPermissionsManager,
     originator: &str,
@@ -269,16 +269,16 @@ pub async fn ensure_protocol_permission(
         return Ok(());
     }
 
-    // 5. P-Module delegation
-    if let Some(scheme_id) = detect_p_module_scheme(protocol) {
-        if mgr.has_permission_module(scheme_id) {
-            return Ok(());
-        }
-    }
-
-    // Build cache key and filters. The privileged flag is part of the cache key
-    // so a privileged request never hits a non-privileged cached grant.
-    let details = format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}");
+    // Build cache key and filters. The privileged flag and linkage-revelation
+    // usage class are part of the cache key so neither a privileged request nor
+    // a linkage revelation check can hit an ordinary cached protocol grant.
+    let usage_scope = if usage_type == "linkageRevelation" {
+        ":linkage"
+    } else {
+        ""
+    };
+    let details =
+        format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}{usage_scope}");
     let cache_key = PermissionCache::build_cache_key(
         &PermissionType::ProtocolPermission,
         &normalized,
