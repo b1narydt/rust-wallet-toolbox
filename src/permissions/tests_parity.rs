@@ -3527,3 +3527,91 @@ async fn test_sign_action_refuses_substituted_output_and_blocks_reference() {
         "blocked reference must not reach inner sign_action again"
     );
 }
+
+/// SF-2: Originator A signs a `noSend` action; originator B's `abortAction` by
+/// txid is refused, while originator A's `abortAction` by txid succeeds and
+/// retires the noSend record (matching TS 46935-46959, 47018-47034).
+#[tokio::test]
+async fn test_no_send_abort_by_txid_allows_creator_and_refuses_other_originator() {
+    use bsv::wallet::interfaces::CreateActionOptions;
+    use bsv::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
+    use std::collections::HashMap;
+
+    let script = p2pkh_script(0x55);
+    let wallet = Arc::new(ActionSigningMockWallet::new(vec![(script.clone(), 0)]));
+    let mut cfg = config_no_metadata();
+    cfg.require_basket_access_for_insertion = false;
+    let mgr = WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), cfg);
+
+    let mut create_args = args_with_outputs(vec![output_with_script(script, 0)]);
+    create_args.options = Some(CreateActionOptions {
+        sign_and_process: BooleanDefaultTrue(Some(false)),
+        no_send: BooleanDefaultFalse(Some(true)),
+        ..CreateActionOptions::default()
+    });
+    let created = mgr
+        .create_action(create_args, Some("originator-a.example"))
+        .await
+        .expect("noSend createAction must succeed");
+    let reference = created
+        .signable_transaction
+        .expect("sign-action returns signable_transaction")
+        .reference;
+
+    let signed = mgr
+        .sign_action(
+            SignActionArgs {
+                reference,
+                spends: HashMap::new(),
+                options: None,
+            },
+            Some("originator-a.example"),
+        )
+        .await
+        .expect("noSend signAction must succeed");
+    let txid = signed.txid.expect("signed noSend action has txid");
+
+    // Originator B must be refused when trying to abort A's signed noSend action by txid.
+    let err_b = mgr
+        .abort_action(
+            AbortActionArgs {
+                reference: txid.as_bytes().to_vec(),
+            },
+            Some("originator-b.example"),
+        )
+        .await
+        .expect_err("originator B must not abort originator A's signed noSend action");
+    assert!(
+        err_b.to_string().contains("different originator"),
+        "expected cross-originator refusal, got: {err_b}"
+    );
+    assert!(
+        wallet.abort_calls.lock().unwrap().is_empty(),
+        "refused abort must not reach inner wallet"
+    );
+
+    // Originator A can abort its own signed noSend action by txid (case-insensitive).
+    let aborted = mgr
+        .abort_action(
+            AbortActionArgs {
+                reference: txid.to_ascii_uppercase().into_bytes(),
+            },
+            Some("originator-a.example"),
+        )
+        .await
+        .expect("originator A must be able to abort its own signed noSend action by txid");
+    assert!(aborted.aborted);
+    assert_eq!(wallet.abort_calls.lock().unwrap().len(), 1);
+
+    // After a successful abort, the noSend record is retired.
+    let err_repeat = mgr
+        .abort_action(
+            AbortActionArgs {
+                reference: txid.into_bytes(),
+            },
+            Some("originator-a.example"),
+        )
+        .await
+        .expect_err("retired noSend action must not remain abortable");
+    assert!(err_repeat.to_string().contains("not issued"));
+}

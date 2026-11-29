@@ -51,18 +51,18 @@ use bsv::transaction::transaction_input::TransactionInput;
 use bsv::transaction::Transaction;
 
 use bsv::wallet::interfaces::{
-    AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AuthenticatedResult, Certificate,
-    CreateActionArgs, CreateActionOptions, CreateActionResult, CreateHmacArgs, CreateHmacResult,
-    CreateSignatureArgs, CreateSignatureResult, DecryptArgs, DecryptResult,
-    DiscoverByAttributesArgs, DiscoverByIdentityKeyArgs, DiscoverCertificatesResult, EncryptArgs,
-    EncryptResult, GetHeaderArgs, GetHeaderResult, GetHeightResult, GetNetworkResult,
+    AbortActionArgs, AbortActionResult, AcquireCertificateArgs, ActionResultStatus,
+    AuthenticatedResult, Certificate, CreateActionArgs, CreateActionOptions, CreateActionResult,
+    CreateHmacArgs, CreateHmacResult, CreateSignatureArgs, CreateSignatureResult, DecryptArgs,
+    DecryptResult, DiscoverByAttributesArgs, DiscoverByIdentityKeyArgs, DiscoverCertificatesResult,
+    EncryptArgs, EncryptResult, GetHeaderArgs, GetHeaderResult, GetHeightResult, GetNetworkResult,
     GetPublicKeyArgs, GetPublicKeyResult, GetVersionResult, InternalizeActionArgs,
     InternalizeActionResult, InternalizeOutput, ListActionsArgs, ListActionsResult,
     ListCertificatesArgs, ListCertificatesResult, ListOutputsArgs, ListOutputsResult,
     ProveCertificateArgs, ProveCertificateResult, RelinquishCertificateArgs,
     RelinquishCertificateResult, RelinquishOutputArgs, RelinquishOutputResult,
     RevealCounterpartyKeyLinkageArgs, RevealCounterpartyKeyLinkageResult,
-    RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SignActionArgs,
+    RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SendWithResult, SignActionArgs,
     SignActionOptions, SignActionResult, SignActionSpend, VerifyHmacArgs, VerifyHmacResult,
     VerifySignatureArgs, VerifySignatureResult, WalletInterface,
 };
@@ -82,6 +82,11 @@ use types::{
 // WalletPermissionsManager
 // ---------------------------------------------------------------------------
 
+struct NoSendActionRecord {
+    originator: String,
+    references: HashSet<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct PendingActionState {
     originators: HashMap<Vec<u8>, String>,
@@ -90,6 +95,8 @@ struct PendingActionState {
     modules: HashMap<Vec<u8>, Vec<Arc<dyn PermissionsModule>>>,
     create_args: HashMap<Vec<u8>, CreateActionArgs>,
     templates: HashMap<Vec<u8>, Transaction>,
+    no_send_actions: HashMap<String, NoSendActionRecord>,
+    no_send_action_references: HashMap<Vec<u8>, String>,
 }
 
 /// Wraps an inner `WalletInterface` with permission management.
@@ -410,6 +417,110 @@ impl WalletPermissionsManager {
                 self.clear_pending_action(reference);
             }
         }
+    }
+
+    /// Lets the originator that created a signed `noSend` action, and only it,
+    /// abort it later by txid (or by its original signable reference when signed
+    /// via `signAction`).
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.recordNoSendAction` (TS 46935-46946).
+    fn record_no_send_action(&self, txid: &str, originator: &str, reference: Option<&[u8]>) {
+        let key = txid.to_ascii_lowercase();
+        let mut state = self.pending_actions.lock().unwrap();
+        let entry =
+            state
+                .no_send_actions
+                .entry(key.clone())
+                .or_insert_with(|| NoSendActionRecord {
+                    originator: originator.to_string(),
+                    references: HashSet::new(),
+                });
+        entry.originator = originator.to_string();
+        if let Some(ref_bytes) = reference {
+            let ref_vec = ref_bytes.to_vec();
+            entry.references.insert(ref_vec.clone());
+            state.no_send_action_references.insert(ref_vec, key);
+        }
+    }
+
+    /// Removes a tracked `noSend` action and any associated reference aliases.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.forgetNoSendAction` (TS 46947-46952).
+    fn forget_no_send_action(&self, key: &str) {
+        let mut state = self.pending_actions.lock().unwrap();
+        if let Some(action) = state.no_send_actions.remove(key) {
+            for reference in action.references {
+                if state
+                    .no_send_action_references
+                    .get(&reference)
+                    .is_some_and(|k| k == key)
+                {
+                    state.no_send_action_references.remove(&reference);
+                }
+            }
+        }
+    }
+
+    /// Positive broadcast/queue results (`sending` or `unproven`) retire `noSend`
+    /// ownership; `failed` entries remain retryable and abortable.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.forgetSentNoSendActions` (TS 46954-46956).
+    fn forget_sent_no_send_actions(&self, results: Option<&[SendWithResult]>) {
+        let Some(results) = results else {
+            return;
+        };
+        for result in results {
+            if matches!(
+                result.status,
+                ActionResultStatus::Sending | ActionResultStatus::Unproven
+            ) {
+                self.forget_no_send_action(&result.txid.to_ascii_lowercase());
+            }
+        }
+    }
+
+    /// Retires tracked `noSend` actions reported as `sending` or `unproven`
+    /// inside a `WERR_REVIEW_ACTIONS` error payload.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.forgetSentNoSendActionsInError` (TS 46957-46959).
+    /// Because `bsv::wallet::error::WalletError::ReviewActions(String)` carries
+    /// a string payload rather than a typed `Vec<SendWithResult>`, this parses a
+    /// JSON `sendWithResults` field when present.
+    fn forget_sent_no_send_actions_in_error(&self, err: &bsv::wallet::error::WalletError) {
+        if let bsv::wallet::error::WalletError::ReviewActions(payload) = err {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ReviewPayload {
+                send_with_results: Option<Vec<SendWithResult>>,
+            }
+            if let Ok(parsed) = serde_json::from_str::<ReviewPayload>(payload) {
+                self.forget_sent_no_send_actions(parsed.send_with_results.as_deref());
+            }
+        }
+    }
+
+    /// Resolves an `abortAction` reference to its lowercased `noSend` txid key.
+    ///
+    /// Checks recorded signable-reference aliases first, then direct UTF-8 txid
+    /// bytes, and finally the canonical base64 re-encoding of 48-byte wire
+    /// references (matching `storage::methods::abort_action` for TS clients).
+    fn resolve_no_send_key(state: &PendingActionState, reference: &[u8]) -> Option<String> {
+        if let Some(key) = state.no_send_action_references.get(reference) {
+            return Some(key.clone());
+        }
+        if let Ok(text) = std::str::from_utf8(reference) {
+            let lower = text.to_ascii_lowercase();
+            if state.no_send_actions.contains_key(&lower) {
+                return Some(lower);
+            }
+        }
+        if reference.len() == 48 {
+            let b64 = BASE64_STANDARD.encode(reference).to_ascii_lowercase();
+            if state.no_send_actions.contains_key(&b64) {
+                return Some(b64);
+            }
+        }
+        None
     }
 
     /// Parses Atomic BEEF bytes into the subject `Transaction`.
@@ -1141,102 +1252,117 @@ impl WalletInterface for WalletPermissionsManager {
         let p_modules: Vec<Arc<dyn PermissionsModule>> =
             p_modules_by_scheme.into_values().collect();
 
-        let (result, module_args, requested_outputs) = if !p_modules.is_empty() {
-            let mut transformed = args;
-            for module in &p_modules {
-                match module
-                    .on_request(PermissionsModuleRequest {
-                        method: "createAction".to_string(),
-                        args: PermissionsModuleArgs::CreateAction(transformed),
-                        originator: o.to_string(),
-                        action: None,
-                    })
-                    .await?
-                {
-                    PermissionsModuleArgs::CreateAction(next_args) => transformed = next_args,
-                    other => {
-                        return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
-                            "P-module returned {} args for createAction",
-                            other.method()
-                        )));
+        let create_step = async {
+            if !p_modules.is_empty() {
+                let mut transformed = args;
+                for module in &p_modules {
+                    match module
+                        .on_request(PermissionsModuleRequest {
+                            method: "createAction".to_string(),
+                            args: PermissionsModuleArgs::CreateAction(transformed),
+                            originator: o.to_string(),
+                            action: None,
+                        })
+                        .await?
+                    {
+                        PermissionsModuleArgs::CreateAction(next_args) => transformed = next_args,
+                        other => {
+                            return Err(bsv::wallet::error::WalletError::InvalidParameter(
+                                format!(
+                                    "P-module returned {} args for createAction",
+                                    other.method()
+                                ),
+                            ));
+                        }
                     }
                 }
-            }
-            let module_args = transformed.clone();
+                let module_args = transformed.clone();
 
-            // Encrypt P-basket custom instructions as the permission modules left them.
-            if self.config.encrypt_wallet_metadata {
-                if let Some(outputs) = transformed.outputs.as_mut() {
-                    for output in outputs.iter_mut() {
-                        let is_p_basket = output
-                            .basket
-                            .as_deref()
-                            .is_some_and(|b| b.starts_with("p "));
-                        if is_p_basket {
-                            if let Some(ref ci) = output.custom_instructions {
-                                output.custom_instructions = Some(
-                                    metadata::encrypt_action_metadata(
-                                        self.inner.as_ref(),
-                                        ci,
-                                        &self.admin_originator,
-                                    )
-                                    .await?,
-                                );
+                // Encrypt P-basket custom instructions as the permission modules left them.
+                if self.config.encrypt_wallet_metadata {
+                    if let Some(outputs) = transformed.outputs.as_mut() {
+                        for output in outputs.iter_mut() {
+                            let is_p_basket = output
+                                .basket
+                                .as_deref()
+                                .is_some_and(|b| b.starts_with("p "));
+                            if is_p_basket {
+                                if let Some(ref ci) = output.custom_instructions {
+                                    output.custom_instructions = Some(
+                                        metadata::encrypt_action_metadata(
+                                            self.inner.as_ref(),
+                                            ci,
+                                            &self.admin_originator,
+                                        )
+                                        .await?,
+                                    );
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = transformed
-                .outputs
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|out| (out.locking_script.clone(), out.satoshis))
-                .collect();
+                let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = transformed
+                    .outputs
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|out| (out.locking_script.clone(), out.satoshis))
+                    .collect();
 
-            let mut create_result = self.inner.create_action(transformed, originator).await?;
+                let mut create_result = self.inner.create_action(transformed, originator).await?;
 
-            for module in p_modules.iter().rev() {
-                match module
-                    .on_response(
-                        PermissionsModuleResult::CreateAction(create_result),
-                        PermissionsModuleResponseContext {
-                            method: "createAction".to_string(),
-                            originator: o.to_string(),
-                            action: None,
-                        },
-                    )
-                    .await?
-                {
-                    PermissionsModuleResult::CreateAction(next_res) => create_result = next_res,
-                    _ => {
-                        return Err(bsv::wallet::error::WalletError::Internal(
-                            "P-module returned mismatched result type for createAction".into(),
-                        ));
+                for module in p_modules.iter().rev() {
+                    match module
+                        .on_response(
+                            PermissionsModuleResult::CreateAction(create_result),
+                            PermissionsModuleResponseContext {
+                                method: "createAction".to_string(),
+                                originator: o.to_string(),
+                                action: None,
+                            },
+                        )
+                        .await?
+                    {
+                        PermissionsModuleResult::CreateAction(next_res) => create_result = next_res,
+                        _ => {
+                            return Err(bsv::wallet::error::WalletError::Internal(
+                                "P-module returned mismatched result type for createAction".into(),
+                            ));
+                        }
                     }
                 }
+
+                Ok::<_, bsv::wallet::error::WalletError>((
+                    create_result,
+                    Some(module_args),
+                    requested_outputs,
+                ))
+            } else {
+                // Capture the caller-requested (locking script, satoshis) pairs before
+                // `args` is consumed.
+                let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = args
+                    .outputs
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|out| (out.locking_script.clone(), out.satoshis))
+                    .collect();
+
+                let create_result = self.inner.create_action(args, originator).await?;
+
+                Ok::<_, bsv::wallet::error::WalletError>((create_result, None, requested_outputs))
             }
-
-            (create_result, Some(module_args), requested_outputs)
-        } else {
-            // Capture the caller-requested (locking script, satoshis) pairs before
-            // `args` is consumed.
-            let requested_outputs: Vec<(Option<Vec<u8>>, u64)> = args
-                .outputs
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|out| (out.locking_script.clone(), out.satoshis))
-                .collect();
-
-            let create_result = self.inner.create_action(args, originator).await?;
-
-            (create_result, None, requested_outputs)
+        }
+        .await;
+        let (mut result, module_args, requested_outputs) = match create_step {
+            Ok(v) => v,
+            Err(err) => {
+                self.forget_sent_no_send_actions_in_error(&err);
+                return Err(err);
+            }
         };
-
-        let mut result = result;
+        self.forget_sent_no_send_actions(result.send_with_results.as_deref());
         if let Some(signable) = result.signable_transaction.as_ref() {
             let reference = signable.reference.clone();
             self.bind_pending_action(
@@ -1301,12 +1427,19 @@ impl WalletInterface for WalletPermissionsManager {
                     let sign_result = self.inner.sign_action(sign_args, originator).await?;
                     self.assert_authorized_sign_result(&reference, &spends, &sign_result)?;
                     self.clear_pending_action(&reference);
+                    if no_send {
+                        if let Some(ref txid) = sign_result.txid {
+                            self.record_no_send_action(txid, o, None);
+                        }
+                    }
+                    self.forget_sent_no_send_actions(sign_result.send_with_results.as_deref());
                     Ok::<SignActionResult, bsv::wallet::error::WalletError>(sign_result)
                 }
                 .await;
                 let sign_result = match sign_step {
                     Ok(r) => r,
                     Err(err) => {
+                        self.forget_sent_no_send_actions_in_error(&err);
                         self.block_and_abort_action(&reference).await;
                         return Err(err);
                     }
@@ -1383,6 +1516,12 @@ impl WalletInterface for WalletPermissionsManager {
             let result = self.inner.sign_action(transformed, originator).await?;
             self.assert_authorized_sign_result(&reference, &spends, &result)?;
             self.clear_pending_action(&reference);
+            if no_send {
+                if let Some(ref txid) = result.txid {
+                    self.record_no_send_action(txid, o, Some(&reference));
+                }
+            }
+            self.forget_sent_no_send_actions(result.send_with_results.as_deref());
             Ok::<SignActionResult, bsv::wallet::error::WalletError>(result)
         }
         .await;
@@ -1390,6 +1529,7 @@ impl WalletInterface for WalletPermissionsManager {
         let result = match sign_step {
             Ok(r) => r,
             Err(err) => {
+                self.forget_sent_no_send_actions_in_error(&err);
                 self.block_and_abort_action(&reference).await;
                 return Err(err);
             }
@@ -1406,12 +1546,32 @@ impl WalletInterface for WalletPermissionsManager {
     ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
         let reference = args.reference.clone();
+        let (no_send_key, no_send_originator) = {
+            let state = self.pending_actions.lock().unwrap();
+            let key = Self::resolve_no_send_key(&state, &reference);
+            let owner = key
+                .as_deref()
+                .and_then(|k| state.no_send_actions.get(k))
+                .map(|rec| rec.originator.clone());
+            (key, owner)
+        };
         if !self.is_admin(originator) {
-            self.assert_pending_action_originator(&reference, o, true)?;
+            match no_send_originator {
+                None => self.assert_pending_action_originator(&reference, o, true)?,
+                Some(expected) if expected != o => {
+                    return Err(bsv::wallet::error::WalletError::Internal(
+                        "The action reference belongs to a different originator.".to_string(),
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         let result = self.inner.abort_action(args, originator).await?;
         if result.aborted {
             self.clear_pending_action(&reference);
+            if let Some(ref key) = no_send_key {
+                self.forget_no_send_action(key);
+            }
         }
         Ok(result)
     }
