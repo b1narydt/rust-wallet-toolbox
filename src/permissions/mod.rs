@@ -1368,6 +1368,18 @@ impl WalletInterface for WalletPermissionsManager {
             )
             .await?;
         }
+        if args.identity_key {
+            ensure::ensure_protocol_permission(
+                self,
+                o,
+                "identity key retrieval",
+                1,
+                "self",
+                args.privileged,
+                "identityKey",
+            )
+            .await?;
+        }
         self.inner.get_public_key(args, originator).await
     }
 

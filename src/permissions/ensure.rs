@@ -32,6 +32,7 @@ fn config_requires_protocol_check(config: &PermissionsManagerConfig, usage_type:
         "encrypting" => config.require_protocol_permission_for_encrypting,
         "hmac" => config.require_protocol_permission_for_hmac,
         "publicKey" => config.require_protocol_permission_for_public_key,
+        "identityKey" => config.require_permission_for_identity_key,
         "signatureVerification" => config.require_protocol_permission_for_signature_verification,
         "hmacVerification" => config.require_protocol_permission_for_hmac_verification,
         "decryption" => config.require_protocol_permission_for_decryption,

@@ -1910,3 +1910,248 @@ async fn test_get_version_appends_brc205_capabilities() {
         "wallet-0.11.0; brc99-base=1; brc100-alpha=2.0; brc206-sdx=1;"
     );
 }
+
+/// B-1: `getPublicKey({identityKey: true})` from a non-admin originator must
+/// check protocol `[1, "identity key retrieval"]` (usage `identityKey`) and
+/// refuse without calling the inner wallet when denied.
+#[tokio::test]
+async fn test_get_public_key_identity_key_requires_permission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingPubKeyWallet {
+        inner: StatefulWallet,
+        get_public_key_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WalletInterface for CountingPubKeyWallet {
+        async fn create_action(
+            &self,
+            a: CreateActionArgs,
+            o: Option<&str>,
+        ) -> Result<CreateActionResult, bsv::wallet::error::WalletError> {
+            self.inner.create_action(a, o).await
+        }
+        async fn sign_action(
+            &self,
+            a: SignActionArgs,
+            o: Option<&str>,
+        ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
+            self.inner.sign_action(a, o).await
+        }
+        async fn abort_action(
+            &self,
+            a: AbortActionArgs,
+            o: Option<&str>,
+        ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
+            self.inner.abort_action(a, o).await
+        }
+        async fn list_actions(
+            &self,
+            a: ListActionsArgs,
+            o: Option<&str>,
+        ) -> Result<ListActionsResult, bsv::wallet::error::WalletError> {
+            self.inner.list_actions(a, o).await
+        }
+        async fn internalize_action(
+            &self,
+            a: InternalizeActionArgs,
+            o: Option<&str>,
+        ) -> Result<InternalizeActionResult, bsv::wallet::error::WalletError> {
+            self.inner.internalize_action(a, o).await
+        }
+        async fn list_outputs(
+            &self,
+            a: ListOutputsArgs,
+            o: Option<&str>,
+        ) -> Result<ListOutputsResult, bsv::wallet::error::WalletError> {
+            self.inner.list_outputs(a, o).await
+        }
+        async fn relinquish_output(
+            &self,
+            a: RelinquishOutputArgs,
+            o: Option<&str>,
+        ) -> Result<RelinquishOutputResult, bsv::wallet::error::WalletError> {
+            self.inner.relinquish_output(a, o).await
+        }
+        async fn get_public_key(
+            &self,
+            a: GetPublicKeyArgs,
+            o: Option<&str>,
+        ) -> Result<GetPublicKeyResult, bsv::wallet::error::WalletError> {
+            self.get_public_key_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_public_key(a, o).await
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            a: RevealCounterpartyKeyLinkageArgs,
+            o: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, bsv::wallet::error::WalletError> {
+            self.inner.reveal_counterparty_key_linkage(a, o).await
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            a: RevealSpecificKeyLinkageArgs,
+            o: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, bsv::wallet::error::WalletError> {
+            self.inner.reveal_specific_key_linkage(a, o).await
+        }
+        async fn encrypt(
+            &self,
+            a: EncryptArgs,
+            o: Option<&str>,
+        ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
+            self.inner.encrypt(a, o).await
+        }
+        async fn decrypt(
+            &self,
+            a: DecryptArgs,
+            o: Option<&str>,
+        ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
+            self.inner.decrypt(a, o).await
+        }
+        async fn create_hmac(
+            &self,
+            a: CreateHmacArgs,
+            o: Option<&str>,
+        ) -> Result<CreateHmacResult, bsv::wallet::error::WalletError> {
+            self.inner.create_hmac(a, o).await
+        }
+        async fn verify_hmac(
+            &self,
+            a: VerifyHmacArgs,
+            o: Option<&str>,
+        ) -> Result<VerifyHmacResult, bsv::wallet::error::WalletError> {
+            self.inner.verify_hmac(a, o).await
+        }
+        async fn create_signature(
+            &self,
+            a: CreateSignatureArgs,
+            o: Option<&str>,
+        ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
+            self.inner.create_signature(a, o).await
+        }
+        async fn verify_signature(
+            &self,
+            a: VerifySignatureArgs,
+            o: Option<&str>,
+        ) -> Result<VerifySignatureResult, bsv::wallet::error::WalletError> {
+            self.inner.verify_signature(a, o).await
+        }
+        async fn acquire_certificate(
+            &self,
+            a: AcquireCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<Certificate, bsv::wallet::error::WalletError> {
+            self.inner.acquire_certificate(a, o).await
+        }
+        async fn list_certificates(
+            &self,
+            a: ListCertificatesArgs,
+            o: Option<&str>,
+        ) -> Result<ListCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.list_certificates(a, o).await
+        }
+        async fn prove_certificate(
+            &self,
+            a: ProveCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<ProveCertificateResult, bsv::wallet::error::WalletError> {
+            self.inner.prove_certificate(a, o).await
+        }
+        async fn relinquish_certificate(
+            &self,
+            a: RelinquishCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, bsv::wallet::error::WalletError> {
+            self.inner.relinquish_certificate(a, o).await
+        }
+        async fn discover_by_identity_key(
+            &self,
+            a: DiscoverByIdentityKeyArgs,
+            o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.discover_by_identity_key(a, o).await
+        }
+        async fn discover_by_attributes(
+            &self,
+            a: DiscoverByAttributesArgs,
+            o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.discover_by_attributes(a, o).await
+        }
+        async fn is_authenticated(
+            &self,
+            o: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            self.inner.is_authenticated(o).await
+        }
+        async fn wait_for_authentication(
+            &self,
+            o: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            self.inner.wait_for_authentication(o).await
+        }
+        async fn get_height(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetHeightResult, bsv::wallet::error::WalletError> {
+            self.inner.get_height(o).await
+        }
+        async fn get_header_for_height(
+            &self,
+            a: GetHeaderArgs,
+            o: Option<&str>,
+        ) -> Result<GetHeaderResult, bsv::wallet::error::WalletError> {
+            self.inner.get_header_for_height(a, o).await
+        }
+        async fn get_network(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetNetworkResult, bsv::wallet::error::WalletError> {
+            self.inner.get_network(o).await
+        }
+        async fn get_version(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
+            self.inner.get_version(o).await
+        }
+    }
+
+    let wallet = Arc::new(CountingPubKeyWallet {
+        inner: StatefulWallet::new(),
+        get_public_key_calls: AtomicUsize::new(0),
+    });
+    let mgr = WalletPermissionsManager::new(
+        wallet.clone(),
+        ADMIN.to_string(),
+        PermissionsManagerConfig::default(),
+    );
+
+    let res = mgr
+        .get_public_key(
+            GetPublicKeyArgs {
+                identity_key: true,
+                protocol_id: None,
+                key_id: None,
+                counterparty: None,
+                privileged: false,
+                privileged_reason: None,
+                for_self: None,
+                seek_permission: None,
+            },
+            Some("unpermitted.example.com"),
+        )
+        .await;
+
+    assert!(
+        res.is_err(),
+        "non-admin getPublicKey(identityKey: true) must be refused without a grant"
+    );
+    assert_eq!(
+        wallet.get_public_key_calls.load(Ordering::SeqCst),
+        0,
+        "inner wallet must not see get_public_key when identity key permission is denied"
+    );
+}
