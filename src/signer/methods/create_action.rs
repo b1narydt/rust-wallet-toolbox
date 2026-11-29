@@ -165,7 +165,9 @@ pub async fn signer_create_action(
     // processAction (index.client.mjs:11314-11329): when !is_new_tx (e.g. a
     // sendWith-only release with no inputs or outputs), skip storage create,
     // tx build, signing, and new-tx broadcast, and go straight to storage
-    // process_action with is_new_tx = false.
+    // process_action with is_new_tx = false. Local Rust storage currently
+    // refuses `is_delayed == false` (`acceptDelayedBroadcast: false`) on this
+    // path with `InvalidParameter` rather than silently queuing delayed send.
     if !args.is_new_tx {
         let process_args = StorageProcessActionArgs {
             is_new_tx: false,

@@ -4,6 +4,8 @@
 //! updates Transaction and Output records, handles status state machine.
 //! Ported from wallet-toolbox/src/storage/methods/processAction.ts.
 
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use bsv::wallet::interfaces::{ActionResultStatus, SendWithResult};
 use chrono::Utc;
@@ -13,12 +15,16 @@ use crate::error::{WalletError, WalletResult};
 use crate::status::{ProvenTxReqStatus, TransactionStatus};
 use crate::storage::action_types::{StorageProcessActionArgs, StorageProcessActionResult};
 use crate::storage::find_args::{
-    FindOutputsArgs, FindProvenTxReqsArgs, FindTransactionsArgs, OutputPartial, ProvenTxReqPartial,
-    TransactionPartial,
+    FindOutputsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs, FindTransactionsArgs, OutputPartial,
+    ProvenTxPartial, ProvenTxReqPartial, TransactionPartial,
 };
 use crate::storage::traits::reader_writer::StorageReaderWriter;
-use crate::storage::{verify_one, TrxToken};
+use crate::storage::{verify_one, verify_one_or_none, TrxToken};
 use crate::tables::ProvenTxReq;
+
+/// Maximum number of txids accepted in a single `sendWith` / post batch
+/// (TS `MAX_POST_BEEF_TXIDS = MAXIMUM_SEND_WITH_TRANSACTIONS = 1000`, `index.client.mjs:7144`).
+const MAX_POST_BEEF_TXIDS: usize = 1000;
 
 /// Status pair for ProvenTxReq and Transaction during processAction.
 struct ReqTxStatus {
@@ -45,8 +51,17 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
 
     if !args.is_new_tx {
         // A sendWith-only call releases durable noSend requests without
-        // creating a new transaction.
-        r.send_with_results = Some(schedule_send_with(storage, user_id, &args.send_with).await?);
+        // creating a new transaction. Immediate (`acceptDelayedBroadcast: false`)
+        // sendWith-only broadcast is not yet supported in Rust storage, so fail
+        // closed with `InvalidParameter` instead of silently queueing for the
+        // monitor and leaving `not_delayed_results` empty.
+        if !args.is_delayed {
+            return Err(WalletError::InvalidParameter {
+                parameter: "acceptDelayedBroadcast".to_string(),
+                must_be: "true for sendWith-only actions (immediate broadcast of sendWith-only batches is not yet supported)".to_string(),
+            });
+        }
+        r.send_with_results = Some(schedule_send_with(storage, &args.send_with).await?);
         return Ok(r);
     }
 
@@ -199,87 +214,112 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     // sendWith was explicitly requested, so ordinary delayed actions retain
     // their established result contract.
     if !args.send_with.is_empty() {
-        r.send_with_results = Some(schedule_send_with(storage, user_id, &txids_to_schedule).await?);
+        r.send_with_results = Some(schedule_send_with(storage, &txids_to_schedule).await?);
     }
 
     Ok(r)
 }
 
-/// Classify and durably schedule a `sendWith` batch.
+/// Lifecycle classification for a single txid in `schedule_send_with`
+/// (mirrors TS `classifyReqStatus` / `getReqDetailsForDelayedShare`, `index.client.mjs:7036-7050, 7511-7540`).
+enum ReqDetailStatus {
+    /// Already proven or already broadcast (`ProvenTx` exists or req is `unmined`/`callback`/`unconfirmed`/`completed`).
+    AlreadySent,
+    /// Ready to release (`sending`/`unsent`/`nosend`/`unprocessed` with non-empty `raw_tx`).
+    ReadyToSend(Box<ProvenTxReq>),
+    /// Missing, invalid status, or missing `raw_tx`.
+    Error,
+}
+
+struct ReqDetail {
+    txid: String,
+    status: ReqDetailStatus,
+}
+
+/// Normalize and validate `sendWith` txids per TS `normalizePostTxids` (`index.client.mjs:7168-7172`).
 ///
-/// This is the delayed half of TS `shareReqsWithWorld`: ready requests are
-/// made visible to the monitor as `unsent`, their owning transactions move to
-/// `sending`, and a multi-request call receives one shared batch identifier.
-/// Direct network posting remains in the signer/monitor layer, where Rust owns
-/// services and can rebuild BEEF immediately before broadcast.
+/// Rejects batches over `MAX_POST_BEEF_TXIDS`, non-64-hex txids, and duplicate txids
+/// with `WalletError::InvalidParameter`.
+fn normalize_post_txids(txids: &[String]) -> WalletResult<Vec<String>> {
+    if txids.len() > MAX_POST_BEEF_TXIDS {
+        return Err(WalletError::InvalidParameter {
+            parameter: "sendWith".to_string(),
+            must_be: format!("0 through {MAX_POST_BEEF_TXIDS} unique transaction IDs"),
+        });
+    }
+    let mut seen = HashSet::with_capacity(txids.len());
+    let mut normalized = Vec::with_capacity(txids.len());
+    for (index, txid) in txids.iter().enumerate() {
+        if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(WalletError::InvalidParameter {
+                parameter: format!("sendWith[{index}]"),
+                must_be: "exactly 32 hexadecimal bytes".to_string(),
+            });
+        }
+        let lower = txid.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "sendWith".to_string(),
+                must_be: format!("0 through {MAX_POST_BEEF_TXIDS} unique transaction IDs"),
+            });
+        }
+        normalized.push(lower);
+    }
+    Ok(normalized)
+}
+
+/// Parse `notify.transactionIds` from a `ProvenTxReq`'s JSON `notify` field.
+fn extract_notify_transaction_ids(notify: &str) -> Vec<i64> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(notify) else {
+        return vec![];
+    };
+    value
+        .get("transactionIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default()
+}
+
+/// Classify all txids in a `sendWith` batch and durably schedule them all-or-nothing
+/// for delayed broadcast.
+///
+/// Ports TS `shareReqsWithWorld` (`index.client.mjs:7541-7571`) for delayed batches:
+/// 1. Normalizes txids and rejects duplicates / malformed entries with `InvalidParameter`
+///    (TS `normalizePostTxids`).
+/// 2. Classifies every txid **before any write** (checking `ProvenTx` first, then
+///    `ProvenTxReq` status plus non-empty `raw_tx`, per TS
+///    `getReqDetailsForDelayedShare` and `classifyReqStatus`; unlike TS, Rust
+///    `storage_create_action` does not persist merged `input_beef` on wallet-funded
+///    transactions and `attempt_to_post_reqs_to_network` rebuilds BEEF on demand
+///    from storage, so `input_beef` may legitimately be `None`).
+/// 3. If any txid is neither `AlreadySent` nor `ReadyToSend`, performs **no updates**
+///    and reports `Unproven` for already-sent txids and `Failed` for all others
+///    (TS `classifyReqDetails`).
+/// 4. Otherwise, atomically updates all ready `ProvenTxReq` rows to `Unsent` (with a
+///    shared batch ID when `txids.len() > 1`) and updates the transactions listed in
+///    their `notify.transactionIds` to `Sending`.
+///
+/// Immediate (`acceptDelayedBroadcast: false`) broadcast on the `!is_new_tx` path is
+/// not supported here and is refused with `InvalidParameter` in `storage_process_action`.
 async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
     storage: &S,
-    user_id: i64,
     txids: &[String],
 ) -> WalletResult<Vec<SendWithResult>> {
-    if txids.is_empty() {
+    let normalized_txids = normalize_post_txids(txids)?;
+    if normalized_txids.is_empty() {
         return Ok(vec![]);
     }
 
-    let mut random = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut random);
-    let batch = (txids.len() > 1).then(|| base64::engine::general_purpose::STANDARD.encode(random));
     let trx = storage.begin_transaction().await?;
-    let mut results = Vec::with_capacity(txids.len());
 
-    for txid in txids {
-        let reqs = storage
-            .find_proven_tx_reqs(
-                &FindProvenTxReqsArgs {
-                    partial: ProvenTxReqPartial {
-                        txid: Some(txid.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                Some(&trx),
-            )
-            .await?;
-        let Some(req) = reqs.into_iter().next() else {
-            results.push(SendWithResult {
-                txid: txid.clone(),
-                status: ActionResultStatus::Failed,
-            });
-            continue;
-        };
-
-        let ready = matches!(
-            req.status,
-            ProvenTxReqStatus::Sending
-                | ProvenTxReqStatus::Unsent
-                | ProvenTxReqStatus::Nosend
-                | ProvenTxReqStatus::Unprocessed
-        ) && !req.raw_tx.is_empty();
-        let already_sent = matches!(
-            req.status,
-            ProvenTxReqStatus::Unmined
-                | ProvenTxReqStatus::Callback
-                | ProvenTxReqStatus::Unconfirmed
-                | ProvenTxReqStatus::Completed
-        );
-
-        let result_status = if ready {
+    // Phase 1: Classify every txid before performing any database writes.
+    let mut details = Vec::with_capacity(normalized_txids.len());
+    for txid in &normalized_txids {
+        let proven = verify_one_or_none(
             storage
-                .update_proven_tx_req(
-                    req.proven_tx_req_id,
-                    &ProvenTxReqPartial {
-                        status: Some(ProvenTxReqStatus::Unsent),
-                        batch: batch.clone(),
-                        ..Default::default()
-                    },
-                    Some(&trx),
-                )
-                .await?;
-            let transactions = storage
-                .find_transactions(
-                    &FindTransactionsArgs {
-                        partial: TransactionPartial {
-                            user_id: Some(user_id),
+                .find_proven_txs(
+                    &FindProvenTxsArgs {
+                        partial: ProvenTxPartial {
                             txid: Some(txid.clone()),
                             ..Default::default()
                         },
@@ -287,30 +327,129 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
                     },
                     Some(&trx),
                 )
-                .await?;
-            for transaction in transactions {
-                storage
-                    .update_transaction(
-                        transaction.transaction_id,
-                        &TransactionPartial {
-                            status: Some(TransactionStatus::Sending),
+                .await?,
+        )?;
+        if proven.is_some() {
+            details.push(ReqDetail {
+                txid: txid.clone(),
+                status: ReqDetailStatus::AlreadySent,
+            });
+            continue;
+        }
+
+        let req = verify_one_or_none(
+            storage
+                .find_proven_tx_reqs(
+                    &FindProvenTxReqsArgs {
+                        partial: ProvenTxReqPartial {
+                            txid: Some(txid.clone()),
                             ..Default::default()
                         },
-                        Some(&trx),
-                    )
-                    .await?;
-            }
-            ActionResultStatus::Sending
-        } else if already_sent {
-            ActionResultStatus::Unproven
-        } else {
-            ActionResultStatus::Failed
+                        ..Default::default()
+                    },
+                    Some(&trx),
+                )
+                .await?,
+        )?;
+        let status = match req {
+            None => ReqDetailStatus::Error,
+            Some(req) => match req.status {
+                ProvenTxReqStatus::Unmined
+                | ProvenTxReqStatus::Callback
+                | ProvenTxReqStatus::Unconfirmed
+                | ProvenTxReqStatus::Completed => ReqDetailStatus::AlreadySent,
+                ProvenTxReqStatus::Sending
+                | ProvenTxReqStatus::Unsent
+                | ProvenTxReqStatus::Nosend
+                | ProvenTxReqStatus::Unprocessed => {
+                    // Unlike TS (where `storage.createAction` persists `inputBEEF` onto
+                    // `transactions`), Rust `storage_create_action` leaves `transactions.input_beef`
+                    // as `None` for wallet-funded actions without external caller inputs, and
+                    // `monitor::helpers::attempt_to_post_reqs_to_network` rebuilds BEEF on demand
+                    // from storage. Only `raw_tx` is required here.
+                    if !req.raw_tx.is_empty() {
+                        ReqDetailStatus::ReadyToSend(Box::new(req))
+                    } else {
+                        ReqDetailStatus::Error
+                    }
+                }
+                ProvenTxReqStatus::Unknown
+                | ProvenTxReqStatus::Nonfinal
+                | ProvenTxReqStatus::Invalid
+                | ProvenTxReqStatus::DoubleSpend
+                | ProvenTxReqStatus::Unfail => ReqDetailStatus::Error,
+            },
         };
-        results.push(SendWithResult {
+        details.push(ReqDetail {
             txid: txid.clone(),
-            status: result_status,
+            status,
         });
     }
+
+    // Phase 2: All-or-nothing gate (TS `classifyReqDetails`, index.client.mjs:7487-7502).
+    let complete = details.iter().all(|d| {
+        matches!(
+            d.status,
+            ReqDetailStatus::AlreadySent | ReqDetailStatus::ReadyToSend(_)
+        )
+    });
+    let mut results = Vec::with_capacity(details.len());
+    let mut ready_to_send_reqs = Vec::new();
+    for detail in details {
+        let status = match detail.status {
+            ReqDetailStatus::AlreadySent => ActionResultStatus::Unproven,
+            ReqDetailStatus::ReadyToSend(req) if complete => {
+                ready_to_send_reqs.push(*req);
+                ActionResultStatus::Sending
+            }
+            ReqDetailStatus::ReadyToSend(_) | ReqDetailStatus::Error => ActionResultStatus::Failed,
+        };
+        results.push(SendWithResult {
+            txid: detail.txid,
+            status,
+        });
+    }
+
+    if !complete || ready_to_send_reqs.is_empty() {
+        storage.commit_transaction(trx).await?;
+        return Ok(results);
+    }
+
+    // Phase 3: Atomically schedule every ready req and its notify.transactionIds.
+    let mut random = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut random);
+    let batch = (normalized_txids.len() > 1)
+        .then(|| base64::engine::general_purpose::STANDARD.encode(random));
+
+    let mut transaction_ids = Vec::new();
+    for req in &ready_to_send_reqs {
+        storage
+            .update_proven_tx_req(
+                req.proven_tx_req_id,
+                &ProvenTxReqPartial {
+                    status: Some(ProvenTxReqStatus::Unsent),
+                    batch: batch.clone(),
+                    ..Default::default()
+                },
+                Some(&trx),
+            )
+            .await?;
+        transaction_ids.extend(extract_notify_transaction_ids(&req.notify));
+    }
+
+    for transaction_id in transaction_ids {
+        storage
+            .update_transaction(
+                transaction_id,
+                &TransactionPartial {
+                    status: Some(TransactionStatus::Sending),
+                    ..Default::default()
+                },
+                Some(&trx),
+            )
+            .await?;
+    }
+
     storage.commit_transaction(trx).await?;
     Ok(results)
 }
@@ -627,7 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_with_releases_nosend_requests_as_a_durable_batch() {
-        let (storage, user_id, _tx_id, _reference) = setup_test_storage().await;
+        let (storage, _user_id, _tx_id, _reference) = setup_test_storage().await;
         let now = Utc::now().naive_utc();
         let txids = vec![
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
@@ -657,7 +796,7 @@ mod tests {
                 .expect("insert noSend request");
         }
 
-        let results = schedule_send_with(&storage, user_id, &txids)
+        let results = schedule_send_with(&storage, &txids)
             .await
             .expect("schedule batch");
         assert!(results
@@ -678,5 +817,124 @@ mod tests {
         assert!(reqs.iter().all(|req| {
             req.status == ProvenTxReqStatus::Unsent && req.batch.as_deref() == Some(&batch)
         }));
+    }
+
+    #[tokio::test]
+    async fn test_send_with_only_is_all_or_nothing_when_any_txid_is_unknown() {
+        let (storage, user_id, _tx_id, _reference) = setup_test_storage().await;
+        let now = Utc::now().naive_utc();
+        let ready_txid =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let unknown_txid =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+
+        let nosend_tx_id = storage
+            .insert_transaction(
+                &Transaction {
+                    created_at: now,
+                    updated_at: now,
+                    transaction_id: 0,
+                    user_id,
+                    proven_tx_id: None,
+                    status: TransactionStatus::Nosend,
+                    reference: "nosend-tx-a".to_string(),
+                    is_outgoing: true,
+                    satoshis: -100,
+                    description: "held noSend tx A".to_string(),
+                    version: Some(1),
+                    lock_time: Some(0),
+                    txid: Some(ready_txid.clone()),
+                    input_beef: Some(vec![4, 5, 6]),
+                    raw_tx: Some(vec![1, 2, 3]),
+                },
+                None,
+            )
+            .await
+            .expect("insert noSend tx A");
+
+        storage
+            .insert_proven_tx_req(
+                &ProvenTxReq {
+                    created_at: now,
+                    updated_at: now,
+                    proven_tx_req_id: 0,
+                    proven_tx_id: None,
+                    status: ProvenTxReqStatus::Nosend,
+                    attempts: 0,
+                    notified: false,
+                    txid: ready_txid.clone(),
+                    batch: None,
+                    history: "[]".to_string(),
+                    notify: format!("{{\"transactionIds\":[{nosend_tx_id}]}}"),
+                    raw_tx: vec![1, 2, 3],
+                    input_beef: Some(vec![4, 5, 6]),
+                },
+                None,
+            )
+            .await
+            .expect("insert noSend req A");
+
+        let args = StorageProcessActionArgs {
+            is_new_tx: false,
+            is_send_with: true,
+            is_no_send: false,
+            is_delayed: true,
+            reference: None,
+            txid: None,
+            raw_tx: None,
+            send_with: vec![ready_txid.clone(), unknown_txid.clone()],
+        };
+
+        let result = storage_process_action(&storage, user_id, &args, None)
+            .await
+            .expect("sendWith-only process_action returns per-txid failure results");
+
+        let reqs = storage
+            .find_proven_tx_reqs(
+                &FindProvenTxReqsArgs {
+                    partial: ProvenTxReqPartial {
+                        txid: Some(ready_txid.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("find req A");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].status,
+            ProvenTxReqStatus::Nosend,
+            "ready noSend req A must remain Nosend when batch contains unknown txid B"
+        );
+        assert!(reqs[0].batch.is_none());
+
+        let txs = storage
+            .find_transactions(
+                &FindTransactionsArgs {
+                    partial: TransactionPartial {
+                        transaction_id: Some(nosend_tx_id),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("find tx A");
+        assert_eq!(txs.len(), 1);
+        assert_eq!(
+            txs[0].status,
+            TransactionStatus::Nosend,
+            "held noSend tx A must remain Nosend when batch contains unknown txid B"
+        );
+
+        let swr = result.send_with_results.expect("send_with_results present");
+        assert_eq!(swr.len(), 2);
+        assert_eq!(swr[0].txid, ready_txid);
+        assert_eq!(swr[0].status, ActionResultStatus::Failed);
+        assert_eq!(swr[1].txid, unknown_txid);
+        assert_eq!(swr[1].status, ActionResultStatus::Failed);
     }
 }
