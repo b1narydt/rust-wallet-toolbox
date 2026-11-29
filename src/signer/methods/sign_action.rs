@@ -192,9 +192,11 @@ pub async fn signer_sign_action(
         }
     }
 
-    // returnTXIDOnly: check signAction's own option, falling back to createAction's
-    let return_txid_only = args.options.return_txid_only.0.unwrap_or(false)
-        || pending.args.options.return_txid_only.0.unwrap_or(false);
+    // returnTXIDOnly: explicit signAction value wins; inherit from createAction when omitted
+    let return_txid_only = merge_return_txid_only(
+        &args.options.return_txid_only,
+        &pending.args.options.return_txid_only,
+    );
 
     let result = SignerSignActionResult {
         txid: Some(txid),
@@ -208,6 +210,18 @@ pub async fn signer_sign_action(
     };
 
     Ok(result)
+}
+
+/// Merge `returnTXIDOnly` from `signAction` and the prior `createAction`.
+///
+/// Mirrors TS `mergePriorOptions` (`saOptions.returnTXIDOnly ??= caVargs.options.returnTXIDOnly`,
+/// `index.client.mjs:11377`): an explicit `Some(false)` on `signAction` overrides a prior
+/// `Some(true)` on `createAction`.
+fn merge_return_txid_only(
+    sign_option: &bsv::wallet::types::BooleanDefaultFalse,
+    prior_option: &bsv::wallet::types::BooleanDefaultFalse,
+) -> bool {
+    sign_option.0.or(prior_option.0).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -259,23 +273,30 @@ mod tests {
     fn test_return_txid_only_sign_action() {
         use bsv::wallet::types::BooleanDefaultFalse;
 
-        // signAction's own returnTXIDOnly takes effect
-        let sign_return = BooleanDefaultFalse(Some(true));
-        let prior_return = BooleanDefaultFalse(Some(false));
-        let return_txid_only = sign_return.0.unwrap_or(false) || prior_return.0.unwrap_or(false);
-        assert!(return_txid_only);
+        let cases = [
+            // Explicit false on signAction must override createAction's true
+            (
+                BooleanDefaultFalse(Some(false)),
+                BooleanDefaultFalse(Some(true)),
+                false,
+            ),
+            // Omitted on signAction inherits createAction's true
+            (
+                BooleanDefaultFalse(None),
+                BooleanDefaultFalse(Some(true)),
+                true,
+            ),
+            // Neither set defaults to false
+            (BooleanDefaultFalse(None), BooleanDefaultFalse(None), false),
+        ];
 
-        // Falls back to prior createAction's setting
-        let sign_return = BooleanDefaultFalse(None);
-        let prior_return = BooleanDefaultFalse(Some(true));
-        let return_txid_only = sign_return.0.unwrap_or(false) || prior_return.0.unwrap_or(false);
-        assert!(return_txid_only);
-
-        // Neither set → false
-        let sign_return = BooleanDefaultFalse(None);
-        let prior_return = BooleanDefaultFalse(None);
-        let return_txid_only = sign_return.0.unwrap_or(false) || prior_return.0.unwrap_or(false);
-        assert!(!return_txid_only);
+        for (sign_opt, prior_opt, expected) in &cases {
+            assert_eq!(
+                super::merge_return_txid_only(sign_opt, prior_opt),
+                *expected,
+                "merge_return_txid_only({sign_opt:?}, {prior_opt:?})"
+            );
+        }
     }
 
     #[test]
