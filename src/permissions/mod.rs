@@ -87,9 +87,18 @@ struct NoSendActionRecord {
     references: HashSet<Vec<u8>>,
 }
 
+/// Pending action and signed `noSend` state tracked across `createAction`,
+/// `signAction`, and `abortAction`.
+///
+/// Entries are not expired or bounded (matching TypeScript `WalletPermissionsManager`).
 #[derive(Default)]
 struct PendingActionState {
     originators: HashMap<Vec<u8>, String>,
+    /// Blocked references after a failed authorization or signing step.
+    ///
+    /// A concurrent failed `signAction` on a reference already signed and cleared
+    /// by another call can leave that reference blocked if the wallet refuses to
+    /// abort it (matching TypeScript `WalletPermissionsManager`).
     blocked: HashSet<Vec<u8>>,
     no_send: HashSet<Vec<u8>>,
     modules: HashMap<Vec<u8>, Vec<Arc<dyn PermissionsModule>>>,
@@ -114,6 +123,10 @@ pub struct WalletPermissionsManager {
     /// Registered P-Module handlers, keyed by scheme ID.
     permission_modules: HashMap<String, Arc<dyn PermissionsModule>>,
     /// Pending `createAction` state keyed by `signableTransaction.reference`.
+    ///
+    /// Pending entries are not expired (matching TypeScript), and a concurrent
+    /// failed `signAction` can leave an already-cleared reference in `blocked`
+    /// (matching TypeScript).
     pending_actions: Mutex<PendingActionState>,
     /// Optional async callbacks for permission request events.
     callbacks: Option<Arc<dyn callbacks::PermissionCallbacks>>,
