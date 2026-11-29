@@ -1445,6 +1445,10 @@ async fn test_p_module_routed_methods_table() {
         tags: None,
     }]);
     create_args.labels = Some(vec!["p demo payload".to_string()]);
+    create_args.options = Some(bsv::wallet::interfaces::CreateActionOptions {
+        sign_and_process: BooleanDefaultTrue(Some(false)),
+        ..bsv::wallet::interfaces::CreateActionOptions::default()
+    });
     let created = mgr.create_action(create_args, app).await.unwrap();
     let reference = created.signable_transaction.unwrap().reference;
 
@@ -2153,5 +2157,321 @@ async fn test_get_public_key_identity_key_requires_permission() {
         wallet.get_public_key_calls.load(Ordering::SeqCst),
         0,
         "inner wallet must not see get_public_key when identity key permission is denied"
+    );
+}
+
+/// S-1: `enforceSignAndProcess` refuses `signAndProcess=true` from non-admins,
+/// defaults `signAndProcess` to `false` on the inner wallet call, and on the
+/// p-module path signs through the module's `signAction` `on_request` /
+/// `on_response` hooks when the caller passed default options.
+#[tokio::test]
+async fn test_create_action_p_basket_default_options_runs_sign_action_hooks() {
+    use super::{
+        PermissionsModule, PermissionsModuleArgs, PermissionsModuleRequest,
+        PermissionsModuleResponseContext, PermissionsModuleResult,
+    };
+    use bsv::wallet::interfaces::CreateActionOptions;
+    use bsv::wallet::types::BooleanDefaultTrue;
+
+    struct SigningWallet {
+        inner: StatefulWallet,
+        seen_sign_and_process: Mutex<Vec<Option<bool>>>,
+        sign_calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl WalletInterface for SigningWallet {
+        async fn create_action(
+            &self,
+            a: CreateActionArgs,
+            o: Option<&str>,
+        ) -> Result<CreateActionResult, bsv::wallet::error::WalletError> {
+            self.seen_sign_and_process
+                .lock()
+                .unwrap()
+                .push(a.options.as_ref().and_then(|opts| opts.sign_and_process.0));
+            self.inner.create_action(a, o).await
+        }
+        async fn sign_action(
+            &self,
+            _a: SignActionArgs,
+            _o: Option<&str>,
+        ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
+            *self.sign_calls.lock().unwrap() += 1;
+            Ok(SignActionResult {
+                txid: Some("aa".repeat(32)),
+                tx: None,
+                send_with_results: None,
+            })
+        }
+        async fn abort_action(
+            &self,
+            a: AbortActionArgs,
+            o: Option<&str>,
+        ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
+            self.inner.abort_action(a, o).await
+        }
+        async fn list_actions(
+            &self,
+            a: ListActionsArgs,
+            o: Option<&str>,
+        ) -> Result<ListActionsResult, bsv::wallet::error::WalletError> {
+            self.inner.list_actions(a, o).await
+        }
+        async fn internalize_action(
+            &self,
+            a: InternalizeActionArgs,
+            o: Option<&str>,
+        ) -> Result<InternalizeActionResult, bsv::wallet::error::WalletError> {
+            self.inner.internalize_action(a, o).await
+        }
+        async fn list_outputs(
+            &self,
+            a: ListOutputsArgs,
+            o: Option<&str>,
+        ) -> Result<ListOutputsResult, bsv::wallet::error::WalletError> {
+            self.inner.list_outputs(a, o).await
+        }
+        async fn relinquish_output(
+            &self,
+            a: RelinquishOutputArgs,
+            o: Option<&str>,
+        ) -> Result<RelinquishOutputResult, bsv::wallet::error::WalletError> {
+            self.inner.relinquish_output(a, o).await
+        }
+        async fn get_public_key(
+            &self,
+            a: GetPublicKeyArgs,
+            o: Option<&str>,
+        ) -> Result<GetPublicKeyResult, bsv::wallet::error::WalletError> {
+            self.inner.get_public_key(a, o).await
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            a: RevealCounterpartyKeyLinkageArgs,
+            o: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, bsv::wallet::error::WalletError> {
+            self.inner.reveal_counterparty_key_linkage(a, o).await
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            a: RevealSpecificKeyLinkageArgs,
+            o: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, bsv::wallet::error::WalletError> {
+            self.inner.reveal_specific_key_linkage(a, o).await
+        }
+        async fn encrypt(
+            &self,
+            a: EncryptArgs,
+            o: Option<&str>,
+        ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
+            self.inner.encrypt(a, o).await
+        }
+        async fn decrypt(
+            &self,
+            a: DecryptArgs,
+            o: Option<&str>,
+        ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
+            self.inner.decrypt(a, o).await
+        }
+        async fn create_hmac(
+            &self,
+            a: CreateHmacArgs,
+            o: Option<&str>,
+        ) -> Result<CreateHmacResult, bsv::wallet::error::WalletError> {
+            self.inner.create_hmac(a, o).await
+        }
+        async fn verify_hmac(
+            &self,
+            a: VerifyHmacArgs,
+            o: Option<&str>,
+        ) -> Result<VerifyHmacResult, bsv::wallet::error::WalletError> {
+            self.inner.verify_hmac(a, o).await
+        }
+        async fn create_signature(
+            &self,
+            a: CreateSignatureArgs,
+            o: Option<&str>,
+        ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
+            self.inner.create_signature(a, o).await
+        }
+        async fn verify_signature(
+            &self,
+            a: VerifySignatureArgs,
+            o: Option<&str>,
+        ) -> Result<VerifySignatureResult, bsv::wallet::error::WalletError> {
+            self.inner.verify_signature(a, o).await
+        }
+        async fn acquire_certificate(
+            &self,
+            a: AcquireCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<Certificate, bsv::wallet::error::WalletError> {
+            self.inner.acquire_certificate(a, o).await
+        }
+        async fn list_certificates(
+            &self,
+            a: ListCertificatesArgs,
+            o: Option<&str>,
+        ) -> Result<ListCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.list_certificates(a, o).await
+        }
+        async fn prove_certificate(
+            &self,
+            a: ProveCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<ProveCertificateResult, bsv::wallet::error::WalletError> {
+            self.inner.prove_certificate(a, o).await
+        }
+        async fn relinquish_certificate(
+            &self,
+            a: RelinquishCertificateArgs,
+            o: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, bsv::wallet::error::WalletError> {
+            self.inner.relinquish_certificate(a, o).await
+        }
+        async fn discover_by_identity_key(
+            &self,
+            a: DiscoverByIdentityKeyArgs,
+            o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.discover_by_identity_key(a, o).await
+        }
+        async fn discover_by_attributes(
+            &self,
+            a: DiscoverByAttributesArgs,
+            o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, bsv::wallet::error::WalletError> {
+            self.inner.discover_by_attributes(a, o).await
+        }
+        async fn is_authenticated(
+            &self,
+            o: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            self.inner.is_authenticated(o).await
+        }
+        async fn wait_for_authentication(
+            &self,
+            o: Option<&str>,
+        ) -> Result<AuthenticatedResult, bsv::wallet::error::WalletError> {
+            self.inner.wait_for_authentication(o).await
+        }
+        async fn get_height(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetHeightResult, bsv::wallet::error::WalletError> {
+            self.inner.get_height(o).await
+        }
+        async fn get_header_for_height(
+            &self,
+            a: GetHeaderArgs,
+            o: Option<&str>,
+        ) -> Result<GetHeaderResult, bsv::wallet::error::WalletError> {
+            self.inner.get_header_for_height(a, o).await
+        }
+        async fn get_network(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetNetworkResult, bsv::wallet::error::WalletError> {
+            self.inner.get_network(o).await
+        }
+        async fn get_version(
+            &self,
+            o: Option<&str>,
+        ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
+            self.inner.get_version(o).await
+        }
+    }
+
+    struct HookTraceModule {
+        events: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PermissionsModule for HookTraceModule {
+        async fn on_request(
+            &self,
+            req: PermissionsModuleRequest,
+        ) -> Result<PermissionsModuleArgs, bsv::wallet::error::WalletError> {
+            self.events.lock().unwrap().push(format!(
+                "req:{}:ctx={}",
+                req.method,
+                req.action.is_some()
+            ));
+            Ok(req.args)
+        }
+
+        async fn on_response(
+            &self,
+            res: PermissionsModuleResult,
+            ctx: PermissionsModuleResponseContext,
+        ) -> Result<PermissionsModuleResult, bsv::wallet::error::WalletError> {
+            self.events.lock().unwrap().push(format!(
+                "res:{}:ctx={}",
+                ctx.method,
+                ctx.action.is_some()
+            ));
+            Ok(res)
+        }
+    }
+
+    let script = p2pkh_script(0x51);
+    let inner = StatefulWallet::new();
+    inner.set_signable_outputs(vec![(script.clone(), 0)]);
+    let wallet = Arc::new(SigningWallet {
+        inner,
+        seen_sign_and_process: Mutex::new(Vec::new()),
+        sign_calls: Mutex::new(0),
+    });
+    let module = Arc::new(HookTraceModule {
+        events: Mutex::new(Vec::new()),
+    });
+    let mut mgr =
+        WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), config_no_metadata());
+    mgr.register_module("demo".to_string(), module.clone());
+
+    let p_output = || bsv::wallet::interfaces::CreateActionOutput {
+        locking_script: Some(script.clone()),
+        satoshis: 0,
+        output_description: "p-basket out".to_string(),
+        basket: Some("p demo tokens".to_string()),
+        custom_instructions: None,
+        tags: None,
+    };
+
+    // 1. Non-admin explicitly passing signAndProcess=true must be refused.
+    let mut forbidden = args_with_outputs(vec![p_output()]);
+    forbidden.options = Some(CreateActionOptions {
+        sign_and_process: BooleanDefaultTrue(Some(true)),
+        ..CreateActionOptions::default()
+    });
+    let err = mgr
+        .create_action(forbidden, Some("app.example.com"))
+        .await
+        .expect_err("non-admin setting signAndProcess=true must be refused");
+    assert!(err.to_string().contains("signAndProcess=true"));
+
+    // 2. Default options (options: None) forces signAndProcess=false to inner wallet
+    //    and signs through the module's signAction on_request/on_response hooks.
+    let res = mgr
+        .create_action(args_with_outputs(vec![p_output()]), Some("app.example.com"))
+        .await
+        .expect("default-options p-basket createAction should auto-sign through module");
+
+    assert!(res.signable_transaction.is_none());
+    assert_eq!(res.txid.as_deref(), Some("aa".repeat(32).as_str()));
+    assert_eq!(
+        *wallet.seen_sign_and_process.lock().unwrap(),
+        vec![Some(false)]
+    );
+    assert_eq!(*wallet.sign_calls.lock().unwrap(), 1);
+    assert_eq!(
+        *module.events.lock().unwrap(),
+        vec![
+            "req:createAction:ctx=false",
+            "res:createAction:ctx=false",
+            "req:signAction:ctx=true",
+            "res:signAction:ctx=true",
+        ]
     );
 }
