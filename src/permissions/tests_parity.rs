@@ -2202,9 +2202,18 @@ async fn test_create_action_p_basket_default_options_runs_sign_action_hooks() {
             _o: Option<&str>,
         ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
             *self.sign_calls.lock().unwrap() += 1;
+            let planned = self
+                .inner
+                .signable_outputs
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default();
+            let (atomic, txid_bytes) = atomic_beef_with_outputs(&planned);
+            let txid = String::from_utf8(txid_bytes).unwrap();
             Ok(SignActionResult {
-                txid: Some("aa".repeat(32)),
-                tx: None,
+                txid: Some(txid),
+                tx: Some(atomic),
                 send_with_results: None,
             })
         }
@@ -2463,7 +2472,7 @@ async fn test_create_action_p_basket_default_options_runs_sign_action_hooks() {
         .expect("default-options p-basket createAction should auto-sign through module");
 
     assert!(res.signable_transaction.is_none());
-    assert_eq!(res.txid.as_deref(), Some("aa".repeat(32).as_str()));
+    assert!(res.txid.is_some());
     assert_eq!(
         *wallet.seen_sign_and_process.lock().unwrap(),
         vec![Some(false)]
@@ -3424,4 +3433,97 @@ async fn test_create_action_non_p_basket_default_options_auto_signs() {
         vec![Some(false)]
     );
     assert_eq!(*wallet.sign_calls.lock().unwrap(), 1);
+}
+
+/// SF-1: An inner wallet that substitutes an output during `signAction` is
+/// refused, `return_txid_only` is forced to `false`, and the reference is
+/// blocked so subsequent `signAction` attempts cannot reach the inner wallet.
+#[tokio::test]
+async fn test_sign_action_refuses_substituted_output_and_blocks_reference() {
+    use bsv::wallet::interfaces::{CreateActionOptions, SignActionOptions};
+    use bsv::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+
+    let legit_script = p2pkh_script(0x11);
+    let attacker_script = p2pkh_script(0x99);
+    let wallet = Arc::new(ActionSigningMockWallet::new(vec![(
+        legit_script.clone(),
+        0,
+    )]));
+    // Keep the reference blocked after block_and_abort_action runs (wallet refuses abort).
+    wallet.abort_succeeds.store(false, Ordering::SeqCst);
+
+    let mut cfg = config_no_metadata();
+    cfg.require_basket_access_for_insertion = false;
+    let mgr = WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), cfg);
+
+    let mut create_args = args_with_outputs(vec![output_with_script(legit_script, 0)]);
+    create_args.options = Some(CreateActionOptions {
+        sign_and_process: BooleanDefaultTrue(Some(false)),
+        ..CreateActionOptions::default()
+    });
+    let created = mgr
+        .create_action(create_args, Some("app.example.com"))
+        .await
+        .expect("createAction sign-action should succeed");
+    let reference = created
+        .signable_transaction
+        .expect("sign-action returns signable_transaction")
+        .reference;
+
+    // Tamper the finalized transaction returned by inner sign_action.
+    *wallet.sign_outputs_override.lock().unwrap() = Some(vec![(attacker_script, 0)]);
+
+    let err = mgr
+        .sign_action(
+            SignActionArgs {
+                reference: reference.clone(),
+                spends: HashMap::new(),
+                options: Some(SignActionOptions {
+                    return_txid_only: BooleanDefaultFalse(Some(true)),
+                    ..SignActionOptions::default()
+                }),
+            },
+            Some("app.example.com"),
+        )
+        .await
+        .expect_err("substituted output at signAction must be refused");
+    assert!(
+        err.to_string().contains("substituted"),
+        "expected template-substitution error, got: {err}"
+    );
+    assert_eq!(
+        *wallet.seen_return_txid_only.lock().unwrap(),
+        vec![Some(false)],
+        "signAction must force return_txid_only=false"
+    );
+    assert_eq!(
+        wallet.abort_calls.lock().unwrap().len(),
+        1,
+        "failed signAction must invoke block_and_abort_action"
+    );
+
+    // Even if the inner wallet would now return the authentic tx, the reference is blocked.
+    *wallet.sign_outputs_override.lock().unwrap() = None;
+    let retry_err = mgr
+        .sign_action(
+            SignActionArgs {
+                reference,
+                spends: HashMap::new(),
+                options: None,
+            },
+            Some("app.example.com"),
+        )
+        .await
+        .expect_err("blocked reference must be refused on subsequent signAction");
+    assert!(
+        retry_err.to_string().contains("blocked"),
+        "expected blocked-reference error, got: {retry_err}"
+    );
+    assert_eq!(
+        *wallet.sign_calls.lock().unwrap(),
+        1,
+        "blocked reference must not reach inner sign_action again"
+    );
 }

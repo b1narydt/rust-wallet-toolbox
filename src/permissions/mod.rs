@@ -47,6 +47,7 @@ use base64::Engine as _;
 use indexmap::IndexMap;
 
 use bsv::transaction::beef::Beef;
+use bsv::transaction::transaction_input::TransactionInput;
 use bsv::transaction::Transaction;
 
 use bsv::wallet::interfaces::{
@@ -62,8 +63,8 @@ use bsv::wallet::interfaces::{
     RelinquishCertificateResult, RelinquishOutputArgs, RelinquishOutputResult,
     RevealCounterpartyKeyLinkageArgs, RevealCounterpartyKeyLinkageResult,
     RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SignActionArgs,
-    SignActionOptions, SignActionResult, VerifyHmacArgs, VerifyHmacResult, VerifySignatureArgs,
-    VerifySignatureResult, WalletInterface,
+    SignActionOptions, SignActionResult, SignActionSpend, VerifyHmacArgs, VerifyHmacResult,
+    VerifySignatureArgs, VerifySignatureResult, WalletInterface,
 };
 use bsv::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
 
@@ -409,6 +410,196 @@ impl WalletPermissionsManager {
                 self.clear_pending_action(reference);
             }
         }
+    }
+
+    /// Parses Atomic BEEF bytes into the subject `Transaction`.
+    fn parse_atomic_beef_tx(
+        bytes: &[u8],
+        label: &str,
+    ) -> Result<Transaction, bsv::wallet::error::WalletError> {
+        let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
+            bsv::wallet::error::WalletError::Internal(format!("Failed to parse {label} BEEF: {e}"))
+        })?;
+        beef.into_transaction().map_err(|e| {
+            bsv::wallet::error::WalletError::Internal(format!(
+                "Failed to extract transaction from {label} BEEF: {e}"
+            ))
+        })
+    }
+
+    /// Computes `<txid>.<vout>` for template-binding comparison on an input.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.inputOutpointForBinding` (TS 46850-46858).
+    fn input_outpoint_for_binding(
+        input: &TransactionInput,
+    ) -> Result<String, bsv::wallet::error::WalletError> {
+        let embedded_txid = match input.source_transaction.as_ref() {
+            Some(tx) => Some(
+                tx.id()
+                    .map_err(|e| {
+                        bsv::wallet::error::WalletError::Internal(format!(
+                            "Failed to compute source transaction ID: {e}"
+                        ))
+                    })?
+                    .to_ascii_lowercase(),
+            ),
+            None => None,
+        };
+        let explicit_txid = input.source_txid.as_deref().map(str::to_ascii_lowercase);
+        if let (Some(ref explicit), Some(ref embedded)) = (&explicit_txid, &embedded_txid) {
+            if explicit != embedded {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "Wallet action input source transaction is inconsistent.".to_string(),
+                ));
+            }
+        }
+        let txid = explicit_txid.or(embedded_txid).ok_or_else(|| {
+            bsv::wallet::error::WalletError::Internal(
+                "Wallet action input transaction ID is invalid.".to_string(),
+            )
+        })?;
+        if txid.len() != 64 || !txid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(bsv::wallet::error::WalletError::Internal(
+                "Wallet action input transaction ID is invalid.".to_string(),
+            ));
+        }
+        Ok(format!("{txid}.{}", input.source_output_index))
+    }
+
+    /// Validates caller `spends` against the authorized template before signing
+    /// and returns `(authorized_template, sequence_overrides)`.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.authorizedSpendSequences` (TS 46865-46883).
+    fn authorized_spend_sequences(
+        &self,
+        reference: &[u8],
+        spends: &HashMap<u32, SignActionSpend>,
+    ) -> Result<(Transaction, HashMap<usize, u32>), bsv::wallet::error::WalletError> {
+        let authorized = self
+            .pending_actions
+            .lock()
+            .unwrap()
+            .templates
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| {
+                bsv::wallet::error::WalletError::Internal(
+                    "The authorized action template is unavailable.".to_string(),
+                )
+            })?;
+        let mut sequences = HashMap::new();
+        for (&index, spend) in spends {
+            let idx = usize::try_from(index).map_err(|_| {
+                bsv::wallet::error::WalletError::Internal(
+                    "Signed input index is invalid.".to_string(),
+                )
+            })?;
+            if authorized.inputs.get(idx).is_none() {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "Signed input index is invalid.".to_string(),
+                ));
+            }
+            if let Some(seq) = spend.sequence_number {
+                sequences.insert(idx, seq);
+            }
+        }
+        Ok((authorized, sequences))
+    }
+
+    /// Binds a wallet's finalized `signAction` result to the exact template
+    /// that passed authorization at `createAction`.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.assertAuthorizedSignResult` (TS 46885-46899).
+    fn assert_authorized_sign_result(
+        &self,
+        reference: &[u8],
+        spends: &HashMap<u32, SignActionSpend>,
+        result: &SignActionResult,
+    ) -> Result<(), bsv::wallet::error::WalletError> {
+        let (authorized, sequences) = self.authorized_spend_sequences(reference, spends)?;
+        let tx_bytes = result.tx.as_deref().ok_or_else(|| {
+            bsv::wallet::error::WalletError::Internal(
+                "Wallet finalization omitted transaction data required for binding.".to_string(),
+            )
+        })?;
+        let finalized = Self::parse_atomic_beef_tx(tx_bytes, "signAction result")?;
+        if finalized.version != authorized.version
+            || finalized.lock_time != authorized.lock_time
+            || finalized.inputs.len() != authorized.inputs.len()
+            || finalized.outputs.len() != authorized.outputs.len()
+        {
+            return Err(bsv::wallet::error::WalletError::Internal(
+                "Wallet finalization substituted the authorized transaction template.".to_string(),
+            ));
+        }
+        for index in 0..authorized.inputs.len() {
+            let expected_seq = sequences
+                .get(&index)
+                .copied()
+                .unwrap_or(authorized.inputs[index].sequence);
+            if Self::input_outpoint_for_binding(&finalized.inputs[index])?
+                != Self::input_outpoint_for_binding(&authorized.inputs[index])?
+                || finalized.inputs[index].sequence != expected_seq
+            {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "Wallet finalization substituted an authorized transaction input.".to_string(),
+                ));
+            }
+            let authorized_script = authorized.inputs[index]
+                .unlocking_script
+                .as_ref()
+                .map(|s| s.to_binary())
+                .unwrap_or_default();
+            if !authorized_script.is_empty() {
+                let finalized_script = finalized.inputs[index]
+                    .unlocking_script
+                    .as_ref()
+                    .map(|s| s.to_binary())
+                    .unwrap_or_default();
+                if finalized_script != authorized_script {
+                    return Err(bsv::wallet::error::WalletError::Internal(
+                        "Wallet finalization substituted an existing unlocking script.".to_string(),
+                    ));
+                }
+            }
+        }
+        for index in 0..authorized.outputs.len() {
+            if finalized.outputs[index].satoshis != authorized.outputs[index].satoshis
+                || finalized.outputs[index].locking_script.to_binary()
+                    != authorized.outputs[index].locking_script.to_binary()
+            {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "Wallet finalization substituted an authorized transaction output.".to_string(),
+                ));
+            }
+        }
+        for (&index, spend) in spends {
+            let idx = index as usize;
+            let finalized_script = finalized.inputs[idx]
+                .unlocking_script
+                .as_ref()
+                .map(|s| s.to_binary())
+                .unwrap_or_default();
+            if finalized_script != spend.unlocking_script {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "Wallet finalization substituted an authorized unlocking script.".to_string(),
+                ));
+            }
+        }
+        let finalized_txid = finalized.id().map_err(|e| {
+            bsv::wallet::error::WalletError::Internal(format!(
+                "Failed to compute finalized transaction ID: {e}"
+            ))
+        })?;
+        if let Some(ref result_txid) = result.txid {
+            if !result_txid.eq_ignore_ascii_case(&finalized_txid) {
+                return Err(bsv::wallet::error::WalletError::Internal(
+                    "Wallet finalization transaction ID does not match its transaction data."
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Builds the `PermissionsModuleAction` context for `signAction` from stored state.
@@ -1063,20 +1254,7 @@ impl WalletInterface for WalletPermissionsManager {
                 return Err(e);
             }
 
-            let parsed_tx = Beef::from_binary(&mut Cursor::new(&signable.tx))
-                .map_err(|e| {
-                    bsv::wallet::error::WalletError::Internal(format!(
-                        "Failed to parse signableTransaction BEEF: {e}"
-                    ))
-                })
-                .and_then(|beef| {
-                    beef.into_transaction().map_err(|e| {
-                        bsv::wallet::error::WalletError::Internal(format!(
-                            "Failed to extract transaction from signableTransaction BEEF: {e}"
-                        ))
-                    })
-                });
-            match parsed_tx {
+            match Self::parse_atomic_beef_tx(&signable.tx, "signableTransaction") {
                 Ok(transaction) => {
                     self.pending_actions
                         .lock()
@@ -1084,11 +1262,10 @@ impl WalletInterface for WalletPermissionsManager {
                         .templates
                         .insert(reference.clone(), transaction);
                 }
-                Err(err) if !p_modules.is_empty() => {
+                Err(err) => {
                     self.block_and_abort_action(&reference).await;
                     return Err(err);
                 }
-                Err(_) => {}
             }
 
             if !is_sign_action {
@@ -1120,7 +1297,9 @@ impl WalletInterface for WalletPermissionsManager {
                         o,
                     )
                     .await?;
+                    let spends = sign_args.spends.clone();
                     let sign_result = self.inner.sign_action(sign_args, originator).await?;
+                    self.assert_authorized_sign_result(&reference, &spends, &sign_result)?;
                     self.clear_pending_action(&reference);
                     Ok::<SignActionResult, bsv::wallet::error::WalletError>(sign_result)
                 }
@@ -1189,11 +1368,20 @@ impl WalletInterface for WalletPermissionsManager {
         };
         let action = self.signing_action(&reference, no_send);
 
+        let mut sign_args = args;
+        sign_args
+            .options
+            .get_or_insert_with(SignActionOptions::default)
+            .return_txid_only = BooleanDefaultFalse(Some(false));
+
         let sign_step = async {
             let transformed =
-                Self::sign_action_args_through_p_modules(&p_modules, args, action.as_ref(), o)
+                Self::sign_action_args_through_p_modules(&p_modules, sign_args, action.as_ref(), o)
                     .await?;
+            self.authorized_spend_sequences(&reference, &transformed.spends)?;
+            let spends = transformed.spends.clone();
             let result = self.inner.sign_action(transformed, originator).await?;
+            self.assert_authorized_sign_result(&reference, &spends, &result)?;
             self.clear_pending_action(&reference);
             Ok::<SignActionResult, bsv::wallet::error::WalletError>(result)
         }
