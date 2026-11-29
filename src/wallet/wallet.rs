@@ -1653,17 +1653,20 @@ impl ContextualWallet for Wallet {
             options.known_txids = (!known.is_empty()).then_some(known);
         }
 
-        // Build validated args for signer
-        let sign_and_process = *options.sign_and_process;
+        // Build validated args for signer (flags mirror TS validateCreateActionArgs)
+        let inputs_slice = args.inputs.as_deref().unwrap_or(&[]);
+        let outputs_slice = args.outputs.as_deref().unwrap_or(&[]);
+        let flags = crate::signer::types::compute_create_action_flags(
+            inputs_slice,
+            outputs_slice,
+            Some(&options),
+        );
         let no_send = *options.no_send;
         let accept_delayed = *options.accept_delayed_broadcast;
 
         let valid_args = crate::signer::types::ValidCreateActionArgs {
             description: args.description,
-            inputs: args
-                .inputs
-                .as_deref()
-                .unwrap_or(&[])
+            inputs: inputs_slice
                 .iter()
                 .map(|input| {
                     let parts: Vec<&str> = input.outpoint.rsplitn(2, '.').collect();
@@ -1691,11 +1694,11 @@ impl ContextualWallet for Wallet {
             labels: args.labels.unwrap_or_default(),
             options: options.clone(),
             input_beef: args.input_beef,
-            is_new_tx: true,
-            is_sign_action: !sign_and_process,
+            is_new_tx: flags.is_new_tx,
+            is_sign_action: flags.is_sign_action,
             is_no_send: no_send,
             is_delayed: accept_delayed,
-            is_send_with: !options.send_with.as_deref().unwrap_or(&[]).is_empty(),
+            is_send_with: flags.is_send_with,
         };
 
         let signer_result = self

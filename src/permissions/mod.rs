@@ -1183,21 +1183,12 @@ impl WalletInterface for WalletPermissionsManager {
         // Mirror TS validateCreateActionArgs().isSignAction before enforceSignAndProcess
         // rewrites signAndProcess to false.
         let orig_options = args.options.clone();
-        let send_with_non_empty = orig_options
-            .as_ref()
-            .and_then(|opts| opts.send_with.as_ref())
-            .is_some_and(|v| !v.is_empty());
-        let inputs_slice = args.inputs.as_deref().unwrap_or(&[]);
-        let outputs_slice = args.outputs.as_deref().unwrap_or(&[]);
-        let is_remix_change =
-            !send_with_non_empty && inputs_slice.is_empty() && outputs_slice.is_empty();
-        let is_new_tx = is_remix_change || !inputs_slice.is_empty() || !outputs_slice.is_empty();
-        let caller_sign_and_process = orig_options
-            .as_ref()
-            .map(|opts| *opts.sign_and_process)
-            .unwrap_or(true);
-        let has_unsigned_input = inputs_slice.iter().any(|i| i.unlocking_script.is_none());
-        let is_sign_action = is_new_tx && (!caller_sign_and_process || has_unsigned_input);
+        let is_sign_action = crate::signer::types::compute_create_action_flags(
+            args.inputs.as_deref().unwrap_or(&[]),
+            args.outputs.as_deref().unwrap_or(&[]),
+            orig_options.as_ref(),
+        )
+        .is_sign_action;
 
         // Authorize non-P baskets and non-P labels.
         for basket in &non_p_baskets {
