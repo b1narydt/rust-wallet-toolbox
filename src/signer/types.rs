@@ -11,7 +11,8 @@ use bsv::wallet::interfaces::{
     ReviewActionResult, SendWithResult, SignActionOptions, SignActionSpend,
 };
 use bsv::wallet::types::{
-    DescriptionString5to50Bytes, LabelStringUnder300Bytes, OutpointString, TXIDHexString,
+    BooleanDefaultFalse, BooleanDefaultTrue, DescriptionString5to50Bytes, LabelStringUnder300Bytes,
+    OutpointString, TXIDHexString,
 };
 
 use crate::storage::action_types::StorageCreateActionResult;
@@ -56,6 +57,16 @@ pub(crate) fn compute_create_action_flags(
         is_send_with,
         is_new_tx,
         is_sign_action,
+    }
+}
+
+/// Return `SignActionOptions` with every field unset (`None`); `Default::default()` fills explicit `Some(true)`/`Some(false)` values that override inherited `createAction` options.
+pub(crate) fn unset_sign_action_options() -> SignActionOptions {
+    SignActionOptions {
+        accept_delayed_broadcast: BooleanDefaultTrue::none(),
+        return_txid_only: BooleanDefaultFalse::none(),
+        no_send: BooleanDefaultFalse::none(),
+        send_with: None,
     }
 }
 

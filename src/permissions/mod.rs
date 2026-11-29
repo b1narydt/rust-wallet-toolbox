@@ -1530,7 +1530,7 @@ impl WalletInterface for WalletPermissionsManager {
         let mut sign_args = args;
         sign_args
             .options
-            .get_or_insert_with(SignActionOptions::default)
+            .get_or_insert_with(crate::signer::types::unset_sign_action_options)
             .return_txid_only = BooleanDefaultFalse(Some(false));
 
         let sign_step = async {

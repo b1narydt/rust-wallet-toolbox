@@ -1533,4 +1533,189 @@ mod signer_flow_tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].status, ProvenTxReqStatus::Unsent);
     }
+
+    // -----------------------------------------------------------------------
+    // Suite 5: Permissions manager signAction(options: None) inherits noSend
+    // -----------------------------------------------------------------------
+
+    /// A non-admin originator calling `createAction` with `noSend: true` and an
+    /// unsigned input gets a `SignableTransaction` back. When it then calls
+    /// `signAction` with `options: None`, the permissions manager must NOT fill
+    /// `SignActionOptions::default()` (`no_send = Some(false)`,
+    /// `accept_delayed_broadcast = Some(true)`), which would override `noSend`
+    /// and queue the transaction for broadcast. Both the `ProvenTxReq` and
+    /// `Transaction` must remain `Nosend`.
+    #[tokio::test]
+    async fn permissions_manager_sign_action_with_none_options_preserves_nosend() {
+        use std::collections::HashMap;
+
+        use bsv::script::locking_script::LockingScript;
+        use bsv::transaction::beef::{Beef, BEEF_V2};
+        use bsv::transaction::transaction::Transaction as BsvTransaction;
+        use bsv::transaction::transaction_output::TransactionOutput;
+        use bsv::wallet::interfaces::{
+            CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput,
+            SignActionArgs, SignActionSpend, WalletInterface,
+        };
+        use bsv::wallet::key_deriver::KeyDeriver;
+        use bsv::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
+        use bsv_wallet_toolbox::permissions::config::PermissionsManagerConfig;
+        use bsv_wallet_toolbox::permissions::WalletPermissionsManager;
+        use bsv_wallet_toolbox::tables::OutputBasket;
+        use bsv_wallet_toolbox::wallet::{Wallet, WalletArgs};
+
+        let root_key = common::random_root_key();
+        let identity_key = root_key.to_public_key().to_der_hex();
+        let (concrete, as_provider) = create_provider_pair().await;
+        let manager = Arc::new(WalletStorageManager::new(
+            identity_key.clone(),
+            Some(as_provider),
+            vec![],
+        ));
+        manager.make_available().await.expect("make_available");
+        let (user, _) = manager
+            .find_or_insert_user(&identity_key)
+            .await
+            .expect("find_or_insert_user");
+
+        // Ensure the "default" change basket exists for surplus from the external input.
+        let now = Utc::now().naive_utc();
+        StorageReaderWriter::insert_output_basket(
+            concrete.as_ref(),
+            &OutputBasket {
+                created_at: now,
+                updated_at: now,
+                basket_id: 0,
+                user_id: user.user_id,
+                name: "default".to_string(),
+                number_of_desired_utxos: 10,
+                minimum_desired_utxo_value: 1000,
+                is_deleted: false,
+            },
+            None,
+        )
+        .await
+        .expect("insert default basket");
+
+        let wallet = Arc::new(
+            Wallet::new(WalletArgs {
+                chain: Chain::Test,
+                key_deriver: Arc::new(KeyDeriver::new(root_key)),
+                signing_provider: None,
+                storage: manager.clone(),
+                services: Some(Arc::new(MockWalletServices)),
+                monitor: None,
+                privileged_key_manager: None,
+                settings_manager: None,
+                lookup_resolver: None,
+            })
+            .expect("build wallet"),
+        );
+
+        let pm = WalletPermissionsManager::new(
+            wallet,
+            "admin.example.com".to_string(),
+            PermissionsManagerConfig::default(),
+        );
+
+        // Build an external source tx locked with `OP_1 OP_EQUAL` (unlocked by `OP_1`).
+        let mut source_tx = BsvTransaction::new();
+        source_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(10_000),
+                locking_script: LockingScript::from_binary(&[0x51, 0x87]),
+                change: false,
+            })
+            .expect("add source output");
+        let mut source_raw = Vec::new();
+        source_tx
+            .to_binary(&mut source_raw)
+            .expect("serialize source tx");
+        let source_txid = source_tx.id().expect("source txid");
+
+        let mut beef = Beef::new(BEEF_V2);
+        beef.merge_raw_tx(&source_raw, None)
+            .expect("merge source tx into input BEEF");
+        let mut input_beef = Vec::new();
+        beef.to_binary(&mut input_beef)
+            .expect("serialize input BEEF");
+
+        let originator = Some("app.example.com");
+
+        // Non-admin calls createAction with noSend:true and an unsigned input.
+        let created = pm
+            .create_action(
+                CreateActionArgs {
+                    description: "deferred noSend action".to_string(),
+                    input_beef: Some(input_beef),
+                    inputs: Some(vec![CreateActionInput {
+                        outpoint: format!("{source_txid}.0"),
+                        input_description: "external op-true input".to_string(),
+                        unlocking_script: None,
+                        unlocking_script_length: Some(1),
+                        sequence_number: None,
+                    }]),
+                    outputs: Some(vec![CreateActionOutput {
+                        locking_script: Some(vec![0x00, 0x6a, 0x04, b't', b'e', b's', b't']),
+                        satoshis: 0,
+                        output_description: "op-return marker".to_string(),
+                        basket: None,
+                        custom_instructions: None,
+                        tags: None,
+                    }]),
+                    lock_time: None,
+                    version: None,
+                    labels: None,
+                    options: Some(CreateActionOptions {
+                        sign_and_process: BooleanDefaultTrue::none(),
+                        no_send: BooleanDefaultFalse(Some(true)),
+                        ..Default::default()
+                    }),
+                    reference: None,
+                },
+                originator,
+            )
+            .await
+            .expect("non-admin createAction with unsigned input must return signableTransaction");
+
+        let signable = created
+            .signable_transaction
+            .expect("unsigned input must yield signableTransaction");
+
+        // Non-admin completes signing with options: None (the standard TS call shape).
+        let mut spends = HashMap::new();
+        spends.insert(
+            0u32,
+            SignActionSpend {
+                unlocking_script: vec![0x51],
+                sequence_number: None,
+            },
+        );
+        let signed = pm
+            .sign_action(
+                SignActionArgs {
+                    reference: signable.reference,
+                    spends,
+                    options: None,
+                },
+                originator,
+            )
+            .await
+            .expect("signAction with options: None must succeed");
+
+        let txid = signed.txid.expect("signAction must return txid");
+        let req = get_req(&manager, &txid).await;
+        let tx = get_tx(&manager, &txid).await;
+
+        assert_eq!(
+            req.status,
+            ProvenTxReqStatus::Nosend,
+            "ProvenTxReq must remain Nosend when signAction omits options"
+        );
+        assert_eq!(
+            tx.status,
+            TransactionStatus::Nosend,
+            "Transaction must remain Nosend when signAction omits options"
+        );
+    }
 }

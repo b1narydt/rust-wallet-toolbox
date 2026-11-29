@@ -1828,7 +1828,9 @@ impl ContextualWallet for Wallet {
             base64::engine::general_purpose::STANDARD.encode(&args.reference)
         };
         let raw_options = &args.options;
-        let options = raw_options.clone().unwrap_or_default();
+        let options = raw_options
+            .clone()
+            .unwrap_or_else(crate::signer::types::unset_sign_action_options);
 
         // Derive Option<bool> flags from raw options, preserving None when the
         // caller didn't specify a value.  This enables mergePriorOptions in
