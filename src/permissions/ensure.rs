@@ -36,7 +36,7 @@ fn config_requires_protocol_check(config: &PermissionsManagerConfig, usage_type:
         "signatureVerification" => config.require_protocol_permission_for_signature_verification,
         "hmacVerification" => config.require_protocol_permission_for_hmac_verification,
         "decryption" => config.require_protocol_permission_for_decryption,
-        "keyLinkage" => config.require_protocol_permission_for_key_linkage,
+        "linkageRevelation" | "keyLinkage" => config.require_protocol_permission_for_key_linkage,
         _ => true, // Default: require check
     }
 }
@@ -269,9 +269,16 @@ pub async fn ensure_protocol_permission(
         return Ok(());
     }
 
-    // Build cache key and filters. The privileged flag is part of the cache key
-    // so a privileged request never hits a non-privileged cached grant.
-    let details = format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}");
+    // Build cache key and filters. The privileged flag and linkage-revelation
+    // usage class are part of the cache key so neither a privileged request nor
+    // a linkage revelation check can hit an ordinary cached protocol grant.
+    let usage_scope = if usage_type == "linkageRevelation" {
+        ":linkage"
+    } else {
+        ""
+    };
+    let details =
+        format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}{usage_scope}");
     let cache_key = PermissionCache::build_cache_key(
         &PermissionType::ProtocolPermission,
         &normalized,

@@ -1621,25 +1621,31 @@ impl WalletInterface for WalletPermissionsManager {
         self.inner.get_public_key(args, originator).await
     }
 
-    /// Checks protocol permission for key linkage revelation.
-    /// RevealCounterpartyKeyLinkageArgs has counterparty as PublicKey, not Protocol.
-    /// We use a generic key linkage protocol check.
+    /// Checks protocol permission for counterparty key linkage revelation.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.revealCounterpartyKeyLinkage`:
+    /// protocol `[2, "counterparty key linkage revelation <counterparty>"]`,
+    /// counterparty `args.verifier`, usage `"linkageRevelation"`.
     async fn reveal_counterparty_key_linkage(
         &self,
         args: RevealCounterpartyKeyLinkageArgs,
         originator: Option<&str>,
     ) -> Result<RevealCounterpartyKeyLinkageResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
-        let cpty = args.counterparty.to_der_hex();
+        let protocol = format!(
+            "counterparty key linkage revelation {}",
+            args.counterparty.to_der_hex()
+        );
+        let verifier = args.verifier.to_der_hex();
         let privileged = args.privileged.unwrap_or(false);
         ensure::ensure_protocol_permission(
             self,
             o,
-            "key linkage revelation",
+            &protocol,
             2,
-            &cpty,
+            &verifier,
             privileged,
-            "keyLinkage",
+            "linkageRevelation",
         )
         .await?;
         self.inner
@@ -1647,7 +1653,11 @@ impl WalletInterface for WalletPermissionsManager {
             .await
     }
 
-    /// Checks protocol permission for key linkage revelation.
+    /// Checks protocol permission for specific key linkage revelation.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.revealSpecificKeyLinkage`:
+    /// protocol `[2, "specific key linkage revelation <name> <keyID|all>"]`,
+    /// counterparty `args.verifier`, usage `"linkageRevelation"`.
     async fn reveal_specific_key_linkage(
         &self,
         args: RevealSpecificKeyLinkageArgs,
@@ -1655,10 +1665,24 @@ impl WalletInterface for WalletPermissionsManager {
     ) -> Result<RevealSpecificKeyLinkageResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
         let (name, sec) = protocol_info(&args.protocol_id);
-        let cpty = counterparty_str(&args.counterparty);
+        let key_part = if sec == 2 {
+            args.key_id.as_str()
+        } else {
+            "all"
+        };
+        let protocol = format!("specific key linkage revelation {name} {key_part}");
+        let verifier = args.verifier.to_der_hex();
         let privileged = args.privileged.unwrap_or(false);
-        ensure::ensure_protocol_permission(self, o, &name, sec, &cpty, privileged, "keyLinkage")
-            .await?;
+        ensure::ensure_protocol_permission(
+            self,
+            o,
+            &protocol,
+            2,
+            &verifier,
+            privileged,
+            "linkageRevelation",
+        )
+        .await?;
         self.inner
             .reveal_specific_key_linkage(args, originator)
             .await
