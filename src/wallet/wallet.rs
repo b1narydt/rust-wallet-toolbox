@@ -1673,6 +1673,20 @@ impl ContextualWallet for Wallet {
             outputs_slice,
             Some(&options),
         );
+        if flags.is_new_tx
+            && options
+                .send_with
+                .as_deref()
+                .is_some_and(|v| v.len() >= crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS)
+        {
+            return Err(to_sdk_error(WalletError::InvalidParameter {
+                parameter: "sendWith".to_string(),
+                must_be: format!(
+                    "at most {} transaction IDs when the new transaction joins the broadcast set",
+                    crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS - 1
+                ),
+            }));
+        }
         let no_send = *options.no_send;
         let accept_delayed = *options.accept_delayed_broadcast;
 

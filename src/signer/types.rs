@@ -20,6 +20,11 @@ use crate::storage::action_types::StorageCreateActionResult;
 /// Default fee rate in satoshis per kilobyte.
 pub const DEFAULT_FEE_RATE_SAT_PER_KB: u64 = 100;
 
+/// Maximum total transactions in a broadcast batch (TS `MAXIMUM_SEND_WITH_TRANSACTIONS = 1000`,
+/// `@bsv/sdk` `validationHelpers.js:12`). When a new transaction joins the batch, `sendWith`
+/// may hold at most `MAXIMUM_SEND_WITH_TRANSACTIONS - 1` entries (`validationHelpers.js:574-576`).
+pub(crate) const MAXIMUM_SEND_WITH_TRANSACTIONS: usize = 1000;
+
 /// Derived `createAction` control flags matching TypeScript `validateCreateActionArgs`
 /// (`@bsv/sdk` `validationHelpers.js:571-580`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

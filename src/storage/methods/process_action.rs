@@ -22,9 +22,7 @@ use crate::storage::traits::reader_writer::StorageReaderWriter;
 use crate::storage::{verify_one, verify_one_or_none, TrxToken};
 use crate::tables::ProvenTxReq;
 
-/// Maximum number of txids accepted in a single `sendWith` / post batch
-/// (TS `MAX_POST_BEEF_TXIDS = MAXIMUM_SEND_WITH_TRANSACTIONS = 1000`, `index.client.mjs:7144`).
-const MAX_POST_BEEF_TXIDS: usize = 1000;
+use crate::signer::types::MAXIMUM_SEND_WITH_TRANSACTIONS as MAX_POST_BEEF_TXIDS;
 
 /// Status pair for ProvenTxReq and Transaction during processAction.
 struct ReqTxStatus {
@@ -63,6 +61,16 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
         }
         r.send_with_results = Some(schedule_send_with(storage, &args.send_with).await?);
         return Ok(r);
+    }
+
+    if args.send_with.len() >= MAX_POST_BEEF_TXIDS {
+        return Err(WalletError::InvalidParameter {
+            parameter: "sendWith".to_string(),
+            must_be: format!(
+                "at most {} transaction IDs when the new transaction joins the broadcast set",
+                MAX_POST_BEEF_TXIDS - 1
+            ),
+        });
     }
 
     let reference = args

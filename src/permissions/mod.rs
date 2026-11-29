@@ -38,7 +38,6 @@ pub mod types;
 mod tests_parity;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -542,15 +541,17 @@ impl WalletPermissionsManager {
 
     /// Parses Atomic BEEF bytes into the subject `Transaction`.
     ///
-    /// Requires the Atomic BEEF prefix (`atomic_txid.is_some()`), matching TS
-    /// `Transaction.fromAtomicBEEF`, and verifies `atomic_txid` against
-    /// `expected_txid` when the caller knows it.
+    /// Uses `Beef::from_binary_strict` (rejecting trailing bytes), requires the
+    /// Atomic BEEF prefix (`atomic_txid.is_some()`), verifies `beef.is_atomic(None)`
+    /// (rejecting unrelated or duplicate transactions, matching TS
+    /// `Transaction.fromAtomicBEEF` at `Transaction.js:200-213`), and checks
+    /// `atomic_txid` against `expected_txid` when the caller knows it.
     fn parse_atomic_beef_tx(
         bytes: &[u8],
         label: &str,
         expected_txid: Option<&str>,
     ) -> Result<Transaction, bsv::wallet::error::WalletError> {
-        let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
+        let beef = Beef::from_binary_strict(bytes).map_err(|e| {
             bsv::wallet::error::WalletError::Internal(format!("Failed to parse {label} BEEF: {e}"))
         })?;
         let atomic_txid = beef.atomic_txid.as_deref().ok_or_else(|| {
@@ -564,6 +565,11 @@ impl WalletPermissionsManager {
                     "{label} Atomic BEEF txid does not match expected transaction ID"
                 )));
             }
+        }
+        if !beef.is_atomic(None) {
+            return Err(bsv::wallet::error::WalletError::Internal(format!(
+                "{label} Atomic BEEF contains unrelated or non-atomic transaction data"
+            )));
         }
         beef.into_transaction().map_err(|e| {
             bsv::wallet::error::WalletError::Internal(format!(
@@ -1082,16 +1088,11 @@ fn verify_requested_outputs_present(
         return Ok(());
     }
 
-    let beef = Beef::from_binary(&mut Cursor::new(tx_atomic_beef)).map_err(|e| {
-        bsv::wallet::error::WalletError::Internal(format!(
-            "Failed to parse signable transaction BEEF for output verification: {e}"
-        ))
-    })?;
-    let tx = beef.into_transaction().map_err(|e| {
-        bsv::wallet::error::WalletError::Internal(format!(
-            "Failed to extract subject transaction from signable BEEF: {e}"
-        ))
-    })?;
+    let tx = WalletPermissionsManager::parse_atomic_beef_tx(
+        tx_atomic_beef,
+        "signableTransaction",
+        None,
+    )?;
 
     // Every transaction output is a candidate; each may be consumed once.
     let mut available: Vec<(Vec<u8>, Option<u64>, bool)> = tx
