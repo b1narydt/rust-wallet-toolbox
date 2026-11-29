@@ -29,7 +29,7 @@ pub mod types;
 #[cfg(test)]
 mod tests_parity;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
@@ -73,18 +73,21 @@ use types::{
 // WalletPermissionsManager
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct PendingActionState {
+    originators: HashMap<Vec<u8>, String>,
+    blocked: HashSet<Vec<u8>>,
+    no_send: HashSet<Vec<u8>>,
+    modules: HashMap<Vec<u8>, Vec<Arc<dyn PermissionsModule>>>,
+    create_args: HashMap<Vec<u8>, CreateActionArgs>,
+    templates: HashMap<Vec<u8>, Transaction>,
+}
+
 /// Wraps an inner `WalletInterface` with permission management.
 ///
 /// Intercepts calls from external applications (identified by originators),
 /// checks if the request is allowed, and proxies the actual call to the
 /// underlying wallet. The admin originator bypasses all permission checks.
-struct PendingActionModules {
-    modules: Vec<Arc<dyn PermissionsModule>>,
-    transaction: Transaction,
-    no_send: bool,
-    create_args: Option<CreateActionArgs>,
-}
-
 pub struct WalletPermissionsManager {
     /// The wrapped inner wallet.
     inner: Arc<dyn WalletInterface + Send + Sync>,
@@ -94,8 +97,8 @@ pub struct WalletPermissionsManager {
     config: PermissionsManagerConfig,
     /// Registered P-Module handlers, keyed by scheme ID.
     permission_modules: HashMap<String, Arc<dyn PermissionsModule>>,
-    /// Pending `createAction` P-module state keyed by `signableTransaction.reference`.
-    pending_action_modules: Mutex<HashMap<Vec<u8>, PendingActionModules>>,
+    /// Pending `createAction` state keyed by `signableTransaction.reference`.
+    pending_actions: Mutex<PendingActionState>,
     /// Optional async callbacks for permission request events.
     callbacks: Option<Arc<dyn callbacks::PermissionCallbacks>>,
     /// Permission cache for manifest entries, recent grants, and deduplication.
@@ -122,7 +125,7 @@ impl WalletPermissionsManager {
             },
             config,
             permission_modules: HashMap::new(),
-            pending_action_modules: Mutex::new(HashMap::new()),
+            pending_actions: Mutex::new(PendingActionState::default()),
             callbacks: None,
             cache: cache::PermissionCache::new(),
         }
@@ -299,6 +302,117 @@ impl WalletPermissionsManager {
             ));
         }
         Ok(modified)
+    }
+
+    /// Binds a pending signable action reference to its originator and any P-modules.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.bindPendingAction`.
+    fn bind_pending_action(
+        &self,
+        reference: Vec<u8>,
+        originator: &str,
+        no_send: bool,
+        p_modules: Vec<Arc<dyn PermissionsModule>>,
+        create_args: Option<CreateActionArgs>,
+    ) -> Result<(), bsv::wallet::error::WalletError> {
+        let mut state = self.pending_actions.lock().unwrap();
+        if state.originators.contains_key(&reference) {
+            return Err(bsv::wallet::error::WalletError::Internal(
+                "The action reference is already pending.".to_string(),
+            ));
+        }
+        state
+            .originators
+            .insert(reference.clone(), originator.to_string());
+        if no_send {
+            state.no_send.insert(reference.clone());
+        }
+        if !p_modules.is_empty() {
+            state.modules.insert(reference.clone(), p_modules);
+            if let Some(ca) = create_args {
+                state.create_args.insert(reference, ca);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies that `reference` was issued to `originator` and is not blocked.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.assertPendingActionOriginator`.
+    fn assert_pending_action_originator(
+        &self,
+        reference: &[u8],
+        originator: &str,
+        allow_blocked: bool,
+    ) -> Result<(), bsv::wallet::error::WalletError> {
+        let state = self.pending_actions.lock().unwrap();
+        if !allow_blocked && state.blocked.contains(reference) {
+            return Err(bsv::wallet::error::WalletError::Internal(
+                "This action was blocked after a failed authorization check.".to_string(),
+            ));
+        }
+        let Some(expected) = state.originators.get(reference) else {
+            return Err(bsv::wallet::error::WalletError::Internal(
+                "The action reference was not issued by this permissions manager.".to_string(),
+            ));
+        };
+        if expected != originator {
+            return Err(bsv::wallet::error::WalletError::Internal(
+                "The action reference belongs to a different originator.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Removes all pending state for `reference`.
+    fn clear_pending_action(&self, reference: &[u8]) {
+        let mut state = self.pending_actions.lock().unwrap();
+        state.originators.remove(reference);
+        state.templates.remove(reference);
+        state.blocked.remove(reference);
+        state.no_send.remove(reference);
+        state.modules.remove(reference);
+        state.create_args.remove(reference);
+    }
+
+    /// Blocks `reference` and asks the inner wallet to abort it. Never errors:
+    /// callers rethrow their own failure. If the wallet refuses to abort, the
+    /// reference remains in the blocked set.
+    ///
+    /// Mirrors TypeScript `WalletPermissionsManager.blockAndAbortAction`.
+    async fn block_and_abort_action(&self, reference: &[u8]) {
+        self.pending_actions
+            .lock()
+            .unwrap()
+            .blocked
+            .insert(reference.to_vec());
+        if let Ok(res) = self
+            .inner
+            .abort_action(
+                AbortActionArgs {
+                    reference: reference.to_vec(),
+                },
+                None,
+            )
+            .await
+        {
+            if res.aborted {
+                self.clear_pending_action(reference);
+            }
+        }
+    }
+
+    /// Builds the `PermissionsModuleAction` context for `signAction` from stored state.
+    fn signing_action(&self, reference: &[u8], no_send: bool) -> Option<PermissionsModuleAction> {
+        let state = self.pending_actions.lock().unwrap();
+        let transaction = state.templates.get(reference)?.clone();
+        let create_args = state.create_args.get(reference).cloned();
+        Some(PermissionsModuleAction {
+            reference: reference.to_vec(),
+            transaction,
+            no_send,
+            create_args,
+        })
     }
 
     /// Passes `signAction` args through P-modules in request order.
@@ -827,7 +941,7 @@ impl WalletInterface for WalletPermissionsManager {
         let p_modules: Vec<Arc<dyn PermissionsModule>> =
             p_modules_by_scheme.into_values().collect();
 
-        let (result, module_args) = if !p_modules.is_empty() {
+        let (result, module_args, requested_outputs) = if !p_modules.is_empty() {
             let mut transformed = args;
             for module in &p_modules {
                 match module
@@ -905,22 +1019,7 @@ impl WalletInterface for WalletPermissionsManager {
                 }
             }
 
-            if let Some(signable) = create_result.signable_transaction.as_ref() {
-                if let Err(e) = verify_requested_outputs_present(&signable.tx, &requested_outputs) {
-                    let _ = self
-                        .inner
-                        .abort_action(
-                            AbortActionArgs {
-                                reference: signable.reference.clone(),
-                            },
-                            originator,
-                        )
-                        .await;
-                    return Err(e);
-                }
-            }
-
-            (create_result, Some(module_args))
+            (create_result, Some(module_args), requested_outputs)
         } else {
             // Capture the caller-requested (locking script, satoshis) pairs before
             // `args` is consumed.
@@ -934,136 +1033,106 @@ impl WalletInterface for WalletPermissionsManager {
 
             let create_result = self.inner.create_action(args, originator).await?;
 
-            // SECURITY (GHSA-36f9-7rg5-cpf8) defense-in-depth: confirm every
-            // caller-requested output actually appears in the signable transaction.
-            if let Some(signable) = create_result.signable_transaction.as_ref() {
-                if let Err(e) = verify_requested_outputs_present(&signable.tx, &requested_outputs) {
-                    let _ = self
-                        .inner
-                        .abort_action(
-                            AbortActionArgs {
-                                reference: signable.reference.clone(),
-                            },
-                            originator,
-                        )
-                        .await;
-                    return Err(e);
-                }
-            }
-
-            (create_result, None)
+            (create_result, None, requested_outputs)
         };
 
         let mut result = result;
-        // Record pending P-modules for signAction if createAction returned a signable transaction.
-        if !p_modules.is_empty() {
-            if let Some(signable) = result.signable_transaction.as_ref() {
-                let reference = signable.reference.clone();
-                if let Ok(beef) = Beef::from_binary(&mut Cursor::new(&signable.tx)) {
-                    if let Ok(transaction) = beef.into_transaction() {
-                        self.pending_action_modules.lock().unwrap().insert(
-                            reference.clone(),
-                            PendingActionModules {
-                                modules: p_modules.clone(),
-                                transaction: transaction.clone(),
-                                no_send,
-                                create_args: module_args.clone(),
-                            },
-                        );
+        if let Some(signable) = result.signable_transaction.as_ref() {
+            let reference = signable.reference.clone();
+            self.bind_pending_action(
+                reference.clone(),
+                o,
+                no_send,
+                p_modules.clone(),
+                module_args,
+            )?;
 
-                        if !is_sign_action {
-                            let action = PermissionsModuleAction {
-                                reference: reference.clone(),
-                                transaction,
-                                no_send,
-                                create_args: module_args,
-                            };
-                            let sign_options = SignActionOptions {
-                                accept_delayed_broadcast: orig_options
-                                    .as_ref()
-                                    .map(|opts| opts.accept_delayed_broadcast.clone())
-                                    .unwrap_or_else(BooleanDefaultTrue::none),
-                                return_txid_only: BooleanDefaultFalse(Some(false)),
-                                no_send: orig_options
-                                    .as_ref()
-                                    .map(|opts| opts.no_send.clone())
-                                    .unwrap_or_else(BooleanDefaultFalse::none),
-                                send_with: orig_options
-                                    .as_ref()
-                                    .and_then(|opts| opts.send_with.clone()),
-                            };
-                            let initial_sign_args = SignActionArgs {
-                                reference: reference.clone(),
-                                spends: HashMap::new(),
-                                options: Some(sign_options),
-                            };
-                            let sign_step = async {
-                                let sign_args = Self::sign_action_args_through_p_modules(
-                                    &p_modules,
-                                    initial_sign_args,
-                                    Some(&action),
-                                    o,
-                                )
-                                .await?;
-                                let sign_result =
-                                    self.inner.sign_action(sign_args, originator).await?;
-                                self.pending_action_modules
-                                    .lock()
-                                    .unwrap()
-                                    .remove(&reference);
-                                Ok::<SignActionResult, bsv::wallet::error::WalletError>(sign_result)
-                            }
-                            .await;
-                            let sign_result = match sign_step {
-                                Ok(r) => r,
-                                Err(err) => {
-                                    let _ = self
-                                        .inner
-                                        .abort_action(
-                                            AbortActionArgs {
-                                                reference: reference.clone(),
-                                            },
-                                            None,
-                                        )
-                                        .await;
-                                    self.pending_action_modules
-                                        .lock()
-                                        .unwrap()
-                                        .remove(&reference);
-                                    return Err(err);
-                                }
-                            };
-                            let sign_result = Self::sign_action_result_through_p_modules(
-                                &p_modules,
-                                sign_result,
-                                Some(&action),
-                                o,
-                            )
-                            .await?;
-                            if sign_result.txid.is_some() {
-                                result.txid = sign_result.txid;
-                            }
-                            if sign_result.tx.is_some() {
-                                result.tx = sign_result.tx;
-                            }
-                            if sign_result.send_with_results.is_some() {
-                                result.send_with_results = sign_result.send_with_results;
-                            }
-                            if let (Some(ref mut outpoints), Some(ref txid)) =
-                                (&mut result.no_send_change, &result.txid)
-                            {
-                                for outpoint in outpoints.iter_mut() {
-                                    let suffix = outpoint
-                                        .rsplit_once('.')
-                                        .map(|(_, idx)| idx)
-                                        .unwrap_or(outpoint.as_str());
-                                    *outpoint = format!("{txid}.{suffix}");
-                                }
-                            }
-                            result.signable_transaction = None;
-                        }
+            // SECURITY (GHSA-36f9-7rg5-cpf8) defense-in-depth: confirm every
+            // caller-requested output actually appears in the signable transaction.
+            if let Err(e) = verify_requested_outputs_present(&signable.tx, &requested_outputs) {
+                self.block_and_abort_action(&reference).await;
+                return Err(e);
+            }
+
+            if let Ok(beef) = Beef::from_binary(&mut Cursor::new(&signable.tx)) {
+                if let Ok(transaction) = beef.into_transaction() {
+                    self.pending_actions
+                        .lock()
+                        .unwrap()
+                        .templates
+                        .insert(reference.clone(), transaction);
+                }
+            }
+
+            if !p_modules.is_empty() && !is_sign_action {
+                let action = self.signing_action(&reference, no_send);
+                let sign_options = SignActionOptions {
+                    accept_delayed_broadcast: orig_options
+                        .as_ref()
+                        .map(|opts| opts.accept_delayed_broadcast.clone())
+                        .unwrap_or_else(BooleanDefaultTrue::none),
+                    return_txid_only: BooleanDefaultFalse(Some(false)),
+                    no_send: orig_options
+                        .as_ref()
+                        .map(|opts| opts.no_send.clone())
+                        .unwrap_or_else(BooleanDefaultFalse::none),
+                    send_with: orig_options
+                        .as_ref()
+                        .and_then(|opts| opts.send_with.clone()),
+                };
+                let initial_sign_args = SignActionArgs {
+                    reference: reference.clone(),
+                    spends: HashMap::new(),
+                    options: Some(sign_options),
+                };
+                let sign_step = async {
+                    let sign_args = Self::sign_action_args_through_p_modules(
+                        &p_modules,
+                        initial_sign_args,
+                        action.as_ref(),
+                        o,
+                    )
+                    .await?;
+                    let sign_result = self.inner.sign_action(sign_args, originator).await?;
+                    self.clear_pending_action(&reference);
+                    Ok::<SignActionResult, bsv::wallet::error::WalletError>(sign_result)
+                }
+                .await;
+                let sign_result = match sign_step {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.block_and_abort_action(&reference).await;
+                        return Err(err);
+                    }
+                };
+                let sign_result = Self::sign_action_result_through_p_modules(
+                    &p_modules,
+                    sign_result,
+                    action.as_ref(),
+                    o,
+                )
+                .await?;
+                if sign_result.txid.is_some() {
+                    result.txid = sign_result.txid;
+                }
+                if sign_result.tx.is_some() {
+                    result.tx = sign_result.tx;
+                }
+                if sign_result.send_with_results.is_some() {
+                    result.send_with_results = sign_result.send_with_results;
+                }
+                if let (Some(ref mut outpoints), Some(ref txid)) =
+                    (&mut result.no_send_change, &result.txid)
+                {
+                    for outpoint in outpoints.iter_mut() {
+                        let suffix = outpoint
+                            .rsplit_once('.')
+                            .map(|(_, idx)| idx)
+                            .unwrap_or(outpoint.as_str());
+                        *outpoint = format!("{txid}.{suffix}");
                     }
                 }
+                result.signable_transaction = None;
             }
         }
 
@@ -1077,54 +1146,57 @@ impl WalletInterface for WalletPermissionsManager {
         originator: Option<&str>,
     ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
         let o = orig(originator);
-        let pending = {
-            let guard = self.pending_action_modules.lock().unwrap();
-            guard.get(&args.reference).map(|p| {
-                let no_send = args
-                    .options
-                    .as_ref()
-                    .and_then(|opts| opts.no_send.0)
-                    .unwrap_or(p.no_send);
-                let action = PermissionsModuleAction {
-                    reference: args.reference.clone(),
-                    transaction: p.transaction.clone(),
-                    no_send,
-                    create_args: p.create_args.clone(),
-                };
-                (p.modules.clone(), action)
-            })
-        };
-
-        let Some((p_modules, action)) = pending else {
-            return self.inner.sign_action(args, originator).await;
-        };
-
         let reference = args.reference.clone();
-        let transformed =
-            Self::sign_action_args_through_p_modules(&p_modules, args, Some(&action), o).await?;
+        self.assert_pending_action_originator(&reference, o, false)?;
 
-        let result = self.inner.sign_action(transformed, originator).await?;
-        self.pending_action_modules
-            .lock()
-            .unwrap()
-            .remove(&reference);
+        let (no_send, p_modules) = {
+            let state = self.pending_actions.lock().unwrap();
+            let pending_no_send = state.no_send.contains(&reference);
+            let no_send = args
+                .options
+                .as_ref()
+                .and_then(|opts| opts.no_send.0)
+                .unwrap_or(pending_no_send);
+            let modules = state.modules.get(&reference).cloned().unwrap_or_default();
+            (no_send, modules)
+        };
+        let action = self.signing_action(&reference, no_send);
 
-        Self::sign_action_result_through_p_modules(&p_modules, result, Some(&action), o).await
+        let sign_step = async {
+            let transformed =
+                Self::sign_action_args_through_p_modules(&p_modules, args, action.as_ref(), o)
+                    .await?;
+            let result = self.inner.sign_action(transformed, originator).await?;
+            self.clear_pending_action(&reference);
+            Ok::<SignActionResult, bsv::wallet::error::WalletError>(result)
+        }
+        .await;
+
+        let result = match sign_step {
+            Ok(r) => r,
+            Err(err) => {
+                self.block_and_abort_action(&reference).await;
+                return Err(err);
+            }
+        };
+
+        Self::sign_action_result_through_p_modules(&p_modules, result, action.as_ref(), o).await
     }
 
-    /// Aborts a pending action and clears any associated pending P-module state.
+    /// Aborts a pending action and clears any associated pending state.
     async fn abort_action(
         &self,
         args: AbortActionArgs,
         originator: Option<&str>,
     ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
+        let o = orig(originator);
         let reference = args.reference.clone();
+        if !self.is_admin(originator) {
+            self.assert_pending_action_originator(&reference, o, true)?;
+        }
         let result = self.inner.abort_action(args, originator).await?;
         if result.aborted {
-            self.pending_action_modules
-                .lock()
-                .unwrap()
-                .remove(&reference);
+            self.clear_pending_action(&reference);
         }
         Ok(result)
     }
