@@ -800,6 +800,18 @@ fn to_sdk_error(e: WalletError) -> SdkWalletError {
         }
         WalletError::NotImplemented(msg) => SdkWalletError::NotImplemented(msg),
         WalletError::InvalidOperation(msg) => SdkWalletError::Internal(msg),
+        WalletError::ReviewActions {
+            message,
+            send_with_results,
+            ..
+        } => {
+            let payload = serde_json::json!({
+                "message": message,
+                "sendWithResults": send_with_results,
+            })
+            .to_string();
+            SdkWalletError::ReviewActions(payload)
+        }
         _ => SdkWalletError::Internal(e.to_string()),
     }
 }

@@ -498,7 +498,11 @@ impl WalletPermissionsManager {
     /// Mirrors TypeScript `WalletPermissionsManager.forgetSentNoSendActionsInError` (TS 46957-46959).
     /// Because `bsv::wallet::error::WalletError::ReviewActions(String)` carries
     /// a string payload rather than a typed `Vec<SendWithResult>`, this parses a
-    /// JSON `sendWithResults` field when present.
+    /// JSON `sendWithResults` field when present (produced by `wallet::to_sdk_error`
+    /// for `crate::error::WalletError::ReviewActions`). Note that local
+    /// `error_helpers::throw_if_any_unsuccessful_*` currently emits plain-text
+    /// `WalletError::Internal`, so this path is inert for those local errors until
+    /// the inner wallet emits a JSON `ReviewActions` payload.
     fn forget_sent_no_send_actions_in_error(&self, err: &bsv::wallet::error::WalletError) {
         if let bsv::wallet::error::WalletError::ReviewActions(payload) = err {
             #[derive(serde::Deserialize)]
@@ -537,13 +541,30 @@ impl WalletPermissionsManager {
     }
 
     /// Parses Atomic BEEF bytes into the subject `Transaction`.
+    ///
+    /// Requires the Atomic BEEF prefix (`atomic_txid.is_some()`), matching TS
+    /// `Transaction.fromAtomicBEEF`, and verifies `atomic_txid` against
+    /// `expected_txid` when the caller knows it.
     fn parse_atomic_beef_tx(
         bytes: &[u8],
         label: &str,
+        expected_txid: Option<&str>,
     ) -> Result<Transaction, bsv::wallet::error::WalletError> {
         let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
             bsv::wallet::error::WalletError::Internal(format!("Failed to parse {label} BEEF: {e}"))
         })?;
+        let atomic_txid = beef.atomic_txid.as_deref().ok_or_else(|| {
+            bsv::wallet::error::WalletError::Internal(format!(
+                "{label} BEEF is missing the Atomic BEEF prefix"
+            ))
+        })?;
+        if let Some(expected) = expected_txid {
+            if !atomic_txid.eq_ignore_ascii_case(expected) {
+                return Err(bsv::wallet::error::WalletError::Internal(format!(
+                    "{label} Atomic BEEF txid does not match expected transaction ID"
+                )));
+            }
+        }
         beef.into_transaction().map_err(|e| {
             bsv::wallet::error::WalletError::Internal(format!(
                 "Failed to extract transaction from {label} BEEF: {e}"
@@ -646,7 +667,8 @@ impl WalletPermissionsManager {
                 "Wallet finalization omitted transaction data required for binding.".to_string(),
             )
         })?;
-        let finalized = Self::parse_atomic_beef_tx(tx_bytes, "signAction result")?;
+        let finalized =
+            Self::parse_atomic_beef_tx(tx_bytes, "signAction result", result.txid.as_deref())?;
         if finalized.version != authorized.version
             || finalized.lock_time != authorized.lock_time
             || finalized.inputs.len() != authorized.inputs.len()
@@ -1384,7 +1406,7 @@ impl WalletInterface for WalletPermissionsManager {
                 return Err(e);
             }
 
-            match Self::parse_atomic_beef_tx(&signable.tx, "signableTransaction") {
+            match Self::parse_atomic_beef_tx(&signable.tx, "signableTransaction", None) {
                 Ok(transaction) => {
                     self.pending_actions
                         .lock()
