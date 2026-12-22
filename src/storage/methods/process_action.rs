@@ -35,7 +35,7 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     storage: &S,
     user_id: i64,
     args: &StorageProcessActionArgs,
-    _trx: Option<&TrxToken>,
+    trx: Option<&TrxToken>,
 ) -> WalletResult<StorageProcessActionResult> {
     let mut r = StorageProcessActionResult {
         send_with_results: None,
@@ -46,7 +46,7 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     if !args.is_new_tx {
         // A sendWith-only call releases durable noSend requests without
         // creating a new transaction.
-        r.send_with_results = Some(schedule_send_with(storage, user_id, &args.send_with).await?);
+        r.send_with_results = Some(schedule_send_with(storage, user_id, &args.send_with, trx).await?);
         return Ok(r);
     }
 
@@ -72,7 +72,7 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
         },
         ..Default::default()
     };
-    let transaction = verify_one(storage.find_transactions(&find_tx_args, _trx).await?)?;
+    let transaction = verify_one(storage.find_transactions(&find_tx_args, trx).await?)?;
 
     // Transaction must be outgoing
     if !transaction.is_outgoing {
@@ -119,72 +119,93 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
         ));
     };
 
-    // Begin a database transaction for atomicity
-    let db_trx = storage.begin_transaction().await?;
-
-    // Create the ProvenTxReq record
-    let now = Utc::now().naive_utc();
-    let notify = serde_json::json!({
-        "transactionIds": [transaction_id]
-    });
-    let new_req = ProvenTxReq {
-        created_at: now,
-        updated_at: now,
-        proven_tx_req_id: 0,
-        proven_tx_id: None,
-        status: status.req,
-        attempts: 0,
-        notified: false,
-        txid: txid.clone(),
-        batch: None,
-        history: "[]".to_string(),
-        notify: serde_json::to_string(&notify).unwrap_or_default(),
-        raw_tx: raw_tx.clone(),
-        input_beef: transaction.input_beef.clone(),
+    // Reuse caller transaction if provided; otherwise open one and rollback on error.
+    let owned_trx = if trx.is_none() {
+        Some(storage.begin_transaction().await?)
+    } else {
+        None
     };
-    let _req_id = storage
-        .insert_proven_tx_req(&new_req, Some(&db_trx))
-        .await?;
+    let active_trx = trx.or(owned_trx.as_ref());
 
-    // Update Transaction record: set txid, status, and store rawTx
-    // (rawTx is also stored in ProvenTxReq; keeping it on the Transaction
-    // record enables get_valid_beef_for_txid to build BEEF for later
-    // createAction calls that spend this transaction's outputs)
-    let tx_update = crate::storage::find_args::TransactionPartial {
-        txid: Some(txid.clone()),
-        status: Some(status.tx),
-        raw_tx: Some(raw_tx.clone()),
-        ..Default::default()
-    };
-    storage
-        .update_transaction(transaction_id, &tx_update, Some(&db_trx))
-        .await?;
+    let commit_result: WalletResult<()> = async {
+        // Create the ProvenTxReq record with canonical JSON object history (`{"notes":[]}`).
+        let now = Utc::now().naive_utc();
+        let notify = serde_json::json!({
+            "transactionIds": [transaction_id]
+        });
+        let new_req = ProvenTxReq {
+            created_at: now,
+            updated_at: now,
+            proven_tx_req_id: 0,
+            proven_tx_id: None,
+            status: status.req,
+            attempts: 0,
+            notified: false,
+            txid: txid.clone(),
+            batch: None,
+            history: "{\"notes\":[]}".to_string(),
+            notify: serde_json::to_string(&notify).unwrap_or_default(),
+            raw_tx: raw_tx.clone(),
+            input_beef: transaction.input_beef.clone(),
+        };
+        let _req_id = storage.insert_proven_tx_req(&new_req, active_trx).await?;
 
-    // Update Output records: set txid on all outputs belonging to this transaction
-    let find_outputs_args = FindOutputsArgs {
-        partial: OutputPartial {
-            user_id: Some(user_id),
-            transaction_id: Some(transaction_id),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let outputs = storage
-        .find_outputs(&find_outputs_args, Some(&db_trx))
-        .await?;
-    for output in &outputs {
-        let output_update = crate::storage::find_args::OutputPartial {
+        // Update Transaction record: set txid, status, and store rawTx
+        // (rawTx is also stored in ProvenTxReq; keeping it on the Transaction
+        // record enables get_valid_beef_for_txid to build BEEF for later
+        // createAction calls that spend this transaction's outputs)
+        let tx_update = crate::storage::find_args::TransactionPartial {
             txid: Some(txid.clone()),
-            spendable: Some(true),
+            status: Some(status.tx),
+            raw_tx: Some(raw_tx.clone()),
             ..Default::default()
         };
         storage
-            .update_output(output.output_id, &output_update, Some(&db_trx))
+            .update_transaction(transaction_id, &tx_update, active_trx)
             .await?;
+
+        // Update Output records: set txid on all outputs belonging to this transaction,
+        // and only mark wallet-owned outputs (change or assigned to a basket) spendable.
+        // External recipient outputs (change == false && basket_id.is_none()) must NOT
+        // be marked spendable.
+        let find_outputs_args = FindOutputsArgs {
+            partial: OutputPartial {
+                user_id: Some(user_id),
+                transaction_id: Some(transaction_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let outputs = storage.find_outputs(&find_outputs_args, active_trx).await?;
+        for output in &outputs {
+            let spendable = if output.change || output.basket_id.is_some() {
+                Some(true)
+            } else {
+                None
+            };
+            let output_update = crate::storage::find_args::OutputPartial {
+                txid: Some(txid.clone()),
+                spendable,
+                ..Default::default()
+            };
+            storage
+                .update_output(output.output_id, &output_update, active_trx)
+                .await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = commit_result {
+        if let Some(t) = owned_trx {
+            let _ = storage.rollback_transaction(t).await;
+        }
+        return Err(err);
     }
 
-    // Commit the database transaction
-    storage.commit_transaction(db_trx).await?;
+    if let Some(t) = owned_trx {
+        storage.commit_transaction(t).await?;
+    }
 
     // TS processAction always shares the newly committed request unless it is
     // a standalone noSend action. The delayed path is deliberately durable:
@@ -199,7 +220,8 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     // sendWith was explicitly requested, so ordinary delayed actions retain
     // their established result contract.
     if !args.send_with.is_empty() {
-        r.send_with_results = Some(schedule_send_with(storage, user_id, &txids_to_schedule).await?);
+        r.send_with_results =
+            Some(schedule_send_with(storage, user_id, &txids_to_schedule, trx).await?);
     }
 
     Ok(r)
@@ -212,10 +234,14 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
 /// `sending`, and a multi-request call receives one shared batch identifier.
 /// Direct network posting remains in the signer/monitor layer, where Rust owns
 /// services and can rebuild BEEF immediately before broadcast.
+///
+/// Enforces tenant ownership: only txids owned by `user_id` in `transactions`
+/// may be read or mutated in `proven_tx_reqs`.
 async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
     storage: &S,
     user_id: i64,
     txids: &[String],
+    trx: Option<&TrxToken>,
 ) -> WalletResult<Vec<SendWithResult>> {
     if txids.is_empty() {
         return Ok(vec![]);
@@ -224,58 +250,19 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
     let mut random = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut random);
     let batch = (txids.len() > 1).then(|| base64::engine::general_purpose::STANDARD.encode(random));
-    let trx = storage.begin_transaction().await?;
-    let mut results = Vec::with_capacity(txids.len());
+    let owned_trx = if trx.is_none() {
+        Some(storage.begin_transaction().await?)
+    } else {
+        None
+    };
+    let active_trx = trx.or(owned_trx.as_ref());
 
-    for txid in txids {
-        let reqs = storage
-            .find_proven_tx_reqs(
-                &FindProvenTxReqsArgs {
-                    partial: ProvenTxReqPartial {
-                        txid: Some(txid.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                Some(&trx),
-            )
-            .await?;
-        let Some(req) = reqs.into_iter().next() else {
-            results.push(SendWithResult {
-                txid: txid.clone(),
-                status: ActionResultStatus::Failed,
-            });
-            continue;
-        };
+    let schedule_result: WalletResult<Vec<SendWithResult>> = async {
+        let mut results = Vec::with_capacity(txids.len());
 
-        let ready = matches!(
-            req.status,
-            ProvenTxReqStatus::Sending
-                | ProvenTxReqStatus::Unsent
-                | ProvenTxReqStatus::Nosend
-                | ProvenTxReqStatus::Unprocessed
-        ) && !req.raw_tx.is_empty();
-        let already_sent = matches!(
-            req.status,
-            ProvenTxReqStatus::Unmined
-                | ProvenTxReqStatus::Callback
-                | ProvenTxReqStatus::Unconfirmed
-                | ProvenTxReqStatus::Completed
-        );
-
-        let result_status = if ready {
-            storage
-                .update_proven_tx_req(
-                    req.proven_tx_req_id,
-                    &ProvenTxReqPartial {
-                        status: Some(ProvenTxReqStatus::Unsent),
-                        batch: batch.clone(),
-                        ..Default::default()
-                    },
-                    Some(&trx),
-                )
-                .await?;
-            let transactions = storage
+        for txid in txids {
+            // Ownership check BEFORE accessing or mutating shared `proven_tx_reqs`.
+            let owned_transactions = storage
                 .find_transactions(
                     &FindTransactionsArgs {
                         partial: TransactionPartial {
@@ -283,36 +270,108 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
                             txid: Some(txid.clone()),
                             ..Default::default()
                         },
+                        no_raw_tx: true,
                         ..Default::default()
                     },
-                    Some(&trx),
+                    active_trx,
                 )
                 .await?;
-            for transaction in transactions {
-                storage
-                    .update_transaction(
-                        transaction.transaction_id,
-                        &TransactionPartial {
-                            status: Some(TransactionStatus::Sending),
+            if owned_transactions.is_empty() {
+                results.push(SendWithResult {
+                    txid: txid.clone(),
+                    status: ActionResultStatus::Failed,
+                });
+                continue;
+            }
+
+            let reqs = storage
+                .find_proven_tx_reqs(
+                    &FindProvenTxReqsArgs {
+                        partial: ProvenTxReqPartial {
+                            txid: Some(txid.clone()),
                             ..Default::default()
                         },
-                        Some(&trx),
+                        ..Default::default()
+                    },
+                    active_trx,
+                )
+                .await?;
+            let Some(req) = reqs.into_iter().next() else {
+                results.push(SendWithResult {
+                    txid: txid.clone(),
+                    status: ActionResultStatus::Failed,
+                });
+                continue;
+            };
+
+            let ready = matches!(
+                req.status,
+                ProvenTxReqStatus::Sending
+                    | ProvenTxReqStatus::Unsent
+                    | ProvenTxReqStatus::Nosend
+                    | ProvenTxReqStatus::Unprocessed
+            ) && !req.raw_tx.is_empty();
+            let already_sent = matches!(
+                req.status,
+                ProvenTxReqStatus::Unmined
+                    | ProvenTxReqStatus::Callback
+                    | ProvenTxReqStatus::Unconfirmed
+                    | ProvenTxReqStatus::Completed
+            );
+
+            let result_status = if ready {
+                storage
+                    .update_proven_tx_req(
+                        req.proven_tx_req_id,
+                        &ProvenTxReqPartial {
+                            status: Some(ProvenTxReqStatus::Unsent),
+                            batch: batch.clone(),
+                            ..Default::default()
+                        },
+                        active_trx,
                     )
                     .await?;
-            }
-            ActionResultStatus::Sending
-        } else if already_sent {
-            ActionResultStatus::Unproven
-        } else {
-            ActionResultStatus::Failed
-        };
-        results.push(SendWithResult {
-            txid: txid.clone(),
-            status: result_status,
-        });
+                for transaction in owned_transactions {
+                    storage
+                        .update_transaction(
+                            transaction.transaction_id,
+                            &TransactionPartial {
+                                status: Some(TransactionStatus::Sending),
+                                ..Default::default()
+                            },
+                            active_trx,
+                        )
+                        .await?;
+                }
+                ActionResultStatus::Sending
+            } else if already_sent {
+                ActionResultStatus::Unproven
+            } else {
+                ActionResultStatus::Failed
+            };
+            results.push(SendWithResult {
+                txid: txid.clone(),
+                status: result_status,
+            });
+        }
+        Ok(results)
     }
-    storage.commit_transaction(trx).await?;
-    Ok(results)
+    .await;
+
+    match schedule_result {
+        Ok(results) => {
+            if let Some(t) = owned_trx {
+                storage.commit_transaction(t).await?;
+            }
+            Ok(results)
+        }
+        Err(err) => {
+            if let Some(t) = owned_trx {
+                let _ = storage.rollback_transaction(t).await;
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -633,7 +692,30 @@ mod tests {
             "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
             "2222222222222222222222222222222222222222222222222222222222222222".to_string(),
         ];
-        for txid in &txids {
+        for (idx, txid) in txids.iter().enumerate() {
+            let tx_id = storage
+                .insert_transaction(
+                    &Transaction {
+                        created_at: now,
+                        updated_at: now,
+                        transaction_id: 0,
+                        user_id,
+                        proven_tx_id: None,
+                        status: TransactionStatus::Nosend,
+                        reference: format!("nosend_ref_{idx}"),
+                        is_outgoing: true,
+                        satoshis: -100,
+                        description: "nosend tx".to_string(),
+                        version: Some(1),
+                        lock_time: Some(0),
+                        txid: Some(txid.clone()),
+                        input_beef: Some(vec![4, 5, 6]),
+                        raw_tx: Some(vec![1, 2, 3]),
+                    },
+                    None,
+                )
+                .await
+                .expect("insert owned nosend transaction");
             storage
                 .insert_proven_tx_req(
                     &ProvenTxReq {
@@ -646,8 +728,8 @@ mod tests {
                         notified: false,
                         txid: txid.clone(),
                         batch: None,
-                        history: "[]".to_string(),
-                        notify: "{\"transactionIds\":[]}".to_string(),
+                        history: "{\"notes\":[]}".to_string(),
+                        notify: serde_json::json!({ "transactionIds": [tx_id] }).to_string(),
                         raw_tx: vec![1, 2, 3],
                         input_beef: Some(vec![4, 5, 6]),
                     },
@@ -657,7 +739,7 @@ mod tests {
                 .expect("insert noSend request");
         }
 
-        let results = schedule_send_with(&storage, user_id, &txids)
+        let results = schedule_send_with(&storage, user_id, &txids, None)
             .await
             .expect("schedule batch");
         assert!(results

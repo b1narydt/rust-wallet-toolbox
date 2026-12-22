@@ -42,5 +42,6 @@ pub struct OutputBasket {
     #[sqlx(rename = "minimumDesiredUTXOValue")]
     pub minimum_desired_utxo_value: i32,
     /// Soft-delete flag.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub is_deleted: bool,
 }

@@ -520,7 +520,27 @@ pub fn generate_change_sdk_with_no_send(
                     "maxPossibleSatoshis output changed unexpectedly".to_string(),
                 ));
             }
-            let adjusted = (fixed_output_satoshis[idx] as i64 + fee_excess_now) as u64;
+            let adjusted_i64 = fixed_output_satoshis[idx] as i64 + fee_excess_now;
+            if adjusted_i64 <= 0 {
+                let more_needed = 1 - adjusted_i64;
+                let total_needed = fee_target(
+                    args,
+                    allocated_change_inputs.len(),
+                    change_outputs.len(),
+                    0,
+                    0,
+                ) as i64
+                    + 1;
+                release_all(&mut allocated_change_inputs, &mut storage);
+                return Err(WalletError::InsufficientFunds {
+                    message: format!(
+                        "Insufficient funds for maxPossibleSatoshis output: need {more_needed} more satoshis"
+                    ),
+                    total_satoshis_needed: total_needed,
+                    more_satoshis_needed: more_needed,
+                });
+            }
+            let adjusted = adjusted_i64 as u64;
             fixed_output_satoshis[idx] = adjusted;
             max_possible_adjustment = Some(MaxPossibleSatoshisAdjustment {
                 fixed_output_index: idx,

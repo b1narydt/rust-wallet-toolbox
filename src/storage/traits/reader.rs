@@ -417,4 +417,116 @@ pub trait StorageReader: Send + Sync {
         let results = self.find_settings(&args, trx).await?;
         verify_one_or_none(results)
     }
+
+    /// Find transactions matching `args` AND associated with non-deleted `label_ids`.
+    ///
+    /// When `query_mode_all` is `true`, transactions must have ALL deduplicated labels;
+    /// when `false`, transactions must have ANY of the labels. An empty `label_ids`
+    /// slice matches nothing. SQL implementations push this filter down before `LIMIT`/`OFFSET`.
+    async fn find_transactions_by_labels(
+        &self,
+        args: &FindTransactionsArgs,
+        label_ids: &[i64],
+        query_mode_all: bool,
+        trx: Option<&TrxToken>,
+    ) -> WalletResult<Vec<Transaction>> {
+        let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());
+        for &id in label_ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx_label_counts: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::new();
+        for &lid in &unique {
+            let maps = self
+                .find_tx_label_maps(
+                    &FindTxLabelMapsArgs {
+                        partial: TxLabelMapPartial {
+                            tx_label_id: Some(lid),
+                            is_deleted: Some(false),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    trx,
+                )
+                .await?;
+            for m in maps {
+                *tx_label_counts.entry(m.transaction_id).or_insert(0) += 1;
+            }
+        }
+        let matching_ids: std::collections::HashSet<i64> = tx_label_counts
+            .into_iter()
+            .filter(|(_, count)| {
+                if query_mode_all {
+                    *count >= unique.len()
+                } else {
+                    *count > 0
+                }
+            })
+            .map(|(tx_id, _)| tx_id)
+            .collect();
+        if matching_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unpaged = FindTransactionsArgs {
+            partial: TransactionPartial {
+                transaction_id: args.partial.transaction_id,
+                user_id: args.partial.user_id,
+                proven_tx_id: args.partial.proven_tx_id,
+                status: args.partial.status.clone(),
+                reference: args.partial.reference.clone(),
+                is_outgoing: args.partial.is_outgoing,
+                txid: args.partial.txid.clone(),
+                ..Default::default()
+            },
+            since: args.since,
+            paged: None,
+            status: args.status.clone(),
+            no_raw_tx: args.no_raw_tx,
+        };
+        let mut all = self.find_transactions(&unpaged, trx).await?;
+        all.retain(|tx| matching_ids.contains(&tx.transaction_id));
+        if let Some(paged) = &args.paged {
+            let offset = paged.offset.max(0) as usize;
+            let limit = paged.limit.max(0) as usize;
+            Ok(all.into_iter().skip(offset).take(limit).collect())
+        } else {
+            Ok(all)
+        }
+    }
+
+    /// Count transactions matching `args` AND associated with non-deleted `label_ids`.
+    async fn count_transactions_by_labels(
+        &self,
+        args: &FindTransactionsArgs,
+        label_ids: &[i64],
+        query_mode_all: bool,
+        trx: Option<&TrxToken>,
+    ) -> WalletResult<i64> {
+        let unpaged = FindTransactionsArgs {
+            partial: TransactionPartial {
+                transaction_id: args.partial.transaction_id,
+                user_id: args.partial.user_id,
+                proven_tx_id: args.partial.proven_tx_id,
+                status: args.partial.status.clone(),
+                reference: args.partial.reference.clone(),
+                is_outgoing: args.partial.is_outgoing,
+                txid: args.partial.txid.clone(),
+                ..Default::default()
+            },
+            since: args.since,
+            paged: None,
+            status: args.status.clone(),
+            no_raw_tx: true,
+        };
+        let rows = self
+            .find_transactions_by_labels(&unpaged, label_ids, query_mode_all, trx)
+            .await?;
+        Ok(rows.len() as i64)
+    }
 }

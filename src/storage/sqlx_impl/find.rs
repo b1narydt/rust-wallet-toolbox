@@ -205,7 +205,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -259,10 +259,22 @@ mod sqlite_impl {
             wb.add_eq("isDeleted");
             binds.push(SqliteBindValue::Bool(*v));
         }
+        if let Some(certifiers) = &args.certifiers {
+            wb.add_in("certifier", certifiers.len());
+            for c in certifiers {
+                binds.push(SqliteBindValue::String(c.clone()));
+            }
+        }
+        if let Some(types) = &args.types {
+            wb.add_in("type", types.len());
+            for t in types {
+                binds.push(SqliteBindValue::String(t.clone()));
+            }
+        }
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -306,7 +318,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -352,7 +364,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -380,7 +392,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -418,7 +430,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -452,7 +464,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -490,7 +502,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -610,10 +622,36 @@ mod sqlite_impl {
                 binds.push(SqliteBindValue::String(s.to_string()));
             }
         }
+        if let Some(tag_ids) = &args.tag_ids {
+            let mut unique: Vec<i64> = Vec::with_capacity(tag_ids.len());
+            for id in tag_ids {
+                if !unique.contains(id) {
+                    unique.push(*id);
+                }
+            }
+            wb.add_map_filter(
+                "output_tags_map",
+                "outputTagId",
+                "outputId",
+                "outputs",
+                "outputId",
+                unique.len(),
+                args.tag_query_mode_all,
+            );
+            if !unique.is_empty() {
+                binds.push(SqliteBindValue::Bool(false));
+                for id in &unique {
+                    binds.push(SqliteBindValue::Int64(*id));
+                }
+                if args.tag_query_mode_all {
+                    binds.push(SqliteBindValue::Int64(unique.len() as i64));
+                }
+            }
+        }
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         Ok((wb.build_where(), binds))
@@ -742,9 +780,17 @@ mod sqlite_impl {
             ..Default::default()
         });
         let (tx_labels_sql, _) = build_tx_labels_count_query(&FindTxLabelsArgs {
-            paged,
+            paged: paged.clone(),
             ..Default::default()
         });
+        let (tx_by_labels_where, _) = build_transactions_where_with_labels(
+            &FindTransactionsArgs {
+                paged,
+                ..Default::default()
+            },
+            Some((&[1, 2], true)),
+        );
+        let tx_by_labels_sql = format!("SELECT COUNT(*) FROM transactions{tx_by_labels_where}");
 
         Ok(vec![
             ("count_users", users_sql),
@@ -763,6 +809,7 @@ mod sqlite_impl {
             ("count_transactions", transactions_sql),
             ("count_tx_label_maps", tx_label_maps_sql),
             ("count_tx_labels", tx_labels_sql),
+            ("count_transactions_by_labels", tx_by_labels_sql),
         ])
     }
 
@@ -788,7 +835,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -838,7 +885,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -872,7 +919,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -916,7 +963,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -931,6 +978,13 @@ mod sqlite_impl {
     }
 
     fn build_transactions_where(args: &FindTransactionsArgs) -> (String, Vec<SqliteBindValue>) {
+        build_transactions_where_with_labels(args, None)
+    }
+
+    fn build_transactions_where_with_labels(
+        args: &FindTransactionsArgs,
+        label_filter: Option<(&[i64], bool)>,
+    ) -> (String, Vec<SqliteBindValue>) {
         let mut wb = WhereBuilder::new_sqlite();
         let mut binds = Vec::new();
         if let Some(v) = &args.partial.transaction_id {
@@ -967,10 +1021,36 @@ mod sqlite_impl {
             wb.add_eq("txid");
             binds.push(SqliteBindValue::String(v.clone()));
         }
+        if let Some((label_ids, query_mode_all)) = label_filter {
+            let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());
+            for id in label_ids {
+                if !unique.contains(id) {
+                    unique.push(*id);
+                }
+            }
+            wb.add_map_filter(
+                "tx_labels_map",
+                "txLabelId",
+                "transactionId",
+                "transactions",
+                "transactionId",
+                unique.len(),
+                query_mode_all,
+            );
+            if !unique.is_empty() {
+                binds.push(SqliteBindValue::Bool(false));
+                for id in &unique {
+                    binds.push(SqliteBindValue::Int64(*id));
+                }
+                if query_mode_all {
+                    binds.push(SqliteBindValue::Int64(unique.len() as i64));
+                }
+            }
+        }
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -1008,7 +1088,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -1054,7 +1134,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         (wb.build_where(), binds)
@@ -1081,7 +1161,7 @@ mod sqlite_impl {
         if let Some(v) = &args.since {
             wb.add_gte("updated_at");
             binds.push(SqliteBindValue::String(
-                v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
             ));
         }
         let mut sql = wb.build_where();
@@ -1463,6 +1543,39 @@ mod sqlite_impl {
             query_count(self, &sql, binds, trx).await
         }
 
+        async fn find_transactions_by_labels(
+            &self,
+            args: &FindTransactionsArgs,
+            label_ids: &[i64],
+            query_mode_all: bool,
+            trx: Option<&TrxToken>,
+        ) -> WalletResult<Vec<Transaction>> {
+            let (where_clause, binds) =
+                build_transactions_where_with_labels(args, Some((label_ids, query_mode_all)));
+            let mut sql = format!("SELECT * FROM transactions{where_clause}");
+            if let Some(paged) = &args.paged {
+                sql.push_str(&WhereBuilder::build_ordered_page(
+                    Dialect::Sqlite,
+                    &["transactionId"],
+                    paged,
+                ));
+            }
+            query_rows(self, &sql, binds, trx).await
+        }
+
+        async fn count_transactions_by_labels(
+            &self,
+            args: &FindTransactionsArgs,
+            label_ids: &[i64],
+            query_mode_all: bool,
+            trx: Option<&TrxToken>,
+        ) -> WalletResult<i64> {
+            let (where_clause, binds) =
+                build_transactions_where_with_labels(args, Some((label_ids, query_mode_all)));
+            let sql = format!("SELECT COUNT(*) FROM transactions{where_clause}");
+            query_count(self, &sql, binds, trx).await
+        }
+
         async fn find_tx_label_maps(
             &self,
             args: &FindTxLabelMapsArgs,
@@ -1534,7 +1647,7 @@ mod sqlite_impl {
             if let Some(v) = &args.since {
                 sql.push_str(" AND pt.updated_at >= ?");
                 binds.push(SqliteBindValue::String(
-                    v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                 ));
             }
             if let Some(paged) = &args.paged {
@@ -1562,7 +1675,7 @@ mod sqlite_impl {
             if let Some(v) = &args.since {
                 sql.push_str(" AND ptr.updated_at >= ?");
                 binds.push(SqliteBindValue::String(
-                    v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                 ));
             }
             if let Some(paged) = &args.paged {
@@ -1590,7 +1703,7 @@ mod sqlite_impl {
             if let Some(v) = &args.since {
                 sql.push_str(" AND tlm.updated_at >= ?");
                 binds.push(SqliteBindValue::String(
-                    v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                 ));
             }
             if let Some(paged) = &args.paged {
@@ -1618,7 +1731,7 @@ mod sqlite_impl {
             if let Some(v) = &args.since {
                 sql.push_str(" AND otm.updated_at >= ?");
                 binds.push(SqliteBindValue::String(
-                    v.format("%Y-%m-%d %H:%M:%S").to_string(),
+                    v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                 ));
             }
             if let Some(paged) = &args.paged {
@@ -1856,6 +1969,18 @@ macro_rules! impl_storage_reader_find {
                 if let Some(v) = &args.partial.is_deleted {
                     w.add_eq("isDeleted");
                     binds.push(BindVal::Bool(*v));
+                }
+                if let Some(certifiers) = &args.certifiers {
+                    w.add_in("certifier", certifiers.len());
+                    for c in certifiers {
+                        binds.push(BindVal::String(c.clone()));
+                    }
+                }
+                if let Some(types) = &args.types {
+                    w.add_in("type", types.len());
+                    for t in types {
+                        binds.push(BindVal::String(t.clone()));
+                    }
                 }
                 if let Some(v) = &args.since {
                     w.add_gte("updated_at");
@@ -2195,6 +2320,32 @@ macro_rules! impl_storage_reader_find {
                         binds.push(BindVal::String(s.to_string()));
                     }
                 }
+                if let Some(tag_ids) = &args.tag_ids {
+                    let mut unique: Vec<i64> = Vec::with_capacity(tag_ids.len());
+                    for id in tag_ids {
+                        if !unique.contains(id) {
+                            unique.push(*id);
+                        }
+                    }
+                    w.add_map_filter(
+                        "output_tags_map",
+                        "outputTagId",
+                        "outputId",
+                        "outputs",
+                        "outputId",
+                        unique.len(),
+                        args.tag_query_mode_all,
+                    );
+                    if !unique.is_empty() {
+                        binds.push(BindVal::Bool(false));
+                        for id in &unique {
+                            binds.push(BindVal::Int64(*id));
+                        }
+                        if args.tag_query_mode_all {
+                            binds.push(BindVal::Int64(unique.len() as i64));
+                        }
+                    }
+                }
                 if let Some(v) = &args.since {
                     w.add_gte("updated_at");
                     binds.push(BindVal::DateTime(*v));
@@ -2330,9 +2481,18 @@ macro_rules! impl_storage_reader_find {
                         ..Default::default()
                     });
                 let (tx_labels_sql, _) = build_tx_labels_count_query(&FindTxLabelsArgs {
-                    paged,
+                    paged: paged.clone(),
                     ..Default::default()
                 });
+                let (tx_by_labels_where, _) = build_transactions_where_with_labels(
+                    &FindTransactionsArgs {
+                        paged,
+                        ..Default::default()
+                    },
+                    Some((&[1, 2], true)),
+                );
+                let tx_by_labels_sql =
+                    format!("SELECT COUNT(*) FROM transactions{tx_by_labels_where}");
 
                 Ok(vec![
                     ("count_users", users_sql),
@@ -2351,6 +2511,7 @@ macro_rules! impl_storage_reader_find {
                     ("count_transactions", transactions_sql),
                     ("count_tx_label_maps", tx_label_maps_sql),
                     ("count_tx_labels", tx_labels_sql),
+                    ("count_transactions_by_labels", tx_by_labels_sql),
                 ])
             }
 
@@ -2511,6 +2672,13 @@ macro_rules! impl_storage_reader_find {
             }
 
             fn build_transactions_where(args: &FindTransactionsArgs) -> (String, Vec<BindVal>) {
+                build_transactions_where_with_labels(args, None)
+            }
+
+            fn build_transactions_where_with_labels(
+                args: &FindTransactionsArgs,
+                label_filter: Option<(&[i64], bool)>,
+            ) -> (String, Vec<BindVal>) {
                 let mut w = wb();
                 let mut binds = Vec::new();
                 if let Some(v) = &args.partial.transaction_id {
@@ -2546,6 +2714,32 @@ macro_rules! impl_storage_reader_find {
                 if let Some(v) = &args.partial.txid {
                     w.add_eq("txid");
                     binds.push(BindVal::String(v.clone()));
+                }
+                if let Some((label_ids, query_mode_all)) = label_filter {
+                    let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());
+                    for id in label_ids {
+                        if !unique.contains(id) {
+                            unique.push(*id);
+                        }
+                    }
+                    w.add_map_filter(
+                        "tx_labels_map",
+                        "txLabelId",
+                        "transactionId",
+                        "transactions",
+                        "transactionId",
+                        unique.len(),
+                        query_mode_all,
+                    );
+                    if !unique.is_empty() {
+                        binds.push(BindVal::Bool(false));
+                        for id in &unique {
+                            binds.push(BindVal::Int64(*id));
+                        }
+                        if query_mode_all {
+                            binds.push(BindVal::Int64(unique.len() as i64));
+                        }
+                    }
                 }
                 if let Some(v) = &args.since {
                     w.add_gte("updated_at");
@@ -2984,6 +3178,41 @@ macro_rules! impl_storage_reader_find {
                     let (sql, binds) = build_transactions_count_query(args);
                     query_count(self, &sql, binds, trx).await
                 }
+                async fn find_transactions_by_labels(
+                    &self,
+                    args: &FindTransactionsArgs,
+                    label_ids: &[i64],
+                    query_mode_all: bool,
+                    trx: Option<&TrxToken>,
+                ) -> WalletResult<Vec<Transaction>> {
+                    let (w, b) = build_transactions_where_with_labels(
+                        args,
+                        Some((label_ids, query_mode_all)),
+                    );
+                    let mut sql = format!("SELECT {} FROM transactions{}", "*", w);
+                    if let Some(paged) = &args.paged {
+                        sql.push_str(&WhereBuilder::build_ordered_page(
+                            $dialect,
+                            &["transactionId"],
+                            paged,
+                        ));
+                    }
+                    query_rows(self, &sql, b, trx).await
+                }
+                async fn count_transactions_by_labels(
+                    &self,
+                    args: &FindTransactionsArgs,
+                    label_ids: &[i64],
+                    query_mode_all: bool,
+                    trx: Option<&TrxToken>,
+                ) -> WalletResult<i64> {
+                    let (w, binds) = build_transactions_where_with_labels(
+                        args,
+                        Some((label_ids, query_mode_all)),
+                    );
+                    let sql = format!("SELECT COUNT(*) FROM transactions{w}");
+                    query_count(self, &sql, binds, trx).await
+                }
                 async fn find_tx_label_maps(
                     &self,
                     args: &FindTxLabelMapsArgs,
@@ -3406,7 +3635,7 @@ mod output_sql_generation_tests {
     type Generator = fn(&FindOutputsArgs) -> WalletResult<String>;
     type AllCountGenerator = fn(Option<Paged>) -> WalletResult<Vec<(&'static str, String)>>;
 
-    const COUNT_METHODS: [&str; 16] = [
+    const COUNT_METHODS: [&str; 17] = [
         "count_users",
         "count_certificates",
         "count_certificate_fields",
@@ -3423,6 +3652,7 @@ mod output_sql_generation_tests {
         "count_transactions",
         "count_tx_label_maps",
         "count_tx_labels",
+        "count_transactions_by_labels",
     ];
 
     fn all_count_generators() -> Vec<(&'static str, AllCountGenerator)> {
@@ -3447,7 +3677,7 @@ mod output_sql_generation_tests {
 
     fn assert_count_method_list_is_complete(actual_names: &[&str]) {
         // Extend COUNT_METHODS and every dialect hook when StorageReader gains a count method.
-        assert_eq!(COUNT_METHODS.len(), 16);
+        assert_eq!(COUNT_METHODS.len(), 17);
         assert_eq!(actual_names, COUNT_METHODS);
 
         let trait_methods: Vec<_> = include_str!("../traits/reader.rs")

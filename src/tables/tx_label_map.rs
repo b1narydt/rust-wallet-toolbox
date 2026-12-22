@@ -34,5 +34,6 @@ pub struct TxLabelMap {
     /// Transaction foreign key.
     pub transaction_id: i64,
     /// Soft-delete flag.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub is_deleted: bool,
 }

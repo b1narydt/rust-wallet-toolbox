@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bsv::auth::clients::auth_fetch::AuthFetch;
@@ -39,7 +40,191 @@ use crate::storage::sync::request_args::RequestSyncChunkArgs;
 use crate::storage::sync::{ProcessSyncChunkResult, SyncChunk};
 use crate::storage::traits::WalletStorageProvider;
 use crate::tables::{Certificate, Output, OutputBasket, ProvenTxReq, Settings, SyncState, User};
-use crate::wallet::types::AuthId;
+use crate::types::Chain;
+use crate::wallet::types::{AdminStatsResult, AuthId};
+
+// ---------------------------------------------------------------------------
+// Endpoint URL validation & client options (#63, P1-8)
+// ---------------------------------------------------------------------------
+
+/// Default per-request RPC timeout (60 seconds, matching TS StorageClientBase).
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Optional configuration for [`StorageClient`].
+#[derive(Debug, Clone)]
+pub struct StorageClientOptions {
+    /// Per-request timeout for RPC calls.
+    pub request_timeout: Duration,
+    /// Optional expected network chain verified in `make_available`.
+    pub expected_chain: Option<Chain>,
+    /// Optional pinned `storage_identity_key` verified in `make_available`.
+    pub expected_storage_identity_key: Option<String>,
+}
+
+impl Default for StorageClientOptions {
+    fn default() -> Self {
+        Self {
+            request_timeout: DEFAULT_RPC_TIMEOUT,
+            expected_chain: None,
+            expected_storage_identity_key: None,
+        }
+    }
+}
+
+/// Validate and normalize a remote storage endpoint URL (Issue #63, TS
+/// `normalizeStorageEndpointUrl`).
+///
+/// Rules:
+/// - Rejects empty strings, whitespace/control characters, query strings (`?`),
+///   fragments (`#`), and embedded credentials (`@` in authority).
+/// - Requires `https://` for all non-loopback hosts.
+/// - Permits `http://` ONLY for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn normalize_storage_endpoint_url(url: &str) -> WalletResult<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: "a non-empty HTTPS storage endpoint URL".to_string(),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: "a valid URL without control or whitespace characters".to_string(),
+        });
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: "an endpoint URL without query strings or fragments".to_string(),
+        });
+    }
+
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: "an https:// URL (or http:// for localhost/loopback only)".to_string(),
+        });
+    };
+
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: "a URL with a valid host".to_string(),
+        });
+    }
+    if authority.contains('@') {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: "an endpoint URL without embedded userinfo credentials".to_string(),
+        });
+    }
+
+    // Extract host without optional :port (handling IPv6 bracketed hosts).
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        match after_open.find(']') {
+            Some(close_idx) => {
+                let after_close = &after_open[close_idx + 1..];
+                if !after_close.is_empty() && !after_close.starts_with(':') {
+                    return Err(WalletError::InvalidParameter {
+                        parameter: "endpointUrl".to_string(),
+                        must_be: "a valid bracketed IPv6 host".to_string(),
+                    });
+                }
+                &authority[..=close_idx + 1]
+            }
+            None => {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "endpointUrl".to_string(),
+                    must_be: "a valid bracketed IPv6 host".to_string(),
+                });
+            }
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+
+    let host_lower = host.to_ascii_lowercase();
+    let is_loopback = host_lower == "localhost"
+        || host_lower == "127.0.0.1"
+        || host_lower == "[::1]";
+
+    if !is_https && !is_loopback {
+        return Err(WalletError::InvalidParameter {
+            parameter: "endpointUrl".to_string(),
+            must_be: format!(
+                "https:// for non-loopback host '{host}' (plaintext http:// is only allowed for localhost/127.0.0.1/[::1])"
+            ),
+        });
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Parse a JSON-RPC 2.0 HTTP response, validating status, WERR error payloads,
+/// non-null `"error"` fields, and matching JSON-RPC `"id"`.
+///
+/// Returns `Ok(Some(result))` when `"result"` is present, or `Ok(None)` when
+/// `"result"` is omitted (permitted for void RPC methods such as `destroy`).
+fn extract_wallet_error(val: &Value) -> Option<WalletError> {
+    if let Ok(err_obj) = serde_json::from_value::<WalletErrorObject>(val.clone()) {
+        return Some(wallet_error_from_object(err_obj));
+    }
+    if let Some(data_val) = val.get("data").filter(|v| v.is_object()) {
+        if let Ok(err_obj) = serde_json::from_value::<WalletErrorObject>(data_val.clone()) {
+            return Some(wallet_error_from_object(err_obj));
+        }
+    }
+    None
+}
+
+pub fn parse_rpc_response(
+    status: u16,
+    body: &[u8],
+    expected_id: u64,
+) -> WalletResult<Option<Value>> {
+    if status >= 400 {
+        if let Ok(json) = serde_json::from_slice::<Value>(body) {
+            if let Some(error_val) = json.get("error").filter(|v| !v.is_null()) {
+                if let Some(err) = extract_wallet_error(error_val) {
+                    return Err(err);
+                }
+            }
+            if let Some(err) = extract_wallet_error(&json) {
+                return Err(err);
+            }
+        }
+        return Err(WalletError::Internal(format!(
+            "HTTP {status} from remote storage server"
+        )));
+    }
+
+    let json: Value = serde_json::from_slice(body).map_err(WalletError::SerdeJson)?;
+
+    if let Some(error_val) = json.get("error").filter(|v| !v.is_null()) {
+        if let Some(err) = extract_wallet_error(error_val) {
+            return Err(err);
+        }
+        let err_obj: WalletErrorObject =
+            serde_json::from_value(error_val.clone()).map_err(WalletError::SerdeJson)?;
+        return Err(wallet_error_from_object(err_obj));
+    }
+
+    if let Some(id_val) = json.get("id").filter(|v| !v.is_null()) {
+        if id_val.as_u64() != Some(expected_id) {
+            return Err(WalletError::Internal(format!(
+                "JSON-RPC response id mismatch: expected {expected_id}, got {id_val}"
+            )));
+        }
+    }
+
+    Ok(json.get("result").cloned())
+}
 
 // ---------------------------------------------------------------------------
 // UpdateProvenTxReqWithNewProvenTx types
@@ -111,6 +296,8 @@ pub struct StorageClient<W: WalletInterface + Clone + Send + Sync + 'static> {
     auth_fetch: Mutex<AuthFetch<W>>,
     /// URL of the remote storage server RPC endpoint.
     endpoint_url: String,
+    /// Client transport and validation options.
+    options: StorageClientOptions,
     /// Auto-incrementing JSON-RPC request id. Starts at 1.
     next_id: AtomicU64,
     /// Cached settings returned by `makeAvailable`. None until first call.
@@ -122,26 +309,55 @@ pub struct StorageClient<W: WalletInterface + Clone + Send + Sync + 'static> {
 
 impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     /// Create a new `StorageClient` connecting to the given endpoint URL.
+    ///
+    /// Note: Endpoint HTTPS validation is enforced on every RPC call even if
+    /// constructed via `new`; prefer [`Self::try_new`] or
+    /// [`Self::try_new_with_options`] to validate the URL eagerly at construction.
     pub fn new(wallet: W, endpoint_url: impl Into<String>) -> Self {
         StorageClient {
             auth_fetch: Mutex::new(AuthFetch::new(wallet)),
             endpoint_url: endpoint_url.into(),
+            options: StorageClientOptions::default(),
             next_id: AtomicU64::new(1),
             settings: Mutex::new(None),
             settings_cached: AtomicBool::new(false),
         }
     }
 
-    /// Send a JSON-RPC 2.0 request to the remote server and deserialize the result.
-    ///
-    /// Builds a JSON-RPC 2.0 envelope with positional params, locks the auth_fetch
-    /// client, sends the POST request, and maps the response to either `T` or a
-    /// `WalletError` (via `wallet_error_from_object` for WERR-coded errors).
-    async fn rpc_call<T: serde::de::DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Vec<Value>,
-    ) -> WalletResult<T> {
+    /// Create a new `StorageClient`, eagerly validating the endpoint URL
+    /// (enforcing HTTPS for non-loopback hosts).
+    pub fn try_new(wallet: W, endpoint_url: impl Into<String>) -> WalletResult<Self> {
+        Self::try_new_with_options(wallet, endpoint_url, StorageClientOptions::default())
+    }
+
+    /// Create a new `StorageClient` with custom options, eagerly validating the
+    /// endpoint URL.
+    pub fn try_new_with_options(
+        wallet: W,
+        endpoint_url: impl Into<String>,
+        options: StorageClientOptions,
+    ) -> WalletResult<Self> {
+        let raw = endpoint_url.into();
+        let normalized = normalize_storage_endpoint_url(&raw)?;
+        Ok(StorageClient {
+            auth_fetch: Mutex::new(AuthFetch::new(wallet)),
+            endpoint_url: normalized,
+            options,
+            next_id: AtomicU64::new(1),
+            settings: Mutex::new(None),
+            settings_cached: AtomicBool::new(false),
+        })
+    }
+
+    /// Attach custom [`StorageClientOptions`] to an existing `StorageClient`.
+    pub fn with_options(mut self, options: StorageClientOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Send a JSON-RPC 2.0 request and return the raw optional `"result"` value.
+    async fn rpc_call_raw(&self, method: &str, params: Vec<Value>) -> WalletResult<Option<Value>> {
+        let url = normalize_storage_endpoint_url(&self.endpoint_url)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
         let envelope = json!({
@@ -156,37 +372,43 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let mut headers = HashMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
 
-        let response = {
+        let timeout = self.options.request_timeout;
+        let response = tokio::time::timeout(timeout, async {
             let fetch = self.auth_fetch.lock().await;
             fetch
-                .fetch(&self.endpoint_url, "POST", Some(body_bytes), Some(headers))
+                .fetch(&url, "POST", Some(body_bytes), Some(headers))
                 .await
-                .map_err(|e| WalletError::Internal(format!("auth fetch: {e}")))?
-        };
+                .map_err(|e| WalletError::Internal(format!("auth fetch: {e}")))
+        })
+        .await
+        .map_err(|_| {
+            WalletError::Internal(format!(
+                "RPC call '{method}' to '{url}' timed out after {}ms",
+                timeout.as_millis()
+            ))
+        })??;
 
-        if response.status >= 400 {
-            return Err(WalletError::Internal(format!(
-                "HTTP {} from remote storage server",
-                response.status
-            )));
-        }
+        parse_rpc_response(response.status, &response.body, id)
+    }
 
-        let json: Value = serde_json::from_slice(&response.body).map_err(WalletError::SerdeJson)?;
-
-        if let Some(error_val) = json.get("error") {
-            let err_obj: WalletErrorObject =
-                serde_json::from_value(error_val.clone()).map_err(WalletError::SerdeJson)?;
-            return Err(wallet_error_from_object(err_obj));
-        }
-
-        let result = json
-            .get("result")
-            .ok_or_else(|| {
-                WalletError::Internal("JSON-RPC response missing 'result' field".to_string())
-            })?
-            .clone();
-
+    /// Send a JSON-RPC 2.0 request expecting a typed `"result"` payload.
+    async fn rpc_call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Vec<Value>,
+    ) -> WalletResult<T> {
+        let result = self.rpc_call_raw(method, params).await?.ok_or_else(|| {
+            WalletError::Internal(format!(
+                "JSON-RPC response for '{method}' missing 'result' field"
+            ))
+        })?;
         serde_json::from_value::<T>(result).map_err(WalletError::SerdeJson)
+    }
+
+    /// Send a JSON-RPC 2.0 request whose response may omit or nullify `"result"`.
+    async fn rpc_call_void(&self, method: &str, params: Vec<Value>) -> WalletResult<()> {
+        let _ = self.rpc_call_raw(method, params).await?;
+        Ok(())
     }
 
     /// Update a proven transaction request with a newly proven transaction.
@@ -272,6 +494,33 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
 
         let settings: Settings = self.rpc_call("makeAvailable", vec![]).await?;
 
+        if settings.storage_identity_key.trim().is_empty() {
+            return Err(WalletError::Internal(
+                "remote storage makeAvailable returned empty storageIdentityKey".to_string(),
+            ));
+        }
+
+        if let Some(ref expected_chain) = self.options.expected_chain {
+            if settings.chain != *expected_chain {
+                return Err(WalletError::NetworkChain(format!(
+                    "remote storage chain '{}' does not match expected chain '{}'",
+                    settings.chain, expected_chain
+                )));
+            }
+        }
+
+        if let Some(ref expected_sik) = self.options.expected_storage_identity_key {
+            if settings.storage_identity_key != *expected_sik {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "storageIdentityKey".to_string(),
+                    must_be: format!(
+                        "pinned storageIdentityKey '{expected_sik}' (server returned '{}')",
+                        settings.storage_identity_key
+                    ),
+                });
+            }
+        }
+
         *guard = Some(settings.clone());
         // Release store — pairs with Acquire load in is_available().
         self.settings_cached.store(true, Ordering::Release);
@@ -286,15 +535,21 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
     async fn migrate(
         &self,
         storage_name: &str,
-        _storage_identity_key: &str,
+        storage_identity_key: &str,
     ) -> WalletResult<String> {
-        // TS StorageClient only sends storageName — storageIdentityKey is dropped.
-        self.rpc_call("migrate", vec![Value::String(storage_name.to_string())])
-            .await
+        let params = if storage_identity_key.is_empty() {
+            vec![Value::String(storage_name.to_string())]
+        } else {
+            vec![
+                Value::String(storage_name.to_string()),
+                Value::String(storage_identity_key.to_string()),
+            ]
+        };
+        self.rpc_call("migrate", params).await
     }
 
     async fn destroy(&self) -> WalletResult<()> {
-        self.rpc_call("destroy", vec![]).await
+        self.rpc_call_void("destroy", vec![]).await
     }
 
     // -----------------------------------------------------------------------
@@ -553,6 +808,93 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
             vec![serde_json::to_value(args)?, serde_json::to_value(chunk)?],
         )
         .await
+    }
+
+    async fn admin_stats(&self, auth_id: &str) -> WalletResult<AdminStatsResult> {
+        let v: Value = self
+            .rpc_call("adminStats", vec![Value::String(auth_id.to_string())])
+            .await?;
+        let get_str = |camel: &str, snake: &str| -> String {
+            v.get(camel)
+                .or_else(|| v.get(snake))
+                .and_then(|val| val.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let get_u64 = |camel: &str, snake: &str| -> u64 {
+            v.get(camel)
+                .or_else(|| v.get(snake))
+                .and_then(|val| val.as_u64())
+                .unwrap_or(0)
+        };
+        Ok(AdminStatsResult {
+            requested_by: get_str("requestedBy", "requested_by"),
+            when: get_str("when", "when"),
+            users_day: get_u64("usersDay", "users_day"),
+            users_week: get_u64("usersWeek", "users_week"),
+            users_month: get_u64("usersMonth", "users_month"),
+            users_total: get_u64("usersTotal", "users_total"),
+            transactions_day: get_u64("transactionsDay", "transactions_day"),
+            transactions_week: get_u64("transactionsWeek", "transactions_week"),
+            transactions_month: get_u64("transactionsMonth", "transactions_month"),
+            transactions_total: get_u64("transactionsTotal", "transactions_total"),
+            tx_completed_day: get_u64("txCompletedDay", "tx_completed_day"),
+            tx_completed_week: get_u64("txCompletedWeek", "tx_completed_week"),
+            tx_completed_month: get_u64("txCompletedMonth", "tx_completed_month"),
+            tx_completed_total: get_u64("txCompletedTotal", "tx_completed_total"),
+            tx_failed_day: get_u64("txFailedDay", "tx_failed_day"),
+            tx_failed_week: get_u64("txFailedWeek", "tx_failed_week"),
+            tx_failed_month: get_u64("txFailedMonth", "tx_failed_month"),
+            tx_failed_total: get_u64("txFailedTotal", "tx_failed_total"),
+            tx_unprocessed_day: get_u64("txUnprocessedDay", "tx_unprocessed_day"),
+            tx_unprocessed_week: get_u64("txUnprocessedWeek", "tx_unprocessed_week"),
+            tx_unprocessed_month: get_u64("txUnprocessedMonth", "tx_unprocessed_month"),
+            tx_unprocessed_total: get_u64("txUnprocessedTotal", "tx_unprocessed_total"),
+            tx_sending_day: get_u64("txSendingDay", "tx_sending_day"),
+            tx_sending_week: get_u64("txSendingWeek", "tx_sending_week"),
+            tx_sending_month: get_u64("txSendingMonth", "tx_sending_month"),
+            tx_sending_total: get_u64("txSendingTotal", "tx_sending_total"),
+            tx_unproven_day: get_u64("txUnprovenDay", "tx_unproven_day"),
+            tx_unproven_week: get_u64("txUnprovenWeek", "tx_unproven_week"),
+            tx_unproven_month: get_u64("txUnprovenMonth", "tx_unproven_month"),
+            tx_unproven_total: get_u64("txUnprovenTotal", "tx_unproven_total"),
+            tx_unsigned_day: get_u64("txUnsignedDay", "tx_unsigned_day"),
+            tx_unsigned_week: get_u64("txUnsignedWeek", "tx_unsigned_week"),
+            tx_unsigned_month: get_u64("txUnsignedMonth", "tx_unsigned_month"),
+            tx_unsigned_total: get_u64("txUnsignedTotal", "tx_unsigned_total"),
+            tx_nosend_day: get_u64("txNosendDay", "tx_nosend_day"),
+            tx_nosend_week: get_u64("txNosendWeek", "tx_nosend_week"),
+            tx_nosend_month: get_u64("txNosendMonth", "tx_nosend_month"),
+            tx_nosend_total: get_u64("txNosendTotal", "tx_nosend_total"),
+            tx_nonfinal_day: get_u64("txNonfinalDay", "tx_nonfinal_day"),
+            tx_nonfinal_week: get_u64("txNonfinalWeek", "tx_nonfinal_week"),
+            tx_nonfinal_month: get_u64("txNonfinalMonth", "tx_nonfinal_month"),
+            tx_nonfinal_total: get_u64("txNonfinalTotal", "tx_nonfinal_total"),
+            tx_unfail_day: get_u64("txUnfailDay", "tx_unfail_day"),
+            tx_unfail_week: get_u64("txUnfailWeek", "tx_unfail_week"),
+            tx_unfail_month: get_u64("txUnfailMonth", "tx_unfail_month"),
+            tx_unfail_total: get_u64("txUnfailTotal", "tx_unfail_total"),
+            satoshis_default_day: get_u64("satoshisDefaultDay", "satoshis_default_day"),
+            satoshis_default_week: get_u64("satoshisDefaultWeek", "satoshis_default_week"),
+            satoshis_default_month: get_u64("satoshisDefaultMonth", "satoshis_default_month"),
+            satoshis_default_total: get_u64("satoshisDefaultTotal", "satoshis_default_total"),
+            satoshis_other_day: get_u64("satoshisOtherDay", "satoshis_other_day"),
+            satoshis_other_week: get_u64("satoshisOtherWeek", "satoshis_other_week"),
+            satoshis_other_month: get_u64("satoshisOtherMonth", "satoshis_other_month"),
+            satoshis_other_total: get_u64("satoshisOtherTotal", "satoshis_other_total"),
+            baskets_day: get_u64("basketsDay", "baskets_day"),
+            baskets_week: get_u64("basketsWeek", "baskets_week"),
+            baskets_month: get_u64("basketsMonth", "baskets_month"),
+            baskets_total: get_u64("basketsTotal", "baskets_total"),
+            labels_day: get_u64("labelsDay", "labels_day"),
+            labels_week: get_u64("labelsWeek", "labels_week"),
+            labels_month: get_u64("labelsMonth", "labels_month"),
+            labels_total: get_u64("labelsTotal", "labels_total"),
+            tags_day: get_u64("tagsDay", "tags_day"),
+            tags_week: get_u64("tagsWeek", "tags_week"),
+            tags_month: get_u64("tagsMonth", "tags_month"),
+            tags_total: get_u64("tagsTotal", "tags_total"),
+        })
     }
 }
 
