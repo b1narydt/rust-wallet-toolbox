@@ -53,23 +53,25 @@ struct StoredOutput {
     script: Vec<u8>,
     satoshis: u64,
     tags: Vec<String>,
+    raw_tx: Vec<u8>,
 }
 
 #[derive(Clone)]
 struct StoredAction {
+    txid: String,
     labels: Vec<String>,
     /// Net satoshis for the action (negative for a spend), mirroring the wallet's
     /// `Action.satoshis` convention.
     satoshis: i64,
 }
 
-/// A minimal in-memory wallet that actually stores outputs and actions, so the
-/// permission flows (token lookup, spend accumulation, PushDrop locking) can be
-/// exercised end-to-end. `encrypt`/`decrypt` are the identity transform, which
-/// is sufficient for round-tripping token fields in tests.
+/// A minimal in-memory wallet that actually stores outputs (with real BEEF) and
+/// actions, produces real ECDSA signatures for PushDrop tokens, and supports
+/// spending PushDrop UTXOs via `create_action` + `sign_action`.
 struct StatefulWallet {
     outputs: Mutex<Vec<StoredOutput>>,
     actions: Mutex<Vec<StoredAction>>,
+    pending_spends: Mutex<std::collections::HashMap<Vec<u8>, Vec<String>>>,
     key: PrivateKey,
     counter: Mutex<u64>,
     /// When set, `create_action` returns a signable transaction whose Atomic
@@ -87,6 +89,7 @@ impl StatefulWallet {
         Self {
             outputs: Mutex::new(Vec::new()),
             actions: Mutex::new(Vec::new()),
+            pending_spends: Mutex::new(std::collections::HashMap::new()),
             key: PrivateKey::from_random().unwrap(),
             counter: Mutex::new(0),
             signable_outputs: Mutex::new(None),
@@ -152,13 +155,28 @@ impl WalletInterface for StatefulWallet {
 
     async fn create_signature(
         &self,
-        _args: CreateSignatureArgs,
+        args: CreateSignatureArgs,
         _originator: Option<&str>,
     ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
-        // Content is irrelevant to PushDrop decoding, which only extracts data
-        // pushes; a fixed-length dummy DER-shaped blob suffices.
+        let sig = if let Some(data) = args.data {
+            self.key
+                .sign(&data, true)
+                .map_err(|e| bsv::wallet::error::WalletError::Internal(format!("{e}")))?
+        } else if let Some(hash) = args.hash_to_directly_sign {
+            let hash_arr: [u8; 32] = hash.try_into().map_err(|_| {
+                bsv::wallet::error::WalletError::InvalidParameter(
+                    "hash_to_directly_sign must be 32 bytes".into(),
+                )
+            })?;
+            bsv::primitives::ecdsa::ecdsa_sign(&hash_arr, self.key.bn(), true)
+                .map_err(|e| bsv::wallet::error::WalletError::Internal(format!("{e}")))?
+        } else {
+            return Err(bsv::wallet::error::WalletError::InvalidParameter(
+                "missing data or hash_to_directly_sign".into(),
+            ));
+        };
         Ok(CreateSignatureResult {
-            signature: vec![0x30u8; 71],
+            signature: sig.to_der(),
         })
     }
 
@@ -167,9 +185,15 @@ impl WalletInterface for StatefulWallet {
         args: EncryptArgs,
         _originator: Option<&str>,
     ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
-        Ok(EncryptResult {
-            ciphertext: args.plaintext,
-        })
+        // Real BRC-2 encryption always emits >= 48 bytes; map empty plaintext to
+        // a 2-byte sentinel so PushDrop does not encode `[]` as `OP_0` (which
+        // decodes back to `[0]` and alters the signed payload).
+        let ciphertext = if args.plaintext.is_empty() {
+            vec![0xff, 0xfe]
+        } else {
+            args.plaintext
+        };
+        Ok(EncryptResult { ciphertext })
     }
 
     async fn decrypt(
@@ -177,9 +201,12 @@ impl WalletInterface for StatefulWallet {
         args: DecryptArgs,
         _originator: Option<&str>,
     ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
-        Ok(DecryptResult {
-            plaintext: args.ciphertext,
-        })
+        let plaintext = if args.ciphertext == [0xff, 0xfe] {
+            Vec::new()
+        } else {
+            args.ciphertext
+        };
+        Ok(DecryptResult { plaintext })
     }
 
     async fn create_action(
@@ -187,35 +214,16 @@ impl WalletInterface for StatefulWallet {
         args: CreateActionArgs,
         _originator: Option<&str>,
     ) -> Result<CreateActionResult, bsv::wallet::error::WalletError> {
-        let txid = {
+        use bsv::transaction::beef::{Beef, BEEF_V1};
+        use bsv::transaction::transaction::Transaction;
+        use bsv::transaction::transaction_input::TransactionInput;
+        use bsv::transaction::transaction_output::TransactionOutput;
+
+        let seq = {
             let mut c = self.counter.lock().unwrap();
             *c += 1;
-            format!("{:064x}", *c)
+            *c as u32
         };
-
-        let mut net: i64 = 0;
-        {
-            let mut outs = self.outputs.lock().unwrap();
-            for (i, out) in args.outputs.as_deref().unwrap_or(&[]).iter().enumerate() {
-                net += out.satoshis as i64;
-                if let Some(script) = &out.locking_script {
-                    outs.push(StoredOutput {
-                        basket: out.basket.clone().unwrap_or_default(),
-                        outpoint: format!("{txid}.{i}"),
-                        script: script.clone(),
-                        satoshis: out.satoshis,
-                        tags: out.tags.clone().unwrap_or_default(),
-                    });
-                }
-            }
-        }
-
-        // Record the action as a spend: net satoshis is negative for money out,
-        // matching the wallet's `Action.satoshis` convention.
-        self.actions.lock().unwrap().push(StoredAction {
-            labels: args.labels.clone().unwrap_or_default(),
-            satoshis: -net,
-        });
 
         // If a signable-tx plan is set, return a signable transaction whose
         // Atomic BEEF encodes the planned outputs (standing in for storage's
@@ -233,6 +241,91 @@ impl WalletInterface for StatefulWallet {
                 }),
             });
         }
+
+        let mut tx = Transaction::new();
+        tx.lock_time = seq;
+
+        let mut spent_outpoints = Vec::new();
+        for inp in args.inputs.as_deref().unwrap_or(&[]) {
+            spent_outpoints.push(inp.outpoint.clone());
+            let (src_txid, vout) = inp.outpoint.split_once('.').unwrap_or(("", "0"));
+            let mut tx_in = TransactionInput::default();
+            tx_in.source_txid = Some(src_txid.to_string());
+            tx_in.source_output_index = vout.parse::<u32>().unwrap_or(0);
+            tx.inputs.push(tx_in);
+        }
+
+        let mut net: i64 = 0;
+        for out in args.outputs.as_deref().unwrap_or(&[]) {
+            net += out.satoshis as i64;
+            tx.outputs.push(TransactionOutput {
+                satoshis: Some(out.satoshis),
+                locking_script: LockingScript::from_binary(
+                    out.locking_script.as_deref().unwrap_or(&[]),
+                ),
+                change: false,
+            });
+        }
+
+        let txid = tx.id().unwrap();
+        let mut raw_tx = Vec::new();
+        tx.to_binary(&mut raw_tx).unwrap();
+
+        // If spending inputs with sign_and_process == false (e.g., on-chain
+        // PushDrop token revocation), stage a signable transaction so `sign_action`
+        // completes the spend.
+        let sign_and_process = args
+            .options
+            .as_ref()
+            .map(|o| *o.sign_and_process)
+            .unwrap_or(true);
+        if !spent_outpoints.is_empty() && !sign_and_process {
+            let mut beef = Beef::new(BEEF_V1);
+            beef.merge_raw_tx(&raw_tx, None).unwrap();
+            let atomic = beef.to_binary_atomic(&txid).unwrap();
+            let reference = txid.clone().into_bytes();
+            self.pending_spends
+                .lock()
+                .unwrap()
+                .insert(reference.clone(), spent_outpoints);
+            return Ok(CreateActionResult {
+                txid: None,
+                tx: None,
+                no_send_change: None,
+                send_with_results: None,
+                signable_transaction: Some(bsv::wallet::interfaces::SignableTransaction {
+                    tx: atomic,
+                    reference,
+                }),
+            });
+        }
+
+        {
+            let mut outs = self.outputs.lock().unwrap();
+            if !spent_outpoints.is_empty() {
+                outs.retain(|o| !spent_outpoints.contains(&o.outpoint));
+            }
+            for (i, out) in args.outputs.as_deref().unwrap_or(&[]).iter().enumerate() {
+                if let Some(script) = &out.locking_script {
+                    outs.push(StoredOutput {
+                        basket: out.basket.clone().unwrap_or_default(),
+                        outpoint: format!("{txid}.{i}"),
+                        script: script.clone(),
+                        satoshis: out.satoshis,
+                        tags: out.tags.clone().unwrap_or_default(),
+                        raw_tx: raw_tx.clone(),
+                    });
+                }
+            }
+        }
+
+        // Record the action as a spend: net satoshis is negative for money out,
+        // matching the wallet's `Action.satoshis` convention.
+        self.actions.lock().unwrap().push(StoredAction {
+            txid: txid.clone(),
+            labels: args.labels.clone().unwrap_or_default(),
+            satoshis: -net,
+        });
 
         Ok(CreateActionResult {
             txid: Some(txid),
@@ -253,7 +346,7 @@ impl WalletInterface for StatefulWallet {
             .iter()
             .filter(|a| args.labels.iter().all(|l| a.labels.contains(l)))
             .map(|a| Action {
-                txid: String::new(),
+                txid: a.txid.clone(),
                 satoshis: a.satoshis,
                 status: ActionStatus::Completed,
                 is_outgoing: a.satoshis < 0,
@@ -276,25 +369,42 @@ impl WalletInterface for StatefulWallet {
         args: ListOutputsArgs,
         _originator: Option<&str>,
     ) -> Result<ListOutputsResult, bsv::wallet::error::WalletError> {
+        use bsv::transaction::beef::{Beef, BEEF_V1};
+
         // Filter by basket only (ignore tags), so the decoded-field checks in the
         // lookup — not tag filtering — are what these tests exercise.
         let outs = self.outputs.lock().unwrap();
+        let mut beef = Beef::new(BEEF_V1);
+        let mut has_beef = false;
         let matched: Vec<Output> = outs
             .iter()
             .filter(|o| o.basket == args.basket)
-            .map(|o| Output {
-                satoshis: o.satoshis,
-                locking_script: Some(o.script.clone()),
-                spendable: true,
-                custom_instructions: None,
-                tags: (!o.tags.is_empty()).then_some(o.tags.clone()),
-                outpoint: o.outpoint.clone(),
-                labels: None,
+            .map(|o| {
+                if !o.raw_tx.is_empty() {
+                    let _ = beef.merge_raw_tx(&o.raw_tx, None);
+                    has_beef = true;
+                }
+                Output {
+                    satoshis: o.satoshis,
+                    locking_script: Some(o.script.clone()),
+                    spendable: true,
+                    custom_instructions: None,
+                    tags: (!o.tags.is_empty()).then_some(o.tags.clone()),
+                    outpoint: o.outpoint.clone(),
+                    labels: None,
+                }
             })
             .collect();
+        let beef_bytes = if has_beef {
+            let mut buf = Vec::new();
+            beef.to_binary(&mut buf).unwrap();
+            Some(buf)
+        } else {
+            None
+        };
         Ok(ListOutputsResult {
             total_outputs: matched.len() as u32,
-            beef: None,
+            beef: beef_bytes,
             outputs: matched,
         })
     }
@@ -347,16 +457,37 @@ impl WalletInterface for StatefulWallet {
     }
     async fn sign_action(
         &self,
-        _args: SignActionArgs,
+        args: SignActionArgs,
         _originator: Option<&str>,
     ) -> Result<SignActionResult, bsv::wallet::error::WalletError> {
-        Err(bsv::wallet::error::WalletError::NotImplemented("".into()))
+        if let Some(spent) = self.pending_spends.lock().unwrap().remove(&args.reference) {
+            // Require a real non-empty PushDrop unlocking script for input 0.
+            let spend0 = args.spends.get(&0).ok_or_else(|| {
+                bsv::wallet::error::WalletError::InvalidParameter(
+                    "missing spend unlocking script for input 0".into(),
+                )
+            })?;
+            if spend0.unlocking_script.is_empty() {
+                return Err(bsv::wallet::error::WalletError::InvalidParameter(
+                    "empty unlocking script".into(),
+                ));
+            }
+            let mut outs = self.outputs.lock().unwrap();
+            outs.retain(|o| !spent.contains(&o.outpoint));
+        }
+        let txid = String::from_utf8(args.reference).unwrap_or_else(|_| "0".repeat(64));
+        Ok(SignActionResult {
+            txid: Some(txid),
+            tx: None,
+            send_with_results: None,
+        })
     }
     async fn abort_action(
         &self,
         args: AbortActionArgs,
         _originator: Option<&str>,
     ) -> Result<AbortActionResult, bsv::wallet::error::WalletError> {
+        self.pending_spends.lock().unwrap().remove(&args.reference);
         self.aborted_refs.lock().unwrap().push(args.reference);
         Ok(AbortActionResult { aborted: true })
     }

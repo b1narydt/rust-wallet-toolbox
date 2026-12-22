@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 
 use bsv::primitives::big_number::BigNumber;
+use bsv::primitives::hash::sha256;
 use bsv::primitives::private_key::PrivateKey;
+use bsv::script::op::Op;
 use bsv::script::templates::r_puzzle::{RPuzzle, RPuzzleType};
 use bsv::wallet::interfaces::{
     AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AuthenticatedResult, Certificate,
@@ -37,13 +39,163 @@ use bsv::wallet::interfaces::{
     RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SignActionArgs, SignActionResult,
     VerifyHmacArgs, VerifyHmacResult, VerifySignatureArgs, VerifySignatureResult, WalletInterface,
 };
+use bsv::wallet::proto_wallet::ProtoWallet;
 
 use crate::wab_client::interactors::AuthMethodInteractor;
-use crate::wab_client::types::{FaucetResponse, StartAuthResponse};
+use crate::wab_client::types::{FaucetResponse, StartAuthResponse, WabResponse};
 use crate::wab_client::WABClient;
+use crate::wallet::privileged::{NoOpPrivilegedKeyManager, PrivilegedKeyManager};
 use crate::WalletError;
 
 use types::{AuthState, StateSnapshot, WalletBuilderFn};
+use ump_token::{PasswordKdf, UMPToken, UMPTokenInteractor};
+
+// ============================================================================
+// LocalPrivilegedKeyManager (backed by ProtoWallet with destroy_key support)
+// ============================================================================
+
+/// Real [`PrivilegedKeyManager`] backed by an in-memory `ProtoWallet` derived
+/// from the user's `root_privileged_key`.
+///
+/// Calling [`PrivilegedKeyManager::destroy_key`] immediately drops the underlying
+/// `ProtoWallet` so all subsequent privileged crypto operations fail closed.
+pub struct LocalPrivilegedKeyManager {
+    wallet: RwLock<Option<ProtoWallet>>,
+}
+
+impl LocalPrivilegedKeyManager {
+    /// Construct a `LocalPrivilegedKeyManager` from a 32-byte root privileged key.
+    pub fn from_bytes(root_privileged_key: &[u8]) -> Result<Self, WalletError> {
+        if root_privileged_key.len() != 32 {
+            return Err(WalletError::InvalidParameter {
+                parameter: "root_privileged_key".to_string(),
+                must_be: format!("32 bytes, got {}", root_privileged_key.len()),
+            });
+        }
+        let pk = PrivateKey::from_bytes(root_privileged_key).map_err(|e| {
+            WalletError::Internal(format!("Invalid root privileged key bytes: {e}"))
+        })?;
+        Ok(Self {
+            wallet: RwLock::new(Some(ProtoWallet::new(pk))),
+        })
+    }
+
+    fn destroyed_err() -> bsv::wallet::error::WalletError {
+        bsv::wallet::error::WalletError::Internal(
+            "Privileged key has been destroyed; re-authentication required".to_string(),
+        )
+    }
+}
+
+#[async_trait]
+impl PrivilegedKeyManager for LocalPrivilegedKeyManager {
+    async fn get_public_key(
+        &self,
+        mut args: GetPublicKeyArgs,
+    ) -> Result<GetPublicKeyResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        // `w` is already initialized with the privileged root key; ProtoWallet
+        // rejects `privileged: true` because it has no nested privileged manager.
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::get_public_key(w, args, None).await
+    }
+
+    async fn encrypt(
+        &self,
+        mut args: EncryptArgs,
+    ) -> Result<EncryptResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::encrypt(w, args, None).await
+    }
+
+    async fn decrypt(
+        &self,
+        mut args: DecryptArgs,
+    ) -> Result<DecryptResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::decrypt(w, args, None).await
+    }
+
+    async fn create_hmac(
+        &self,
+        mut args: CreateHmacArgs,
+    ) -> Result<CreateHmacResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::create_hmac(w, args, None).await
+    }
+
+    async fn verify_hmac(
+        &self,
+        mut args: VerifyHmacArgs,
+    ) -> Result<VerifyHmacResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::verify_hmac(w, args, None).await
+    }
+
+    async fn create_signature(
+        &self,
+        mut args: CreateSignatureArgs,
+    ) -> Result<CreateSignatureResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::create_signature(w, args, None).await
+    }
+
+    async fn verify_signature(
+        &self,
+        mut args: VerifySignatureArgs,
+    ) -> Result<VerifySignatureResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = false;
+        args.privileged_reason = None;
+        WalletInterface::verify_signature(w, args, None).await
+    }
+
+    async fn reveal_counterparty_key_linkage(
+        &self,
+        mut args: RevealCounterpartyKeyLinkageArgs,
+    ) -> Result<RevealCounterpartyKeyLinkageResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = Some(false);
+        args.privileged_reason = None;
+        WalletInterface::reveal_counterparty_key_linkage(w, args, None).await
+    }
+
+    async fn reveal_specific_key_linkage(
+        &self,
+        mut args: RevealSpecificKeyLinkageArgs,
+    ) -> Result<RevealSpecificKeyLinkageResult, bsv::wallet::error::WalletError> {
+        let guard = self.wallet.read().await;
+        let w = guard.as_ref().ok_or_else(Self::destroyed_err)?;
+        args.privileged = Some(false);
+        args.privileged_reason = None;
+        WalletInterface::reveal_specific_key_linkage(w, args, None).await
+    }
+
+    async fn destroy_key(&self) -> Result<(), bsv::wallet::error::WalletError> {
+        let mut guard = self.wallet.write().await;
+        *guard = None;
+        Ok(())
+    }
+}
 
 /// Macro to delegate a WalletInterface method to the inner wallet, or return
 /// `WERR_NOT_ACTIVE` if no inner wallet is available (pre-authentication).
@@ -80,9 +232,9 @@ macro_rules! delegate_or_not_active {
 /// 2. WAB server initiates verification (e.g., sends SMS code)
 /// 3. Application calls `complete_auth()` with verification payload
 /// 4. Manager determines new vs existing user via UMP token lookup
-/// 5. Root key derived from presentation key + password logic
-/// 6. Inner wallet constructed via `wallet_builder`
-/// 7. For new users, optional faucet funding via R-Puzzle redemption
+/// 5. Root primary & privileged keys are recovered from the UMP token (or minted for new users)
+/// 6. Inner wallet is constructed via `wallet_builder` with a real `LocalPrivilegedKeyManager`
+/// 7. For new users, the UMP token is published via the configured `UMPTokenInteractor`
 /// 8. `wait_for_authentication` resolvers are notified
 pub struct WalletAuthenticationManager {
     /// The inner wallet; `None` before authentication, `Some` after.
@@ -101,16 +253,25 @@ pub struct WalletAuthenticationManager {
     state: Mutex<AuthState>,
     /// Generated or restored presentation key (hex).
     presentation_key: Mutex<Option<String>>,
+    /// Optional UMP token lookup/publishing interactor for existing-user recovery
+    /// and new-user token persistence.
+    ump_interactor: Option<Arc<dyn UMPTokenInteractor>>,
+    /// Currently active UMP token (loaded or minted during authentication).
+    current_ump_token: Mutex<Option<UMPToken>>,
+    /// KDF configuration used when minting new-user UMP v3 tokens (defaults to
+    /// TS-matching Argon2id defaults).
+    new_user_kdf: PasswordKdf,
 }
 
 impl WalletAuthenticationManager {
     /// Create a new `WalletAuthenticationManager`.
     ///
-    /// # Arguments
-    /// * `wab_client` - WAB HTTP client for auth API calls
-    /// * `wallet_builder` - Async closure to construct inner wallet from root key
-    /// * `admin_originator` - Admin domain for privileged operations
-    /// * `state_snapshot` - Optional serialized `StateSnapshot` to restore state
+    /// Note: if `state_snapshot` contains `AuthState::Authenticated`, the
+    /// initial state is safely normalized to `AuthState::Unauthenticated`
+    /// because the inner wallet has not yet been reconstructed from root key
+    /// material (preventing an inconsistent `Authenticated` state with
+    /// `inner == None`). Use [`Self::restore_from_snapshot`] with an encrypted
+    /// binary snapshot to reconstruct the inner wallet.
     pub fn new(
         wab_client: WABClient,
         wallet_builder: WalletBuilderFn,
@@ -121,8 +282,15 @@ impl WalletAuthenticationManager {
 
         let (initial_state, initial_key) = if let Some(snapshot_bytes) = state_snapshot {
             let snapshot: StateSnapshot = serde_json::from_slice(&snapshot_bytes)?;
-            let key = snapshot.presentation_key.clone();
-            (snapshot.auth_state, key)
+            let key = snapshot.presentation_key.filter(|k| {
+                k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            // Never enter `Authenticated` when `inner` is `None`.
+            let safe_state = match snapshot.auth_state {
+                AuthState::Authenticated => AuthState::Unauthenticated,
+                other => other,
+            };
+            (safe_state, key)
         } else {
             (AuthState::Unauthenticated, None)
         };
@@ -136,7 +304,63 @@ impl WalletAuthenticationManager {
             admin_originator,
             state: Mutex::new(initial_state),
             presentation_key: Mutex::new(initial_key),
+            ump_interactor: None,
+            current_ump_token: Mutex::new(None),
+            new_user_kdf: PasswordKdf::argon2id_default(),
         })
+    }
+
+    /// Attach a [`UMPTokenInteractor`] so `complete_auth` looks up existing
+    /// UMP tokens before creating new ones and publishes newly minted UMP tokens.
+    pub fn with_ump_interactor(mut self, interactor: Arc<dyn UMPTokenInteractor>) -> Self {
+        self.ump_interactor = Some(interactor);
+        self
+    }
+
+    /// Override the KDF parameters used for newly minted UMP v3 tokens after
+    /// validating them against [`cwi_logic::validate_password_kdf`].
+    pub fn with_new_user_kdf(mut self, kdf: PasswordKdf) -> Result<Self, WalletError> {
+        cwi_logic::validate_password_kdf(&kdf)?;
+        self.new_user_kdf = kdf;
+        Ok(self)
+    }
+
+    /// Return the current authentication state.
+    pub async fn auth_state(&self) -> AuthState {
+        self.state.lock().await.clone()
+    }
+
+    /// Return the currently active UMP token, if authentication has completed.
+    pub async fn current_ump_token(&self) -> Option<UMPToken> {
+        self.current_ump_token.lock().await.clone()
+    }
+
+    /// Restore an authenticated inner wallet from an encrypted binary V1/V2
+    /// snapshot created by [`cwi_logic::save_snapshot`].
+    pub async fn restore_from_snapshot(
+        &self,
+        snapshot_bytes: &[u8],
+        root_privileged_key: Option<&[u8]>,
+    ) -> Result<(), WalletError> {
+        let (root_key, _active_profile_id) =
+            cwi_logic::restore_root_key_from_snapshot_bytes(snapshot_bytes)?;
+
+        let priv_key_manager: Arc<dyn PrivilegedKeyManager> = match root_privileged_key {
+            Some(pk_bytes) => Arc::new(LocalPrivilegedKeyManager::from_bytes(pk_bytes)?),
+            None => Arc::new(NoOpPrivilegedKeyManager),
+        };
+
+        let wallet = (self.wallet_builder)(root_key, priv_key_manager).await?;
+        {
+            let mut inner = self.inner.write().await;
+            *inner = Some(wallet);
+        }
+        {
+            let mut state = self.state.lock().await;
+            *state = AuthState::Authenticated;
+        }
+        let _ = self.auth_tx.send(true);
+        Ok(())
     }
 
     // ========================================================================
@@ -147,10 +371,6 @@ impl WalletAuthenticationManager {
     ///
     /// Generates a temporary presentation key if none is set, then calls
     /// `start_auth_method` on the WAB client with the chosen interactor's method type.
-    ///
-    /// # Arguments
-    /// * `interactor` - The auth method interactor (e.g., Twilio, Persona)
-    /// * `payload` - Method-specific payload (e.g., phone number for Twilio)
     pub async fn start_auth(
         &self,
         interactor: &dyn AuthMethodInteractor,
@@ -181,21 +401,28 @@ impl WalletAuthenticationManager {
             .await
     }
 
+    /// Helper to transition state to `Failed(msg)` and return `Err(WalletError::Internal(msg))`.
+    async fn fail_auth(&self, msg: String) -> WalletError {
+        let mut state = self.state.lock().await;
+        *state = AuthState::Failed(msg.clone());
+        WalletError::Internal(msg)
+    }
+
     /// Complete the WAB authentication flow.
     ///
     /// On success:
     /// 1. Retrieves final presentation key from WAB
-    /// 2. Derives the root key through the UMP token (presentation key + password)
-    /// 3. Constructs inner wallet via wallet_builder
-    /// 4. Optionally redeems faucet for new users
-    /// 5. Signals authentication completion
-    ///
-    /// # Arguments
-    /// * `interactor` - The auth method interactor
-    /// * `payload` - Verification payload (e.g., SMS code)
-    /// * `password` - The user's password; combined with the presentation key to
-    ///   derive the wallet root through the UMP token (never the presentation key
-    ///   alone)
+    /// 2. Looks up any existing UMP token by `SHA-256(presentation_key)` via the
+    ///    configured `UMPTokenInteractor` (never silently overwriting an existing
+    ///    user's keys on wrong password or re-login)
+    /// 3. For existing users: recovers `root_primary_key` and `root_privileged_key`
+    ///    from the existing UMP token using `presentation_key` + `password`
+    /// 4. For new users: mints a fresh UMP v3 (Argon2id) token with BRC-2 admin
+    ///    key wrapping and recovers `root_primary_key` + `root_privileged_key`
+    /// 5. Constructs a real [`LocalPrivilegedKeyManager`] from `root_privileged_key`
+    ///    and builds the inner wallet via `wallet_builder`
+    /// 6. Publishes the new-user UMP token if an interactor is configured
+    /// 7. Signals authentication completion
     pub async fn complete_auth(
         &self,
         interactor: &dyn AuthMethodInteractor,
@@ -210,23 +437,31 @@ impl WalletAuthenticationManager {
         };
 
         let method_type = interactor.method_type();
-        let result = self
+        let result = match self
             .wab_client
             .complete_auth_method(&temp_key, method_type, payload)
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(self.fail_auth(e.to_string()).await),
+        };
 
         if !result.success {
             let msg = result
                 .message
                 .unwrap_or_else(|| "Failed to complete WAB auth".to_string());
-            let mut state = self.state.lock().await;
-            *state = AuthState::Failed(msg.clone());
-            return Err(WalletError::Internal(msg));
+            return Err(self.fail_auth(msg).await);
         }
 
-        let presentation_key_hex = result.presentation_key.ok_or_else(|| {
-            WalletError::Internal("No presentation key returned from WAB".to_string())
-        })?;
+        let presentation_key_hex = match result.presentation_key {
+            Some(pk) => pk,
+            None => {
+                return Err(
+                    self.fail_auth("No presentation key returned from WAB".to_string())
+                        .await,
+                )
+            }
+        };
 
         // Store the final presentation key
         {
@@ -234,50 +469,125 @@ impl WalletAuthenticationManager {
             *pk = Some(presentation_key_hex.clone());
         }
 
-        let presentation_key_bytes = hex_to_bytes(&presentation_key_hex)?;
-        if presentation_key_bytes.len() != 32 {
-            let msg = "Presentation key must be 32 bytes for root key derivation".to_string();
-            let mut state = self.state.lock().await;
-            *state = AuthState::Failed(msg.clone());
-            return Err(WalletError::Internal(msg));
-        }
+        let presentation_key_bytes = match hex_to_bytes(&presentation_key_hex) {
+            Ok(b) if b.len() == 32 => b,
+            Ok(_) => {
+                return Err(self
+                    .fail_auth("Presentation key must be 32 bytes for root key derivation".into())
+                    .await);
+            }
+            Err(e) => return Err(self.fail_auth(e.to_string()).await),
+        };
 
-        // Derive the root primary key through the real UMP/password path rather than
-        // using the presentation key directly (the previous placeholder let anyone who
-        // knew the presentation key reconstruct the wallet root).
-        //
-        // Parity with TS CWIStyleWalletManager: a UMP token binds the root primary key
-        // behind SymmetricKey(XOR(presentationKey, passwordKey)), so recovering the root
-        // requires the password factor. For a new user we mint a fresh v3 (Argon2id)
-        // token, then recover the root out of it through the exact same decrypt path an
-        // existing user would use — the wallet is never built from the raw presentation
-        // key.
-        //
-        // Existing-user recovery (overlay `findByPresentationKeyHash` lookup of a
-        // previously published token) is not yet wired here; when it lands it feeds the
-        // same `derive_root_primary_key` call with the looked-up token.
-        let kdf = ump_token::PasswordKdf::argon2id_default();
-        let token =
-            ump_token::build_new_user_ump_token(&presentation_key_bytes, password.as_bytes(), &kdf)
-                .map_err(|e| {
-                    WalletError::Internal(format!("Failed to mint UMP token during auth: {e}"))
-                })?;
-        let root_key = cwi_logic::derive_root_primary_key(
+        let presentation_hash = sha256(&presentation_key_bytes);
+        let presentation_hash_hex: String =
+            presentation_hash.iter().map(|b| format!("{b:02x}")).collect();
+
+        // Check for an existing UMP token before deciding whether this is a new
+        // or existing user. Never overwrite an existing user's UMP token!
+        let existing_token = if let Some(ref ump) = self.ump_interactor {
+            match ump
+                .find_by_presentation_key_hash(&presentation_hash_hex)
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    return Err(self
+                        .fail_auth(format!("Failed to query existing UMP token: {e}"))
+                        .await);
+                }
+            }
+        } else {
+            let cached = self.current_ump_token.lock().await;
+            cached
+                .as_ref()
+                .filter(|t| t.presentation_hash == presentation_hash.as_slice())
+                .cloned()
+        };
+
+        let (token, is_new_user) = match existing_token {
+            Some(tok) => {
+                if tok.presentation_hash != presentation_hash.as_slice() {
+                    return Err(self
+                        .fail_auth(
+                            "Looked-up UMP token presentation_hash does not match presentation key"
+                                .to_string(),
+                        )
+                        .await);
+                }
+                (tok, false)
+            }
+            None => {
+                let minted = match ump_token::build_new_user_ump_token(
+                    &presentation_key_bytes,
+                    password.as_bytes(),
+                    &self.new_user_kdf,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return Err(self
+                            .fail_auth(format!("Failed to mint UMP token during auth: {e}"))
+                            .await);
+                    }
+                };
+                (minted, true)
+            }
+        };
+
+        // Recover root primary key & root privileged key via the exact same UMP
+        // decrypt path for both existing and new users.
+        let root_key = match cwi_logic::derive_root_primary_key(
             &token,
             &presentation_key_bytes,
             password.as_bytes(),
-        )
-        .map_err(|e| {
-            WalletError::Internal(format!("Failed to derive root key during auth: {e}"))
-        })?;
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                return Err(self
+                    .fail_auth(format!("Failed to derive root key during auth: {e}"))
+                    .await);
+            }
+        };
 
-        // Build a placeholder PrivilegedKeyManager from root key
-        let priv_key_manager = Arc::new(crate::wallet::privileged::NoOpPrivilegedKeyManager);
+        let root_privileged_key =
+            match cwi_logic::derive_root_privileged_key(&token, &root_key, password.as_bytes()) {
+                Ok(k) => k,
+                Err(e) => {
+                    return Err(self
+                        .fail_auth(format!("Failed to derive root privileged key during auth: {e}"))
+                        .await);
+                }
+            };
+
+        // Wire a real LocalPrivilegedKeyManager backed by root_privileged_key.
+        let priv_key_manager: Arc<dyn PrivilegedKeyManager> =
+            match LocalPrivilegedKeyManager::from_bytes(&root_privileged_key) {
+                Ok(m) => Arc::new(m),
+                Err(e) => return Err(self.fail_auth(e.to_string()).await),
+            };
 
         // Construct inner wallet
-        let wallet = (self.wallet_builder)(root_key, priv_key_manager).await?;
+        let wallet = match (self.wallet_builder)(root_key, priv_key_manager).await {
+            Ok(w) => w,
+            Err(e) => return Err(self.fail_auth(e.to_string()).await),
+        };
 
-        // Store inner wallet
+        // Persist newly minted UMP token via the configured interactor.
+        if is_new_user {
+            if let Some(ref ump) = self.ump_interactor {
+                if let Err(e) = ump.publish_ump_token(&token).await {
+                    return Err(self
+                        .fail_auth(format!("Failed to publish new user UMP token: {e}"))
+                        .await);
+                }
+            }
+        }
+
+        // Store active UMP token and inner wallet
+        {
+            let mut active_tok = self.current_ump_token.lock().await;
+            *active_tok = Some(token);
+        }
         {
             let mut inner = self.inner.write().await;
             *inner = Some(wallet);
@@ -298,7 +608,7 @@ impl WalletAuthenticationManager {
     /// Serialize current state to a JSON byte vector for persistence.
     ///
     /// The returned bytes can be passed to `new()` as `state_snapshot` to
-    /// restore manager state across process restarts.
+    /// restore non-secret metadata across process restarts.
     pub async fn get_state_snapshot(&self) -> Result<Vec<u8>, WalletError> {
         let state = self.state.lock().await.clone();
         let pk = self.presentation_key.lock().await.clone();
@@ -318,20 +628,25 @@ impl WalletAuthenticationManager {
 
     /// Redeem a faucet UTXO using R-Puzzle.
     ///
-    /// Ports the TS WalletAuthenticationManager faucet logic:
-    /// 1. Creates an action with the faucet UTXO as input (unlockingScriptLength 108)
-    /// 2. Signs with RPuzzle::from_k() using the k-value from the faucet response
-    /// 3. Completes signing via wallet.sign_action()
-    ///
-    /// # Arguments
-    /// * `wallet` - The inner wallet to use for create_action/sign_action
-    /// * `faucet_response` - Response from WABClient::request_faucet containing tx, txid, and k
-    #[allow(dead_code)]
-    async fn redeem_faucet(
+    /// Validates the faucet response schema, bounds-checks the source output
+    /// index (never panicking on out-of-bounds `vout`), verifies positive
+    /// satoshis and non-empty locking script, unlocks with `RPuzzle::from_k()`,
+    /// and completes signing via `wallet.sign_action()`.
+    pub async fn redeem_faucet(
         &self,
         wallet: &(dyn WalletInterface + Send + Sync),
         faucet_response: &FaucetResponse,
     ) -> Result<(), WalletError> {
+        faucet_response.validate()?;
+        if faucet_response.success == Some(false) {
+            return Err(WalletError::Internal(
+                faucet_response
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "Faucet request did not succeed".to_string()),
+            ));
+        }
+
         let k_hex = faucet_response
             .k
             .as_ref()
@@ -344,6 +659,16 @@ impl WalletAuthenticationManager {
             .tx
             .as_ref()
             .ok_or_else(|| WalletError::Internal("Faucet response missing tx data".to_string()))?;
+
+        // Parse k-value before staging any wallet action.
+        let k = BigNumber::from_hex(k_hex)
+            .map_err(|e| WalletError::Internal(format!("Failed to parse faucet k value: {e}")))?;
+        if k.is_zero() {
+            return Err(WalletError::InvalidParameter {
+                parameter: "faucet_response.k".to_string(),
+                must_be: "a non-zero scalar".to_string(),
+            });
+        }
 
         // Parse the faucet transaction BEEF
         let tx_bytes = hex_to_bytes(tx_hex)?;
@@ -379,9 +704,6 @@ impl WalletAuthenticationManager {
             WalletError::Internal("No signable transaction from faucet create_action".to_string())
         })?;
 
-        // Parse k-value for RPuzzle
-        let k = BigNumber::from_hex(k_hex)
-            .map_err(|e| WalletError::Internal(format!("Failed to parse faucet k value: {e}")))?;
         let random_key = PrivateKey::from_random().map_err(|e| {
             WalletError::Internal(format!("Failed to generate random key for RPuzzle: {e}"))
         })?;
@@ -398,23 +720,39 @@ impl WalletAuthenticationManager {
             WalletError::Internal(format!("Failed to parse signable transaction BEEF: {e}"))
         })?;
 
-        // Get the source output's locking script and satoshis from the transaction's
-        // source_transaction on input 0 (set by the wallet during create_action)
-        let (source_sats, source_script) = tx
-            .inputs
-            .first()
-            .and_then(|inp| {
-                inp.source_transaction.as_ref().map(|stx| {
-                    let vout = inp.source_output_index as usize;
-                    let output = &stx.outputs[vout];
-                    (output.satoshis, output.locking_script.clone())
-                })
-            })
-            .ok_or_else(|| {
-                WalletError::Internal(
-                    "Faucet signable tx missing source transaction on input 0".to_string(),
-                )
-            })?;
+        // Bounds-checked lookup of source output on input 0 (never panics on OOB vout).
+        let input0 = tx.inputs.first().ok_or_else(|| {
+            WalletError::Internal("Faucet signable tx has no inputs".to_string())
+        })?;
+        let stx = input0.source_transaction.as_ref().ok_or_else(|| {
+            WalletError::Internal(
+                "Faucet signable tx missing source transaction on input 0".to_string(),
+            )
+        })?;
+        let vout = input0.source_output_index as usize;
+        let source_output = stx.outputs.get(vout).ok_or_else(|| {
+            WalletError::Internal(format!(
+                "Faucet signable tx input 0 output index {vout} out of bounds (source tx has {} outputs)",
+                stx.outputs.len()
+            ))
+        })?;
+
+        let source_sats = source_output.satoshis.ok_or_else(|| {
+            WalletError::Internal("Faucet source output missing satoshis".to_string())
+        })?;
+        if source_sats == 0 {
+            return Err(WalletError::Internal(
+                "Faucet source output has 0 satoshis".to_string(),
+            ));
+        }
+
+        let source_script = source_output.locking_script.clone();
+        let chunks = source_script.chunks();
+        if chunks.is_empty() || !chunks.iter().any(|c| c.op == Op::OpCheckSig) {
+            return Err(WalletError::Internal(
+                "Faucet source output locking script is not a valid R-Puzzle script".to_string(),
+            ));
+        }
 
         // Generate the sighash preimage for input 0
         let preimage = tx
@@ -422,7 +760,7 @@ impl WalletAuthenticationManager {
                 0,
                 bsv::primitives::transaction_signature::SIGHASH_ALL
                     | bsv::primitives::transaction_signature::SIGHASH_FORKID,
-                source_sats.unwrap_or(0),
+                source_sats,
                 &source_script,
             )
             .map_err(|e| {
