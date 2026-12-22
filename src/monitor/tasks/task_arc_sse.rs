@@ -573,7 +573,7 @@ impl WalletMonitorTask for TaskArcSse {
     }
 
     async fn run_task(&mut self) -> Result<String, WalletError> {
-        let events: Vec<ArcSseEvent> = self.pending_events.drain(..).collect();
+        let events: Vec<ArcSseEvent> = std::mem::take(&mut self.pending_events);
         if events.is_empty() {
             return Ok(String::new());
         }
