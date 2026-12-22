@@ -96,7 +96,8 @@ use bsv::transaction::{
     Transaction as BsvTransaction, TransactionError, TransactionInput, TransactionOutput,
 };
 use bsv::wallet::interfaces::{
-    CreateActionArgs, InternalizeActionArgs, RelinquishOutputArgs, SignActionArgs, WalletInterface,
+    AbortActionArgs, CreateActionArgs, InternalizeActionArgs, RelinquishOutputArgs, SignActionArgs,
+    WalletInterface,
 };
 
 use bsv_wallet_toolbox::error::WalletResult;
@@ -110,6 +111,7 @@ use bsv_wallet_toolbox::wallet::setup::{SetupWallet, WalletBuilder};
 
 const CREATEACTION: &str = include_str!("../conformance/vectors/wallet/brc100/createaction.json");
 const SIGNACTION: &str = include_str!("../conformance/vectors/wallet/brc100/signaction.json");
+const ABORTACTION: &str = include_str!("../conformance/vectors/wallet/brc100/abortaction.json");
 const INTERNALIZE: &str =
     include_str!("../conformance/vectors/wallet/brc100/internalizeaction.json");
 const RELINQUISH: &str = include_str!("../conformance/vectors/wallet/brc100/relinquishoutput.json");
@@ -1886,5 +1888,181 @@ async fn list_actions_reports_a_real_txid_for_a_deferred_action() {
     assert_eq!(
         row.txid, final_txid,
         "the final txid replaces the provisional one"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// abortAction — 8 vectors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn abortaction_corpus_shape() {
+    let f = load(ABORTACTION, "wallet.brc100.abortaction");
+    assert_eq!(f.vectors.len(), 8, "vector count changed on refresh");
+    assert_eq!(f.vectors.iter().filter(|v| v.skip).count(), 0);
+    assert_eq!(f.vectors.iter().filter(|v| expects_error(v)).count(), 3);
+}
+
+#[tokio::test]
+async fn abortaction_conformance() {
+    let f = load(ABORTACTION, "wallet.brc100.abortaction");
+    let mut executed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for v in &f.vectors {
+        executed += 1;
+        let originator = v.input.originator.as_deref();
+
+        // Parse verbatim corpus args first to verify wire compatibility on all 8 vectors.
+        let verbatim_args: Result<AbortActionArgs, _> =
+            serde_json::from_value(v.input.args.clone());
+
+        if v.id == "wallet.brc100.abortaction.4" || v.id == "wallet.brc100.abortaction.6" {
+            // Fresh-wallet error vectors (unknown reference & empty reference).
+            let w = LocalRootKeyBackend.fresh_wallet(root_hex(v)).await;
+            let outcome = match verbatim_args {
+                Ok(args) => w.setup.wallet.abort_action(args, originator).await,
+                Err(_) => {
+                    // Deserialization itself rejected malformed args (acceptable error outcome).
+                    continue;
+                }
+            };
+            if let Ok(r) = outcome {
+                failures.push(format!(
+                    "{}: expected error on fresh wallet, got aborted={}",
+                    v.id, r.aborted
+                ));
+            }
+            continue;
+        }
+
+        if v.id == "wallet.brc100.abortaction.5" {
+            // Already-completed / broadcast transaction cannot be aborted.
+            let w = LocalRootKeyBackend
+                .funded_wallet(root_hex(v), 2, 50_000)
+                .await;
+            let create_args: CreateActionArgs = serde_json::from_value(serde_json::json!({
+                "description": "already broadcast action for abortaction.5",
+                "outputs": [{
+                    "satoshis": 1,
+                    "lockingScript": "006a04deadbeef",
+                    "outputDescription": "broadcast output",
+                }],
+                "options": {
+                    "signAndProcess": false,
+                    "acceptDelayedBroadcast": false,
+                    "randomizeOutputs": false,
+                },
+            }))
+            .expect("createAction args");
+            let created = w
+                .setup
+                .wallet
+                .create_action(create_args, None)
+                .await
+                .expect("createAction");
+            let signable = created
+                .signable_transaction
+                .expect("deferred createAction returns signableTransaction");
+            let wire = serde_json::to_value(&signable).expect("serialize signable");
+            let sign_args: SignActionArgs = serde_json::from_value(serde_json::json!({
+                "reference": wire["reference"],
+                "spends": {},
+                "options": { "acceptDelayedBroadcast": false },
+            }))
+            .expect("signAction args");
+            w.setup
+                .wallet
+                .sign_action(sign_args, None)
+                .await
+                .expect("signAction broadcasts tx before abort test");
+            assert_eq!(
+                w.services.posted_count(),
+                1,
+                "signAction must have broadcast the transaction"
+            );
+            let outcome = w
+                .setup
+                .wallet
+                .abort_action(
+                    AbortActionArgs {
+                        reference: signable.reference,
+                    },
+                    originator,
+                )
+                .await;
+            if let Ok(r) = outcome {
+                failures.push(format!(
+                    "{}: expected error aborting already-completed tx, got aborted={}",
+                    v.id, r.aborted
+                ));
+            }
+            continue;
+        }
+
+        // Success vectors (.1, .2, .3, .7, .8): verify corpus args deserialize
+        // verbatim, then seed a real in-flight deferred action and abort it by
+        // its real reference (preserving the vector's originator if present).
+        if let Err(e) = verbatim_args {
+            failures.push(format!(
+                "{}: verbatim args failed to deserialize: {e}",
+                v.id
+            ));
+            continue;
+        }
+        let w = LocalRootKeyBackend
+            .funded_wallet(root_hex(v), 2, 50_000)
+            .await;
+        let created = deferred_nosend_probe(&w).await;
+        let signable = created
+            .signable_transaction
+            .expect("deferred createAction returns signableTransaction");
+
+        match w
+            .setup
+            .wallet
+            .abort_action(
+                AbortActionArgs {
+                    reference: signable.reference.clone(),
+                },
+                originator,
+            )
+            .await
+        {
+            Ok(res) => {
+                let got_json = serde_json::to_value(&res).expect("serialize AbortActionResult");
+                if got_json != v.expected {
+                    failures.push(format!("{}: expected {}, got {got_json}", v.id, v.expected));
+                }
+                // Verify the aborted action is no longer pending/unsigned.
+                let retry = w
+                    .setup
+                    .wallet
+                    .abort_action(
+                        AbortActionArgs {
+                            reference: signable.reference,
+                        },
+                        originator,
+                    )
+                    .await;
+                if retry.is_ok() {
+                    failures.push(format!(
+                        "{}: second abortAction on already-aborted reference unexpectedly succeeded",
+                        v.id
+                    ));
+                }
+            }
+            Err(e) => failures.push(format!(
+                "{}: expected {{ aborted: true }}, got error: {e}",
+                v.id
+            )),
+        }
+    }
+
+    assert_eq!(executed, 8, "every abortaction vector must execute");
+    assert!(
+        failures.is_empty(),
+        "abortaction conformance failures:\n{}",
+        failures.join("\n")
     );
 }

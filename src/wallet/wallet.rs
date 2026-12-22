@@ -1603,9 +1603,28 @@ impl WalletInterface for Wallet {
                 "revealSpecificKeyLinkage",
             ));
         }
-        self.proto
+        let mut result = self
+            .proto
             .reveal_specific_key_linkage(args, originator)
-            .await
+            .await?;
+        result.counterparty = match result.counterparty.counterparty_type {
+            bsv::wallet::types::CounterpartyType::Self_ => bsv::wallet::types::Counterparty {
+                counterparty_type: bsv::wallet::types::CounterpartyType::Other,
+                public_key: Some(result.prover.clone()),
+            },
+            bsv::wallet::types::CounterpartyType::Anyone => {
+                let anyone_key = bsv::primitives::private_key::PrivateKey::from_hex(
+                    "0000000000000000000000000000000000000000000000000000000000000001",
+                )
+                .map_err(|e| SdkWalletError::Internal(format!("invalid anyone key: {e}")))?;
+                bsv::wallet::types::Counterparty {
+                    counterparty_type: bsv::wallet::types::CounterpartyType::Other,
+                    public_key: Some(anyone_key.to_public_key()),
+                }
+            }
+            _ => result.counterparty,
+        };
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------

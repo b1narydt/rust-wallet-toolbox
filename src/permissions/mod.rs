@@ -628,7 +628,9 @@ impl WalletInterface for WalletPermissionsManager {
         &self,
         originator: Option<&str>,
     ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
-        self.inner.get_version(originator).await
+        let mut result = self.inner.get_version(originator).await?;
+        result.version = p_module::with_brc263_flags(&result.version, &self.permission_modules);
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------

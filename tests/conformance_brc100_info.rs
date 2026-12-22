@@ -6,6 +6,7 @@
 
 #![cfg(feature = "sqlite")]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,6 +17,8 @@ use bsv::transaction::chain_tracker::ChainTracker;
 use bsv::wallet::error::WalletError as SdkWalletError;
 use bsv::wallet::interfaces::{GetHeaderArgs, WalletInterface};
 use bsv_wallet_toolbox::error::{WalletError, WalletResult};
+use bsv_wallet_toolbox::permissions::p_module::{with_brc263_flags, PermissionsModule};
+use bsv_wallet_toolbox::permissions::types::{PermissionRequest, PermissionResponse};
 use bsv_wallet_toolbox::services::traits::WalletServices;
 use bsv_wallet_toolbox::services::types;
 use bsv_wallet_toolbox::types::Chain;
@@ -56,6 +59,38 @@ struct Input {
     args: Value,
     #[serde(default)]
     originator: Option<String>,
+    #[serde(default, rename = "_base")]
+    brc263_base: Option<String>,
+    #[serde(default, rename = "_flags")]
+    brc263_flags: Option<Vec<u8>>,
+}
+
+struct FlagAdvertisingModule {
+    flags: Vec<u8>,
+}
+
+#[async_trait]
+impl PermissionsModule for FlagAdvertisingModule {
+    fn brc263_flags(&self) -> Option<&[u8]> {
+        Some(&self.flags)
+    }
+
+    async fn on_request(
+        &self,
+        _request: &PermissionRequest,
+        _originator: &str,
+    ) -> Result<PermissionResponse, WalletError> {
+        Ok(PermissionResponse::EphemeralGrant)
+    }
+
+    async fn on_response(
+        &self,
+        _request: &PermissionRequest,
+        result: Value,
+        _originator: &str,
+    ) -> Result<Value, WalletError> {
+        Ok(result)
+    }
 }
 
 fn load(corpus: &str, want_id: &str) -> VectorFile {
@@ -227,7 +262,7 @@ const SPEC_AMBIGUOUS_ZERO_HEIGHT: &[&str] = &[
 fn corpus_shape() {
     for (corpus, id, count) in [
         (GET_HEADER, "wallet.brc100.getheaderforheight", 8),
-        (GET_VERSION, "wallet.brc100.getversion", 5),
+        (GET_VERSION, "wallet.brc100.getversion", 7),
         (GET_HEIGHT, "wallet.brc100.getheight", 5),
         (IS_AUTHENTICATED, "wallet.brc100.isauthenticated", 5),
         (
@@ -286,8 +321,24 @@ async fn getversion_conformance() {
     let wallet = build_wallet().await;
     for vector in &file.vectors {
         assert_eq!(vector.input.args, json!({}), "{}: args changed", vector.id);
+        if let Some(base) = vector.input.brc263_base.as_deref() {
+            // wallet.ts dispatchGetVersion lines 634-644: BRC-263 flags set on
+            // a base string, asserted exactly via with_brc263_flags.
+            let flags = vector.input.brc263_flags.clone().unwrap_or_default();
+            let mut modules: HashMap<String, Arc<dyn PermissionsModule>> = HashMap::new();
+            modules.insert(
+                "module".to_string(),
+                Arc::new(FlagAdvertisingModule { flags }),
+            );
+            let actual = with_brc263_flags(base, &modules);
+            let want = vector.expected["version"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{}: expected.version missing", vector.id));
+            assert_eq!(actual, want, "{}: BRC-263 version mismatch", vector.id);
+            continue;
+        }
         if vector.expected.get("error").and_then(Value::as_bool) == Some(true) {
-            // wallet.ts dispatchGetVersion line 620: service-unavailable is a
+            // wallet.ts dispatchGetVersion line 648: service-unavailable is a
             // state-stub scenario, so the official dispatcher makes no call
             // and no assertion for this vector.
             continue;
@@ -296,7 +347,7 @@ async fn getversion_conformance() {
             .get_version(vector.input.originator.as_deref())
             .await
             .unwrap_or_else(|error| panic!("{}: getVersion failed: {error}", vector.id));
-        // wallet.ts dispatchGetVersion lines 617-623: each fixture carries a
+        // wallet.ts dispatchGetVersion lines 645-652: each fixture carries a
         // different string, so conformance is property presence and len >= 7.
         assert!(
             result.version.len() >= 7,
@@ -305,7 +356,7 @@ async fn getversion_conformance() {
         );
     }
 
-    assert_eq!(file.vectors.len(), 5, "every vector must execute");
+    assert_eq!(file.vectors.len(), 7, "every vector must execute");
 }
 
 #[tokio::test]

@@ -44,12 +44,16 @@ use bsv::primitives::hash::sha256d;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::transaction::chain_tracker::ChainTracker;
 use bsv::wallet::cached_key_deriver::CachedKeyDeriver;
+use bsv::wallet::error::WalletError as SdkWalletError;
 use bsv::wallet::interfaces::{
     AcquireCertificateArgs, AcquisitionProtocol, Certificate as SdkCertificate, CertificateType,
-    KeyringRevealer, ListActionsArgs, ListOutputsArgs, ProveCertificateArgs, SerialNumber,
-    WalletInterface,
+    KeyringRevealer, ListActionsArgs, ListActionsResult, ListOutputsArgs, ListOutputsResult,
+    ProveCertificateArgs, SerialNumber, WalletInterface,
 };
 use bsv::wallet::proto_wallet::ProtoWallet;
+use bsv::wallet::substrates::{
+    WalletClient, WalletWire, WalletWireProcessor, WalletWireTransceiver,
+};
 use bsv_wallet_toolbox::error::WalletResult;
 use bsv_wallet_toolbox::services::traits::WalletServices;
 use bsv_wallet_toolbox::services::types as services_types;
@@ -109,6 +113,15 @@ struct Input {
     /// Free-text scenario marker ("mainnet wallet" / "testnet wallet").
     #[serde(default, rename = "_scenario")]
     scenario: Option<String>,
+    /// Pre-canned wallet result for boundary round-trip vectors (`listactions.17`).
+    #[serde(default, rename = "walletResult")]
+    wallet_result: Option<Value>,
+    /// Frozen binary request frame hex (`listoutputs.{145..148}`).
+    #[serde(default, rename = "wireRequestHex")]
+    wire_request_hex: Option<String>,
+    /// Frozen binary response frame hex (`listoutputs.{145..148}`).
+    #[serde(default, rename = "wireResponseHex")]
+    wire_response_hex: Option<String>,
 }
 
 fn load(corpus: &str, want_id: &str) -> VectorFile {
@@ -369,7 +382,7 @@ fn corpus_shape() {
     let lo = load(LISTOUTPUTS, "wallet.brc100.listoutputs");
     assert_eq!(
         lo.vectors.len(),
-        144,
+        148,
         "listoutputs count changed on refresh"
     );
     assert_eq!(lo.vectors.iter().filter(|v| v.skip).count(), 0);
@@ -382,7 +395,7 @@ fn corpus_shape() {
     );
 
     let la = load(LISTACTIONS, "wallet.brc100.listactions");
-    assert_eq!(la.vectors.len(), 16, "listactions count changed on refresh");
+    assert_eq!(la.vectors.len(), 17, "listactions count changed on refresh");
     assert_eq!(la.vectors.iter().filter(|v| v.skip).count(), 0);
     let la_seeded: Vec<&str> = la
         .vectors
@@ -484,24 +497,269 @@ async fn getnetwork_conformance() {
 }
 
 // ---------------------------------------------------------------------------
-// listOutputs — 144 vectors, all empty-wallet reads
+// Wire / boundary stubs for binary interoperability vectors
 // ---------------------------------------------------------------------------
 
-/// 36 of the 144 vectors use `basket: "default"`. The Rust SDK's
-/// `validate_basket_name` (bsv-sdk 0.3.4 `src/wallet/validation.rs`) rejects
-/// the literal basket name "default" (alongside `basket`-suffix / `admin`-
-/// prefix rules), while the TS reference (`@bsv/sdk` validateBasket) only
-/// checks 1..300 bytes and the reference run returned success for every one
-/// of these. The TS toolbox treats "default" as the ordinary change basket —
-/// it is the basket every wallet actually owns — so the Rust-side rejection
-/// makes the default basket unreadable through the BRC-100 surface. Verdict:
-/// the Rust SDK validation is wrong (an invented rule the reference does not
-/// share); fix belongs in bsv-sdk, not this crate. Each entry asserts the
-/// observed rejection until that fix lands.
+struct FrozenWire {
+    expected_request: Vec<u8>,
+    response: Vec<u8>,
+}
+
+#[async_trait]
+impl WalletWire for FrozenWire {
+    async fn transmit_to_wallet(&self, message: &[u8]) -> Result<Vec<u8>, SdkWalletError> {
+        if message != self.expected_request.as_slice() {
+            return Err(SdkWalletError::Internal(format!(
+                "wire request mismatch: expected {}, got {}",
+                hex::encode(&self.expected_request),
+                hex::encode(message),
+            )));
+        }
+        Ok(self.response.clone())
+    }
+}
+
+struct BoundaryResultWallet {
+    list_outputs_handler: Option<(ListOutputsArgs, Option<String>, ListOutputsResult)>,
+    list_actions_result: Option<ListActionsResult>,
+}
+
+#[async_trait]
+impl WalletInterface for BoundaryResultWallet {
+    async fn create_action(
+        &self,
+        _args: bsv::wallet::interfaces::CreateActionArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::CreateActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("createAction".into()))
+    }
+    async fn sign_action(
+        &self,
+        _args: bsv::wallet::interfaces::SignActionArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::SignActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("signAction".into()))
+    }
+    async fn abort_action(
+        &self,
+        _args: bsv::wallet::interfaces::AbortActionArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::AbortActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("abortAction".into()))
+    }
+    async fn list_actions(
+        &self,
+        _args: ListActionsArgs,
+        _originator: Option<&str>,
+    ) -> Result<ListActionsResult, SdkWalletError> {
+        self.list_actions_result
+            .clone()
+            .ok_or_else(|| SdkWalletError::NotImplemented("listActions".into()))
+    }
+    async fn internalize_action(
+        &self,
+        _args: bsv::wallet::interfaces::InternalizeActionArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::InternalizeActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("internalizeAction".into()))
+    }
+    async fn list_outputs(
+        &self,
+        args: ListOutputsArgs,
+        originator: Option<&str>,
+    ) -> Result<ListOutputsResult, SdkWalletError> {
+        let Some((want_args, want_orig, result)) = &self.list_outputs_handler else {
+            return Err(SdkWalletError::NotImplemented("listOutputs".into()));
+        };
+        if serde_json::to_value(&args).ok() != serde_json::to_value(want_args).ok() {
+            return Err(SdkWalletError::Internal(format!(
+                "processor decoded args mismatch: expected {:?}, got {:?}",
+                want_args, args
+            )));
+        }
+        if originator != want_orig.as_deref() {
+            return Err(SdkWalletError::Internal(format!(
+                "processor originator mismatch: expected {:?}, got {:?}",
+                want_orig, originator
+            )));
+        }
+        Ok(result.clone())
+    }
+    async fn relinquish_output(
+        &self,
+        _args: bsv::wallet::interfaces::RelinquishOutputArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::RelinquishOutputResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("relinquishOutput".into()))
+    }
+    async fn get_public_key(
+        &self,
+        _args: bsv::wallet::interfaces::GetPublicKeyArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::GetPublicKeyResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("getPublicKey".into()))
+    }
+    async fn reveal_counterparty_key_linkage(
+        &self,
+        _args: bsv::wallet::interfaces::RevealCounterpartyKeyLinkageArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::RevealCounterpartyKeyLinkageResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "revealCounterpartyKeyLinkage".into(),
+        ))
+    }
+    async fn reveal_specific_key_linkage(
+        &self,
+        _args: bsv::wallet::interfaces::RevealSpecificKeyLinkageArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::RevealSpecificKeyLinkageResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "revealSpecificKeyLinkage".into(),
+        ))
+    }
+    async fn encrypt(
+        &self,
+        _args: bsv::wallet::interfaces::EncryptArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::EncryptResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("encrypt".into()))
+    }
+    async fn decrypt(
+        &self,
+        _args: bsv::wallet::interfaces::DecryptArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::DecryptResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("decrypt".into()))
+    }
+    async fn create_hmac(
+        &self,
+        _args: bsv::wallet::interfaces::CreateHmacArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::CreateHmacResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("createHmac".into()))
+    }
+    async fn verify_hmac(
+        &self,
+        _args: bsv::wallet::interfaces::VerifyHmacArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::VerifyHmacResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("verifyHmac".into()))
+    }
+    async fn create_signature(
+        &self,
+        _args: bsv::wallet::interfaces::CreateSignatureArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::CreateSignatureResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("createSignature".into()))
+    }
+    async fn verify_signature(
+        &self,
+        _args: bsv::wallet::interfaces::VerifySignatureArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::VerifySignatureResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("verifySignature".into()))
+    }
+    async fn acquire_certificate(
+        &self,
+        _args: AcquireCertificateArgs,
+        _originator: Option<&str>,
+    ) -> Result<SdkCertificate, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("acquireCertificate".into()))
+    }
+    async fn list_certificates(
+        &self,
+        _args: bsv::wallet::interfaces::ListCertificatesArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::ListCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("listCertificates".into()))
+    }
+    async fn prove_certificate(
+        &self,
+        _args: ProveCertificateArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::ProveCertificateResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("proveCertificate".into()))
+    }
+    async fn relinquish_certificate(
+        &self,
+        _args: bsv::wallet::interfaces::RelinquishCertificateArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::RelinquishCertificateResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "relinquishCertificate".into(),
+        ))
+    }
+    async fn discover_by_identity_key(
+        &self,
+        _args: bsv::wallet::interfaces::DiscoverByIdentityKeyArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::DiscoverCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "discoverByIdentityKey".into(),
+        ))
+    }
+    async fn discover_by_attributes(
+        &self,
+        _args: bsv::wallet::interfaces::DiscoverByAttributesArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::DiscoverCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "discoverByAttributes".into(),
+        ))
+    }
+    async fn is_authenticated(
+        &self,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::AuthenticatedResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("isAuthenticated".into()))
+    }
+    async fn wait_for_authentication(
+        &self,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::AuthenticatedResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "waitForAuthentication".into(),
+        ))
+    }
+    async fn get_height(
+        &self,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::GetHeightResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("getHeight".into()))
+    }
+    async fn get_header_for_height(
+        &self,
+        _args: bsv::wallet::interfaces::GetHeaderArgs,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::GetHeaderResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("getHeaderForHeight".into()))
+    }
+    async fn get_network(
+        &self,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::GetNetworkResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("getNetwork".into()))
+    }
+    async fn get_version(
+        &self,
+        _originator: Option<&str>,
+    ) -> Result<bsv::wallet::interfaces::GetVersionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented("getVersion".into()))
+    }
+}
+
+/// Pinned listOutputs divergences:
+///
+/// - `.146` (external `bsv-sdk@0.8.0` wire serializer bug): Output 1 has
+///   `customInstructions: Some("")` (present empty string) alongside Output 0
+///   with `customInstructions: None` (absent). In `bsv-sdk 0.8.0`
+///   (`src/wallet/serializer/list_outputs.rs:100,129`), `write_string_optional`
+///   collapses `Some("")` to the `None` sentinel (`0xff..ff` instead of `0x00`)
+///   and the decoder maps an empty string (`0x00`) back to `None`. Vectors
+///   `.145`, `.147`, and `.148` match the frozen TS wire bytes identically.
 const KNOWN_LISTOUTPUTS_DIVERGENCES: &[&str] = &[
-    // Observed: every entry fails with
-    //   "invalid parameter: basket: must be not 'default'"
-    // (ids 1..36 are exactly the basket="default" quadrant of the matrix).
+    "wallet.brc100.listoutputs.146: transceiver decoded result mismatch:",
+    "wallet.brc100.listoutputs.146: processor response bytes mismatch:",
 ];
 
 #[tokio::test]
@@ -509,8 +767,7 @@ async fn listoutputs_conformance() {
     let f = load(LISTOUTPUTS, "wallet.brc100.listoutputs");
     let backend = LocalSqliteBackend;
 
-    // One wallet for all 144 vectors: every call is a read against an empty
-    // wallet, so no vector can perturb another.
+    // One wallet for all 144 empty-wallet read vectors.
     let built = backend
         .build(
             &VectorIdentity {
@@ -533,6 +790,57 @@ async fn listoutputs_conformance() {
                 continue;
             }
         };
+
+        // wallet.ts lines 788-814: binary interoperability vectors supply
+        // frozen wireRequestHex and wireResponseHex frames.
+        if let (Some(req_hex), Some(res_hex)) = (
+            v.input.wire_request_hex.as_deref(),
+            v.input.wire_response_hex.as_deref(),
+        ) {
+            let request = hex::decode(req_hex).expect("valid wireRequestHex");
+            let response = hex::decode(res_hex).expect("valid wireResponseHex");
+            let expected_result: ListOutputsResult = serde_json::from_value(v.expected.clone())
+                .unwrap_or_else(|e| panic!("{}: expected ListOutputsResult must parse: {e}", v.id));
+
+            // 1. Caller side: WalletWireTransceiver encodes request & decodes response.
+            let transceiver = WalletWireTransceiver::new(FrozenWire {
+                expected_request: request.clone(),
+                response: response.clone(),
+            });
+            match transceiver
+                .list_outputs(args.clone(), v.input.originator.as_deref())
+                .await
+            {
+                Ok(actual) => {
+                    let got_json = serde_json::to_value(&actual).expect("serialize actual");
+                    let want_json =
+                        serde_json::to_value(&expected_result).expect("serialize expected");
+                    if got_json != want_json {
+                        failures.push(format!(
+                            "{}: transceiver decoded result mismatch:\n  expected: {want_json}\n  got:      {got_json}",
+                            v.id
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{}: transceiver failed: {e}", v.id)),
+            }
+
+            // 2. Processor side: WalletWireProcessor decodes request & encodes response.
+            let processor = WalletWireProcessor::new(BoundaryResultWallet {
+                list_outputs_handler: Some((args, v.input.originator.clone(), expected_result)),
+                list_actions_result: None,
+            });
+            let actual_response = processor.process(&request).await;
+            if actual_response != response {
+                failures.push(format!(
+                    "{}: processor response bytes mismatch:\n  expected: {}\n  got:      {}",
+                    v.id,
+                    hex::encode(&response),
+                    hex::encode(&actual_response)
+                ));
+            }
+            continue;
+        }
 
         let want_total = v.expected["totalOutputs"]
             .as_u64()
@@ -566,25 +874,17 @@ async fn listoutputs_conformance() {
     }
 
     assert_eq!(
-        executed, 144,
+        executed, 148,
         "every listoutputs vector must execute — no silent filtering"
     );
     assert_known_divergences("listOutputs", &failures, KNOWN_LISTOUTPUTS_DIVERGENCES);
 }
 
 // ---------------------------------------------------------------------------
-// listActions — 16 vectors (15 empty-wallet reads + 1 storage-seeded)
+// listActions — 17 vectors (15 empty-wallet reads + 1 storage-seeded + 1 boundary)
 // ---------------------------------------------------------------------------
 
 /// Pinned listActions divergences:
-///
-/// - `.11` (`labels: []`): Rust `validate_list_actions_args` (bsv-sdk 0.3.4)
-///   rejects an empty labels array; the TS reference (`@bsv/sdk`
-///   validateListActionsArgs) maps `labels ?? []` through unvalidated and the
-///   reference run returned `{totalActions: 0}`. In TS an empty label list is
-///   the ordinary "no label filter" query. Verdict: the Rust SDK invented a
-///   non-emptiness rule the reference does not share — fix belongs in
-///   bsv-sdk. Observed: "invalid parameter: labels: must be non-empty".
 ///
 /// - `.14` labels: the vector's args omit `includeLabels`, and BOTH
 ///   implementations only attach labels when it is set (TS
@@ -594,7 +894,14 @@ async fn listoutputs_conformance() {
 ///   never executed by the reference — skip_reason on the vector) exceeds
 ///   both implementations. Verdict: corpus bug, flag upstream. Observed:
 ///   `actions[0].labels expected ["payment"], got []`.
-const KNOWN_LISTACTIONS_DIVERGENCES: &[&str] = &["wallet.brc100.listactions.14: actions[0].labels"];
+/// - `.17` binary wire boundary (external `bsv-sdk@0.8.0` wire serializer bug):
+///   Direct JSON boundary passes verbatim (preserving `basket: Some("")`), but
+///   `bsv-sdk 0.8.0` (`src/wallet/serializer/list_actions.rs:226`) turns an
+///   empty basket string (`""`) into `None` on binary wire deserialization.
+const KNOWN_LISTACTIONS_DIVERGENCES: &[&str] = &[
+    "wallet.brc100.listactions.14: actions[0].labels",
+    "wallet.brc100.listactions.17: binary wire boundary mismatch:",
+];
 
 #[tokio::test]
 async fn listactions_conformance() {
@@ -618,6 +925,65 @@ async fn listactions_conformance() {
     for v in &f.vectors {
         executed += 1;
 
+        let args: ListActionsArgs = match serde_json::from_value(v.input.args.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                failures.push(format!("{}: args failed to deserialize: {e}", v.id));
+                continue;
+            }
+        };
+
+        // wallet.ts lines 719-729: boundary compatibility vector carries a
+        // pre-canned walletResult and verifies JSON + binary wire round-trip.
+        if let Some(wallet_result_json) = &v.input.wallet_result {
+            let canned: ListActionsResult = serde_json::from_value(wallet_result_json.clone())
+                .unwrap_or_else(|e| panic!("{}: walletResult failed to deserialize: {e}", v.id));
+            let expected_result: ListActionsResult = serde_json::from_value(v.expected.clone())
+                .unwrap_or_else(|e| panic!("{}: expected ListActionsResult failed: {e}", v.id));
+            let want_json = serde_json::to_value(&expected_result).expect("serialize expected");
+
+            let provider = BoundaryResultWallet {
+                list_outputs_handler: None,
+                list_actions_result: Some(canned.clone()),
+            };
+            // Direct validated JSON boundary
+            match provider
+                .list_actions(args.clone(), Some("conformance.example"))
+                .await
+            {
+                Ok(direct) => {
+                    let got_json = serde_json::to_value(&direct).expect("serialize direct");
+                    if got_json != want_json {
+                        failures.push(format!(
+                            "{}: direct boundary mismatch: expected {want_json}, got {got_json}",
+                            v.id
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{}: direct boundary failed: {e}", v.id)),
+            }
+
+            // Binary wire boundary: WalletClient -> WalletWireTransceiver -> WalletWireProcessor
+            let processor = WalletWireProcessor::new(BoundaryResultWallet {
+                list_outputs_handler: None,
+                list_actions_result: Some(canned),
+            });
+            let client = WalletClient::new(processor);
+            match client.list_actions(args, Some("conformance.example")).await {
+                Ok(wired) => {
+                    let got_json = serde_json::to_value(&wired).expect("serialize wired");
+                    if got_json != want_json {
+                        failures.push(format!(
+                            "{}: binary wire boundary mismatch:\n  expected: {want_json}\n  got:      {got_json}",
+                            v.id
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{}: binary wire boundary failed: {e}", v.id)),
+            }
+            continue;
+        }
+
         let built;
         let wallet = if v.id == "wallet.brc100.listactions.14" {
             built = backend
@@ -632,14 +998,6 @@ async fn listactions_conformance() {
             &built.wallet
         } else {
             &fresh.wallet
-        };
-
-        let args: ListActionsArgs = match serde_json::from_value(v.input.args.clone()) {
-            Ok(a) => a,
-            Err(e) => {
-                failures.push(format!("{}: args failed to deserialize: {e}", v.id));
-                continue;
-            }
         };
 
         let want_total = v.expected["totalActions"]
@@ -678,7 +1036,7 @@ async fn listactions_conformance() {
         }
     }
 
-    assert_eq!(executed, 16, "every listactions vector must execute");
+    assert_eq!(executed, 17, "every listactions vector must execute");
     assert_known_divergences("listActions", &failures, KNOWN_LISTACTIONS_DIVERGENCES);
 }
 
@@ -821,42 +1179,22 @@ fn compare_action(
 // proveCertificate — 8 vectors
 // ---------------------------------------------------------------------------
 
-/// Pinned proveCertificate divergences:
-///
-/// - Wire pins (ids 1,2,3,4,6,7,8): every corpus vector's certificate `type`
-///   decodes to 34 bytes; `CertificateType([u8; 32])` rejects it during args
-///   deserialization, so the 7 success vectors cannot execute verbatim. The
-///   TS reference validates the type only as base64 (no length rule) and
-///   passes it through; BRC-52 fixes certificate types at 32 bytes. Verdict:
-///   corpus placeholder violates the spec the reference merely fails to
-///   enforce — corpus bug, flag upstream. (.5 also fails at the wire but
-///   expects an error, so it is not pinned.)
-///
-const KNOWN_PROVECERTIFICATE_DIVERGENCES: &[&str] = &[
-    "wallet.brc100.provecertificate.1:",
-    "wallet.brc100.provecertificate.2:",
-    "wallet.brc100.provecertificate.3:",
-    "wallet.brc100.provecertificate.4:",
-    "wallet.brc100.provecertificate.6:",
-    "wallet.brc100.provecertificate.7:",
-    "wallet.brc100.provecertificate.8:",
-];
+/// Pinned proveCertificate divergences: none!
+/// Upstream `bsv-blockchain/ts-stack@7adb8746` fixed the corpus certificate
+/// `type` from 34 bytes to the BRC-52 32-byte length, so all 8 vectors now
+/// deserialize verbatim into `ProveCertificateArgs`.
+const KNOWN_PROVECERTIFICATE_DIVERGENCES: &[&str] = &[];
 
-/// The 32-byte certificate type used by the mechanism leg: the corpus type
-/// truncated to the only length `CertificateType` can represent.
+/// Decode the corpus 32-byte BRC-52 certificate type directly.
 fn representable_cert_type(corpus_type_b64: &str) -> CertificateType {
     use base64::Engine as _;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(corpus_type_b64)
         .expect("corpus cert type is base64");
-    assert_eq!(
-        decoded.len(),
-        34,
-        "corpus cert type length changed — revisit the wire-divergence pins"
-    );
-    let mut t = [0u8; 32];
-    t.copy_from_slice(&decoded[..32]);
-    CertificateType(t)
+    let bytes: [u8; 32] = decoded
+        .try_into()
+        .expect("corpus cert type must be exactly 32 bytes (BRC-52)");
+    CertificateType(bytes)
 }
 
 #[tokio::test]
@@ -868,32 +1206,16 @@ async fn provecertificate_conformance() {
 
     // ---- Leg 1 — strict wire, corpus-verbatim args.
     //
-    // Every vector's certificate `type` decodes to 34 bytes (0x00 "acerttype"
-    // zero-padded). The TS reference validates it only as base64
-    // (validateOptionalBase64String — no length rule), so 34 bytes flow
-    // through; BRC-52 fixes certificate types at 32 bytes and this SDK's
-    // `CertificateType([u8; 32])` enforces that, so `ProveCertificateArgs`
-    // rejects the corpus args at deserialization. The corpus placeholder
-    // violates the spec the reference merely fails to enforce — corpus bug,
-    // flag upstream — but it is a real wire divergence from the reference
-    // and each success vector is pinned below.
-    //
-    // wallet.brc100.provecertificate.5 expects an error and gets one at the
-    // wire; the reference's own error came from the missing certificate (it
-    // ran fresh — skip_reason on all others), not from the nonexistent field
-    // the vector describes. The mechanism leg pins the field-subset error.
+    // Every vector's args must deserialize verbatim into `ProveCertificateArgs`
+    // (exact 32-byte BRC-52 certificate type) and execute against a fresh
+    // wallet as the TS reference does for error vectors.
     for v in &f.vectors {
         executed.insert(v.id.clone());
         let expect_error = v.expected["error"].as_bool().unwrap_or(false);
         match serde_json::from_value::<ProveCertificateArgs>(v.input.args.clone()) {
             Err(_) if expect_error => {} // rejected at the wire — an error outcome
-            Err(e) => failures.push(format!(
-                "{}: args rejected at the wire (corpus 34-byte certificate type vs [u8; 32]): {e}",
-                v.id
-            )),
+            Err(e) => failures.push(format!("{}: args rejected at the wire: {e}", v.id)),
             Ok(args) => {
-                // If a corpus refresh makes the args representable, run them
-                // against a fresh wallet exactly as the reference did.
                 let built = backend
                     .build(
                         &VectorIdentity {
@@ -917,11 +1239,8 @@ async fn provecertificate_conformance() {
     // skip_reason vectors is "wallet holds this certificate; prove reveals
     // these fields". The wallet is seeded through acquireCertificate (a
     // BRC-100 call — not backend-specific) with the exact corpus certificate
-    // (serial, certifier, subject, plaintext fields, placeholder signature
-    // and revocation outpoint) except for the one thing Rust cannot
-    // represent: the type is truncated to 32 bytes, in the vector args and
-    // the stored certificate alike. Failures here carry the "mechanism "
-    // prefix so the wire pins above cannot mask them.
+    // (type, serial, certifier, subject, plaintext fields, revocation outpoint)
+    // and a real certifier signature so proveCertificate executes verbatim.
     //
     // The corpus's expected keyringForVerifier VALUES are literal placeholder
     // fills ("AAAA…", "BBBB…", "CCCC…"): the reference dispatcher never
@@ -945,9 +1264,7 @@ async fn provecertificate_conformance() {
         let verifier_wallet = ProtoWallet::new(PrivateKey::from_hex(SUBJECT_ROOT).unwrap());
 
         for v in &f.vectors {
-            let mut args_json = v.input.args.clone();
-            args_json["certificate"]["type"] = Value::String(seeded.cert_type_b64.clone());
-            let args: ProveCertificateArgs = serde_json::from_value(args_json)
+            let args: ProveCertificateArgs = serde_json::from_value(v.input.args.clone())
                 .unwrap_or_else(|e| panic!("{}: mechanism args must deserialize: {e}", v.id));
 
             let expect_error = v.expected["error"].as_bool().unwrap_or(false);
@@ -1039,22 +1356,16 @@ struct SeededCertificate {
     sdk_certificate: SdkCertificate,
     /// The plaintext field values the vectors carry.
     plaintext_fields: IndexMap<String, String>,
-    /// Base64 of the 32-byte type actually stored (corpus type truncated).
-    cert_type_b64: String,
 }
 
 /// Issue the certificate the proveCertificate vectors describe (certifier =
-/// key 1, subject = key 2, serial = 32 zero bytes, plaintext fields,
-/// placeholder signature and revocation outpoint all from the vector args;
-/// type truncated to the representable 32 bytes) and store it in the wallet
-/// via BRC-100 acquireCertificate (direct protocol).
+/// key 1, subject = key 2, serial = 32 zero bytes, exact 32-byte type,
+/// plaintext fields, revocation outpoint) and store it in the wallet via
+/// BRC-100 acquireCertificate (direct protocol).
 async fn seed_certificate(built: &BuiltWallet, f: &VectorFile) -> SeededCertificate {
-    use base64::Engine as _;
-
     // Vector 1 carries the full certificate every vector shares.
     let v1 = &f.vectors[0].input.args;
     let cert_type = representable_cert_type(v1["certificate"]["type"].as_str().expect("type"));
-    let cert_type_b64 = base64::engine::general_purpose::STANDARD.encode(cert_type.0);
     let serial: SerialNumber =
         serde_json::from_value(v1["certificate"]["serialNumber"].clone()).expect("serial");
     let plaintext_fields: IndexMap<String, String> =
@@ -1123,6 +1434,5 @@ async fn seed_certificate(built: &BuiltWallet, f: &VectorFile) -> SeededCertific
     SeededCertificate {
         sdk_certificate: master.certificate.clone(),
         plaintext_fields,
-        cert_type_b64,
     }
 }

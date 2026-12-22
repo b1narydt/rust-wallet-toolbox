@@ -6,10 +6,14 @@ VECTOR-FORMAT.md
 schema/vector.schema.json
 vectors/sync/brc40-user-state.json
 vectors/wallet/brc29/payment-derivation.json
+vectors/wallet/brc100/abortaction.json
+vectors/wallet/brc100/acquirecertificate.json
 vectors/wallet/brc100/createaction.json
 vectors/wallet/brc100/createhmac.json
 vectors/wallet/brc100/createsignature.json
 vectors/wallet/brc100/decrypt.json
+vectors/wallet/brc100/discoverbyattributes.json
+vectors/wallet/brc100/discoverbyidentitykey.json
 vectors/wallet/brc100/encrypt.json
 vectors/wallet/brc100/getheaderforheight.json
 vectors/wallet/brc100/getheight.json
@@ -19,8 +23,10 @@ vectors/wallet/brc100/getversion.json
 vectors/wallet/brc100/internalizeaction.json
 vectors/wallet/brc100/isauthenticated.json
 vectors/wallet/brc100/listactions.json
+vectors/wallet/brc100/listcertificates.json
 vectors/wallet/brc100/listoutputs.json
 vectors/wallet/brc100/provecertificate.json
+vectors/wallet/brc100/relinquishcertificate.json
 vectors/wallet/brc100/relinquishoutput.json
 vectors/wallet/brc100/revealcounterpartykeylinkage.json
 vectors/wallet/brc100/revealspecifickeylinkage.json
@@ -29,3 +35,4 @@ vectors/wallet/brc100/verifyhmac.json
 vectors/wallet/brc100/verifysignature.json
 vectors/wallet/brc100/waitforauthentication.json
 vectors/wallet/storage/adapter-conformance.json
+vectors/wallet/storage/sync-transfer.json
