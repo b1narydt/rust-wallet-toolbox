@@ -308,10 +308,17 @@ impl ArcProvider {
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 ArcLookupResult::NotFound
             }
-            Ok(resp) if resp.status().is_success() => match resp.json::<ArcGetTxData>().await {
-                Ok(data) => ArcLookupResult::Found(data),
-                Err(e) => ArcLookupResult::Error(format!("Failed to parse ARC tx data: {e}")),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match crate::utility::http::read_json_capped::<ArcGetTxData>(
+                    resp,
+                    crate::utility::http::MAX_JSON_BODY_BYTES,
+                )
+                .await
+                {
+                    Ok(data) => ArcLookupResult::Found(data),
+                    Err(e) => ArcLookupResult::Error(format!("Failed to parse ARC tx data: {e}")),
+                }
+            }
             Ok(resp) => {
                 let status = resp.status();
                 tracing::debug!(txid = txid, status = %status, "get_tx_data: non-success status");
@@ -488,7 +495,12 @@ impl PostBeefProvider for ArcProvider {
         match result {
             Ok(response) => {
                 let status_code = response.status();
-                match response.json::<ArcResponse>().await {
+                match crate::utility::http::read_json_capped::<ArcResponse>(
+                    response,
+                    crate::utility::http::MAX_JSON_BODY_BYTES,
+                )
+                .await
+                {
                     Ok(arc_resp) => {
                         let tx_status = arc_resp.tx_status.unwrap_or_default();
                         let extra_info = arc_resp.extra_info.or(arc_resp.detail).or(arc_resp.title);

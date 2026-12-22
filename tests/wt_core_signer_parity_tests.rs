@@ -184,7 +184,7 @@ mod wt_core_signer_parity_tests {
                 satoshis: satoshis * count as i64,
                 description: "seed funding".to_string(),
                 version: Some(funding.version as i32),
-                lock_time: Some(funding.lock_time as i32),
+                lock_time: Some(i64::from(funding.lock_time)),
                 txid: Some(funding_txid.clone()),
                 input_beef: None,
                 raw_tx: Some(funding_raw),
@@ -703,12 +703,9 @@ mod wt_core_signer_parity_tests {
                 assert_eq!(obj.code, Some(5));
                 let reconstructed = wallet_error_from_object(obj);
                 match reconstructed {
-                    WalletError::ReviewActions {
-                        review_action_results,
-                        ..
-                    } => {
+                    WalletError::ReviewActions(err) => {
                         assert!(
-                            review_action_results
+                            err.review_action_results
                                 .iter()
                                 .any(|r| r.status == ReviewActionResultStatus::DoubleSpend),
                             "review_action_results must contain DoubleSpend"
@@ -1344,7 +1341,7 @@ mod wt_core_signer_parity_tests {
         };
         assert!(matches!(
             wallet_error_from_object(generic_code_5),
-            WalletError::ReviewActions { .. }
+            WalletError::ReviewActions(_)
         ));
     }
 

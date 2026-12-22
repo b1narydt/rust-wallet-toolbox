@@ -5,6 +5,8 @@
 
 /// Deterministic entropy override for conformance vector recording/replay.
 pub mod conformance_entropy;
+/// Hardened HTTP client builder and streaming capped response readers.
+pub mod http;
 /// Commission key offset derivation via EC point math.
 pub mod offset_key;
 /// BRC-29 authenticated P2PKH script template using Type-42 derivation.

@@ -337,7 +337,9 @@ async fn ensure_chaintracks_reorg_subscription(
     if sub_guard.is_some() {
         return Ok(());
     }
+    const MAX_DEACTIVATED_HEADERS: usize = 1024;
     let queue = deactivated_headers.clone();
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
     let sub_id = chaintracks
         .subscribe_reorgs(Box::new(move |event| {
             let now = now_msecs();
@@ -362,12 +364,22 @@ async fn ensure_chaintracks_reorg_subscription(
             if !headers.is_empty() {
                 if let Ok(mut guard) = queue.try_lock() {
                     guard.extend(headers);
-                } else {
+                    if guard.len() > MAX_DEACTIVATED_HEADERS {
+                        let excess = guard.len() - MAX_DEACTIVATED_HEADERS;
+                        guard.drain(0..excess);
+                    }
+                } else if let Some(ref handle) = rt_handle {
                     let q = queue.clone();
-                    tokio::spawn(async move {
+                    handle.spawn(async move {
                         let mut guard = q.lock().await;
                         guard.extend(headers);
+                        if guard.len() > MAX_DEACTIVATED_HEADERS {
+                            let excess = guard.len() - MAX_DEACTIVATED_HEADERS;
+                            guard.drain(0..excess);
+                        }
                     });
+                } else {
+                    warn!("Chaintracks reorg callback dropped headers: queue contended and no Tokio runtime handle");
                 }
             }
         }))
@@ -532,15 +544,20 @@ impl Monitor {
         Ok(())
     }
 
-    /// Stop the polling loop immediately and wait for it to complete.
+    /// Stop the polling loop immediately, tear down task background handles,
+    /// and wait for completion.
     ///
     /// Tasks remain intact so `start_tasks()`, `run_once()`, or `run_task()`
-    /// can be called again cleanly after stopping (P1-2).
+    /// can be called again cleanly after stopping (P1-2, P1-14).
     pub async fn stop_tasks(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.await;
+        }
+        let mut guard = self.tasks.lock().await;
+        for task in guard.iter_mut() {
+            task.async_teardown().await;
         }
     }
 
@@ -767,6 +784,7 @@ impl Monitor {
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "MonitorBuilder does nothing until `.build()` is called"]
 pub struct MonitorBuilder {
     chain: Option<Chain>,
     storage: Option<Arc<WalletStorageManager>>,

@@ -275,11 +275,11 @@ impl ManagerState {
 ///
 /// # Lock hierarchy
 ///
-/// Four `tokio::sync::Mutex<()>` must be acquired in strict ascending order:
-/// reader < writer < sync < storage_provider.
+/// Four hierarchical locks must be acquired in strict ascending order:
+/// `reader_lock` (shared read / exclusive write `RwLock`) < `writer_lock` < `sync_lock` < `sp_lock`.
 ///
-/// - `acquire_reader` — read-only operations
-/// - `acquire_writer` — mutations (create/process/abort action, etc.)
+/// - `acquire_reader` — concurrent read-only operations (shared read guard)
+/// - `acquire_writer` — mutations (exclusive write guard on `reader_lock` + `writer_lock`)
 /// - `acquire_sync` — sync loop operations
 /// - `acquire_storage_provider` — storage-provider-level operations
 pub struct WalletStorageManager {
@@ -293,8 +293,9 @@ pub struct WalletStorageManager {
     /// Original backup providers (remaining stores passed to constructor).
     /// Kept for sync access before make_available() completes.
     initial_backups: Vec<Arc<dyn WalletStorageProvider>>,
-    /// Level-1 lock (outermost). All operations acquire this.
-    pub(crate) reader_lock: tokio::sync::Mutex<()>,
+    /// Level-1 lock (outermost). Readers take shared read guards so concurrent
+    /// reads execute in parallel; writers/sync/init take an exclusive write guard.
+    pub(crate) reader_lock: tokio::sync::RwLock<()>,
     /// Level-2 lock. Writers + sync + sp acquire this.
     pub(crate) writer_lock: tokio::sync::Mutex<()>,
     /// Level-3 lock. Sync + sp acquire this.
@@ -343,7 +344,7 @@ impl WalletStorageManager {
             identity_key,
             initial_active,
             initial_backups,
-            reader_lock: tokio::sync::Mutex::new(()),
+            reader_lock: tokio::sync::RwLock::new(()),
             writer_lock: tokio::sync::Mutex::new(()),
             sync_lock: tokio::sync::Mutex::new(()),
             sp_lock: tokio::sync::Mutex::new(()),
@@ -620,8 +621,8 @@ impl WalletStorageManager {
             return self.get_active_settings().await;
         }
 
-        // Acquire reader lock to serialize concurrent makeAvailable calls (Pitfall 3)
-        let _reader_guard = self.reader_lock.lock().await;
+        // Acquire exclusive write lock to serialize concurrent makeAvailable calls (Pitfall 3)
+        let _reader_guard = self.reader_lock.write().await;
 
         // Re-check after acquiring lock (another task may have finished first)
         if self.is_available() {
@@ -757,51 +758,51 @@ impl WalletStorageManager {
     // Hierarchical lock acquire helpers
     // -----------------------------------------------------------------------
 
-    /// Acquire the reader lock (level 1).
+    /// Acquire the shared reader lock (level 1).
     ///
+    /// Multiple readers may hold this guard concurrently; writers, sync, and
+    /// storage-provider operations take an exclusive write guard.
     /// Auto-initializes via `make_available()` if not yet available.
-    /// The reader lock is acquired AFTER initialization so that initialization
-    /// itself can serialize via the same reader_lock.
-    pub async fn acquire_reader(&self) -> WalletResult<tokio::sync::MutexGuard<'_, ()>> {
+    pub async fn acquire_reader(&self) -> WalletResult<tokio::sync::RwLockReadGuard<'_, ()>> {
         if !self.is_available() {
-            // make_available() acquires+releases reader_lock internally for idempotency.
+            // make_available() acquires+releases reader_lock exclusively for idempotency.
             // After it returns, is_available is true and reader_lock is free.
             self.make_available().await?;
         }
-        Ok(self.reader_lock.lock().await)
+        Ok(self.reader_lock.read().await)
     }
 
-    /// Acquire the reader + writer locks (levels 1 and 2).
+    /// Acquire the exclusive reader + writer locks (levels 1 and 2).
     ///
     /// Auto-initializes via `make_available()` if not yet available.
     pub async fn acquire_writer(
         &self,
     ) -> WalletResult<(
-        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::RwLockWriteGuard<'_, ()>,
         tokio::sync::MutexGuard<'_, ()>,
     )> {
         if !self.is_available() {
             self.make_available().await?;
         }
-        let reader = self.reader_lock.lock().await;
+        let reader = self.reader_lock.write().await;
         let writer = self.writer_lock.lock().await;
         Ok((reader, writer))
     }
 
-    /// Acquire reader + writer + sync locks (levels 1, 2, and 3).
+    /// Acquire exclusive reader + writer + sync locks (levels 1, 2, and 3).
     ///
     /// Auto-initializes via `make_available()` if not yet available.
     pub async fn acquire_sync(
         &self,
     ) -> WalletResult<(
-        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::RwLockWriteGuard<'_, ()>,
         tokio::sync::MutexGuard<'_, ()>,
         tokio::sync::MutexGuard<'_, ()>,
     )> {
         if !self.is_available() {
             self.make_available().await?;
         }
-        let reader = self.reader_lock.lock().await;
+        let reader = self.reader_lock.write().await;
         let writer = self.writer_lock.lock().await;
         let sync = self.sync_lock.lock().await;
         Ok((reader, writer, sync))
@@ -813,7 +814,7 @@ impl WalletStorageManager {
     pub async fn acquire_storage_provider(
         &self,
     ) -> WalletResult<(
-        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::RwLockWriteGuard<'_, ()>,
         tokio::sync::MutexGuard<'_, ()>,
         tokio::sync::MutexGuard<'_, ()>,
         tokio::sync::MutexGuard<'_, ()>,
@@ -821,7 +822,7 @@ impl WalletStorageManager {
         if !self.is_available() {
             self.make_available().await?;
         }
-        let reader = self.reader_lock.lock().await;
+        let reader = self.reader_lock.write().await;
         let writer = self.writer_lock.lock().await;
         let sync = self.sync_lock.lock().await;
         let sp = self.sp_lock.lock().await;

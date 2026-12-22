@@ -101,6 +101,7 @@ impl TaskReviewStatus {
                     paged: Some(Paged { limit, offset }),
                     since: None,
                     no_raw_tx: true,
+                    txids: None,
                 })
                 .await?;
 

@@ -15,7 +15,7 @@ use crate::storage::action_types::{
     StorageCreateActionResult, StorageCreateTransactionSdkInput, StorageCreateTransactionSdkOutput,
     StorageFeeModel,
 };
-use crate::storage::beef::{get_valid_beef_for_storage_reader, TrustSelf};
+use crate::storage::beef::TrustSelf;
 use crate::storage::find_args::{
     FindOutputBasketsArgs, FindOutputsArgs, FindTransactionsArgs, OutputBasketPartial,
     OutputPartial, TransactionPartial,
@@ -180,6 +180,7 @@ pub async fn storage_create_action<S: StorageReaderWriter + ?Sized>(
 /// Matches TS: mergeAllocatedChangeBeefs(storage, userId, vargs, allocatedChange, beef)
 pub async fn merge_input_beef(
     storage: &dyn StorageProvider,
+    user_id: i64,
     result: &mut StorageCreateActionResult,
 ) -> WalletResult<()> {
     use bsv::transaction::beef::{Beef, BEEF_V2};
@@ -201,24 +202,29 @@ pub async fn merge_input_beef(
     // Merge BEEF for every input's source transaction not already present.
     // Use TrustSelf::No to include full raw_tx + merkle proofs — the remote
     // client's signer needs complete BEEF data (#326 posture; matches TS
-    // trustSelf: undefined).
+    // trustSelf: undefined), strictly scoped to `user_id`.
     let mut known_txids: HashSet<String> = HashSet::new();
     for input in &result.inputs {
         let txid = &input.source_txid;
         if !txid.is_empty() && beef.find_txid(txid).is_none() {
-            let tx_beef_bytes =
-                get_valid_beef_for_storage_reader(storage, txid, TrustSelf::No, &known_txids)
-                    .await
-                    .map_err(|e| {
-                        WalletError::Internal(format!("Failed to fetch BEEF for input {txid}: {e}"))
-                    })?
-                    .ok_or_else(|| {
-                        WalletError::Internal(format!(
-                            "No BEEF ancestry available for input {txid}: not in the provided \
+            let tx_beef_bytes = crate::storage::beef::get_valid_beef_for_storage_reader_for_user(
+                storage,
+                user_id,
+                txid,
+                TrustSelf::No,
+                &known_txids,
+            )
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to fetch BEEF for input {txid}: {e}"))
+            })?
+            .ok_or_else(|| {
+                WalletError::Internal(format!(
+                    "No BEEF ancestry available for input {txid}: not in the provided \
                              inputBEEF and storage cannot produce its transaction (fail closed \
                              rather than return a partial BEEF)"
-                        ))
-                    })?;
+                ))
+            })?;
 
             beef.merge_beef_from_binary(&tx_beef_bytes).map_err(|e| {
                 WalletError::Internal(format!("Failed to merge BEEF for input {txid}: {e}"))
@@ -346,7 +352,7 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
         satoshis: 0, // Updated after funding
         description: args.description.clone(),
         version: Some(args.version as i32),
-        lock_time: Some(args.lock_time as i32),
+        lock_time: Some(i64::from(args.lock_time)),
         txid: None,
         input_beef: args.input_beef.clone(),
         raw_tx: None,
@@ -837,48 +843,64 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
     }
 
     // --- Build change input records ---
+    // Batch-fetch source transactions for all allocated change outputs in chunks
+    // instead of issuing N+1 queries, propagating any database error.
+    let mut source_tx_by_txid: std::collections::HashMap<String, Option<Vec<u8>>> =
+        std::collections::HashMap::new();
+    let mut unique_src_txids: Vec<String> = Vec::new();
+    let mut seen_src_txids = std::collections::HashSet::new();
+    for alloc_output in &allocated_outputs {
+        if let Some(ref src_txid) = alloc_output.txid {
+            if seen_src_txids.insert(src_txid.as_str()) {
+                unique_src_txids.push(src_txid.clone());
+            }
+        }
+    }
+    for chunk in unique_src_txids.chunks(500) {
+        let find_args = FindTransactionsArgs {
+            partial: TransactionPartial {
+                user_id: Some(user_id),
+                ..Default::default()
+            },
+            txids: Some(chunk.to_vec()),
+            no_raw_tx: false,
+            ..Default::default()
+        };
+        let txs = storage.find_transactions(&find_args, trx_opt).await?;
+        for tx_record in txs {
+            if let Some(txid) = tx_record.txid {
+                source_tx_by_txid.entry(txid).or_insert(tx_record.raw_tx);
+            }
+        }
+    }
+
     let change_unlock_len = 107usize;
     for (change_vin, alloc_output) in (input_records.len() as u32..).zip(allocated_outputs.iter()) {
         // Look up raw_tx for this change input's source transaction.
         // The signer needs sourceTransaction for signing (isSignAction path).
         // We also extract the locking script from raw_tx if it's not stored
         // on the output record (it's typically NULL until processAction).
-        let (source_transaction, locking_script_from_raw) =
-            if let Some(ref src_txid) = alloc_output.txid {
-                let find_args = FindTransactionsArgs {
-                    partial: TransactionPartial {
-                        user_id: Some(user_id),
-                        txid: Some(src_txid.clone()),
-                        ..Default::default()
-                    },
-                    no_raw_tx: false,
-                    ..Default::default()
-                };
-                if let Ok(txs) = storage.find_transactions(&find_args, trx_opt).await {
-                    if let Some(tx_record) = txs.into_iter().next() {
-                        // Extract locking script from raw_tx at the correct vout
-                        let ls_hex = tx_record.raw_tx.as_ref().and_then(|raw| {
-                            use std::io::Cursor;
-                            let mut cursor = Cursor::new(raw);
-                            bsv::transaction::transaction::Transaction::from_binary(&mut cursor)
-                                .ok()
-                                .and_then(|parsed_tx| {
-                                    parsed_tx
-                                        .outputs
-                                        .get(alloc_output.vout as usize)
-                                        .map(|out| bytes_to_hex(&out.locking_script.to_binary()))
-                                })
-                        });
-                        (tx_record.raw_tx, ls_hex)
-                    } else {
-                        (None, None)
-                    }
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            };
+        let source_transaction = alloc_output
+            .txid
+            .as_ref()
+            .and_then(|txid| source_tx_by_txid.get(txid))
+            .and_then(|raw| raw.clone());
+        let locking_script_from_raw = if alloc_output.locking_script.is_none() {
+            source_transaction.as_ref().and_then(|raw| {
+                use std::io::Cursor;
+                let mut cursor = Cursor::new(raw);
+                bsv::transaction::transaction::Transaction::from_binary(&mut cursor)
+                    .ok()
+                    .and_then(|parsed_tx| {
+                        parsed_tx
+                            .outputs
+                            .get(alloc_output.vout as usize)
+                            .map(|out| bytes_to_hex(&out.locking_script.to_binary()))
+                    })
+            })
+        } else {
+            None
+        };
 
         // Use locking script from output record if available, otherwise from raw_tx
         let locking_script_hex = alloc_output

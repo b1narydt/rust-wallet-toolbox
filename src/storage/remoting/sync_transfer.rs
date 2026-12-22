@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::error::{WalletError, WalletResult};
 
@@ -141,6 +142,16 @@ impl SyncTransferValue {
     /// base64 tags into `SyncTransferValue::Bytes` and unescaping literal
     /// `$bsvBinary` objects), matching TS `parseJsonRpc(json, true)`.
     pub fn from_binary_json(value: &Value) -> WalletResult<Self> {
+        Self::from_binary_json_depth(value, 0)
+    }
+
+    fn from_binary_json_depth(value: &Value, depth: usize) -> WalletResult<Self> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(WalletError::InvalidParameter {
+                parameter: "value".to_string(),
+                must_be: "Wallet sync transfer nesting exceeds 64 levels".to_string(),
+            });
+        }
         match value {
             Value::Null => Ok(Self::Null),
             Value::Bool(b) => Ok(Self::Bool(*b)),
@@ -149,7 +160,7 @@ impl SyncTransferValue {
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(Self::from_binary_json(item)?);
+                    out.push(Self::from_binary_json_depth(item, depth + 1)?);
                 }
                 Ok(Self::Array(out))
             }
@@ -160,15 +171,15 @@ impl SyncTransferValue {
                 if let Some(entries) = is_escaped_json(map) {
                     let mut restored = IndexMap::with_capacity(entries.len());
                     for entry in entries {
-                        let pair = entry.as_array().expect("validated 2-element entry");
-                        let key = pair[0].as_str().expect("validated string key").to_string();
-                        restored.insert(key, Self::from_binary_json(&pair[1])?);
+                        let pair = entry.as_array().ok_or_else(invalid_frame)?;
+                        let key = pair[0].as_str().ok_or_else(invalid_frame)?.to_string();
+                        restored.insert(key, Self::from_binary_json_depth(&pair[1], depth + 1)?);
                     }
                     return Ok(Self::Object(restored));
                 }
                 let mut out = IndexMap::with_capacity(map.len());
                 for (k, v) in map {
-                    out.insert(k.clone(), Self::from_binary_json(v)?);
+                    out.insert(k.clone(), Self::from_binary_json_depth(v, depth + 1)?);
                 }
                 Ok(Self::Object(out))
             }
@@ -502,21 +513,37 @@ where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = WalletResult<SyncTransferPart>>,
 {
-    let mut bytes = vec![0u8; manifest.total_bytes];
+    if manifest.total_bytes == 0
+        || manifest.total_bytes > SYNC_TRANSFER_MAX_BYTES
+        || manifest.part_bytes == 0
+        || manifest.part_bytes > SYNC_TRANSFER_PART_BYTES
+        || !is_lower_hex_64(&manifest.digest)
+    {
+        return Err(WalletError::InvalidParameter {
+            parameter: "manifest".to_string(),
+            must_be: "Invalid wallet sync transfer manifest".to_string(),
+        });
+    }
+
+    // Grow incrementally as verified parts arrive rather than pre-allocating
+    // the full `manifest.total_bytes` upfront from an untrusted manifest.
+    let initial_cap = manifest.total_bytes.min(manifest.part_bytes);
+    let mut bytes = Vec::with_capacity(initial_cap);
     let mut offset = 0usize;
-    while offset < bytes.len() {
+    while offset < manifest.total_bytes {
         let part = read(offset).await?;
-        let expected_len = manifest.part_bytes.min(bytes.len() - offset);
+        let expected_len = manifest.part_bytes.min(manifest.total_bytes - offset);
         if part.offset != offset || part.bytes.len() != expected_len {
             return Err(WalletError::InvalidParameter {
                 parameter: "part".to_string(),
                 must_be: "Invalid wallet sync transfer part".to_string(),
             });
         }
-        bytes[offset..offset + expected_len].copy_from_slice(&part.bytes);
+        bytes.extend_from_slice(&part.bytes);
         offset += expected_len;
     }
-    if sync_transfer_digest(&bytes) != manifest.digest {
+    let actual_digest = sync_transfer_digest(&bytes);
+    if !bool::from(actual_digest.as_bytes().ct_eq(manifest.digest.as_bytes())) {
         return Err(WalletError::Internal(
             "Wallet sync transfer integrity check failed".to_string(),
         ));

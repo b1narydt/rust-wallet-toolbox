@@ -77,9 +77,9 @@ pub struct Output {
     /// Transaction ID that spent this output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spent_by: Option<i64>,
-    /// nSequence number for non-final transactions.
+    /// nSequence number for non-final transactions (full u32 range stored as i64).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sequence_number: Option<i32>,
+    pub sequence_number: Option<i64>,
     /// Human-readable description of the spending transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spending_description: Option<String>,

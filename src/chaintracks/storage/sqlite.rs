@@ -14,7 +14,7 @@ use crate::chaintracks::{
     ChaintracksStorageIngest, ChaintracksStorageQuery, HeightRange, InsertHeaderResult,
     LiveBlockHeader,
 };
-use crate::error::WalletResult;
+use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
 
 /// SQLite storage for Chaintracks
@@ -1400,7 +1400,9 @@ impl ChaintracksStorageIngest for SqliteStorage {
     }
 
     async fn make_available(&self) -> WalletResult<()> {
-        let mut available = self.available.write().unwrap();
+        let mut available = self.available.write().map_err(|_| {
+            WalletError::Internal("chaintracks sqlite availability lock poisoned".to_string())
+        })?;
         *available = true;
         Ok(())
     }
@@ -1431,7 +1433,10 @@ impl ChaintracksStorage for SqliteStorage {
     }
 
     async fn is_available(&self) -> bool {
-        *self.available.read().unwrap()
+        *self
+            .available
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

@@ -459,6 +459,10 @@ mod sqlite_impl {
             wb.add_eq("outputId");
             binds.push(SqliteBindValue::Int64(*v));
         }
+        if let Some(ids) = &args.output_ids {
+            wb.add_in("outputId", ids.len());
+            binds.extend(ids.iter().copied().map(SqliteBindValue::Int64));
+        }
         if let Some(v) = &args.partial.is_deleted {
             wb.add_eq("isDeleted");
             binds.push(SqliteBindValue::Bool(*v));
@@ -489,6 +493,10 @@ mod sqlite_impl {
             wb.add_eq("outputTagId");
             binds.push(SqliteBindValue::Int64(*v));
         }
+        if let Some(ids) = &args.output_tag_ids {
+            wb.add_in("outputTagId", ids.len());
+            binds.extend(ids.iter().copied().map(SqliteBindValue::Int64));
+        }
         if let Some(v) = &args.partial.user_id {
             wb.add_eq("userId");
             binds.push(SqliteBindValue::Int64(*v));
@@ -496,6 +504,10 @@ mod sqlite_impl {
         if let Some(v) = &args.partial.tag {
             wb.add_eq("tag");
             binds.push(SqliteBindValue::String(v.clone()));
+        }
+        if let Some(tags) = &args.tags {
+            wb.add_in("tag", tags.len());
+            binds.extend(tags.iter().cloned().map(SqliteBindValue::String));
         }
         if let Some(v) = &args.partial.is_deleted {
             wb.add_eq("isDeleted");
@@ -676,7 +688,12 @@ mod sqlite_impl {
             "*".to_string()
         };
         let ordered_page = args.paged.as_ref().map_or_else(String::new, |paged| {
-            WhereBuilder::build_ordered_page(Dialect::Sqlite, &["outputId"], paged)
+            WhereBuilder::build_ordered_page_dir(
+                Dialect::Sqlite,
+                &["outputId"],
+                paged,
+                args.descending,
+            )
         });
         // Preserve the base per-transaction output order without adding it to counts.
         let batch_order = if args.paged.is_none() && args.transaction_ids.is_some() {
@@ -1022,6 +1039,10 @@ mod sqlite_impl {
         if let Some(v) = &args.partial.txid {
             wb.add_eq("txid");
             binds.push(SqliteBindValue::String(v.clone()));
+        }
+        if let Some(txids) = &args.txids {
+            wb.add_in("txid", txids.len());
+            binds.extend(txids.iter().cloned().map(SqliteBindValue::String));
         }
         if let Some((label_ids, query_mode_all)) = label_filter {
             let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());
@@ -2160,6 +2181,10 @@ macro_rules! impl_storage_reader_find {
                     w.add_eq("outputId");
                     binds.push(BindVal::Int64(*v));
                 }
+                if let Some(ids) = &args.output_ids {
+                    w.add_in("outputId", ids.len());
+                    binds.extend(ids.iter().copied().map(BindVal::Int64));
+                }
                 if let Some(v) = &args.partial.is_deleted {
                     w.add_eq("isDeleted");
                     binds.push(BindVal::Bool(*v));
@@ -2188,6 +2213,10 @@ macro_rules! impl_storage_reader_find {
                     w.add_eq("outputTagId");
                     binds.push(BindVal::Int64(*v));
                 }
+                if let Some(ids) = &args.output_tag_ids {
+                    w.add_in("outputTagId", ids.len());
+                    binds.extend(ids.iter().copied().map(BindVal::Int64));
+                }
                 if let Some(v) = &args.partial.user_id {
                     w.add_eq("userId");
                     binds.push(BindVal::Int64(*v));
@@ -2195,6 +2224,10 @@ macro_rules! impl_storage_reader_find {
                 if let Some(v) = &args.partial.tag {
                     w.add_eq("tag");
                     binds.push(BindVal::String(v.clone()));
+                }
+                if let Some(tags) = &args.tags {
+                    w.add_in("tag", tags.len());
+                    binds.extend(tags.iter().cloned().map(BindVal::String));
                 }
                 if let Some(v) = &args.partial.is_deleted {
                     w.add_eq("isDeleted");
@@ -2372,7 +2405,12 @@ macro_rules! impl_storage_reader_find {
                     "*".to_string()
                 };
                 let ordered_page = args.paged.as_ref().map_or_else(String::new, |paged| {
-                    WhereBuilder::build_ordered_page($dialect, &["outputId"], paged)
+                    WhereBuilder::build_ordered_page_dir(
+                        $dialect,
+                        &["outputId"],
+                        paged,
+                        args.descending,
+                    )
                 });
                 // Preserve the base per-transaction output order without adding it to counts.
                 let batch_order = if args.paged.is_none() && args.transaction_ids.is_some() {
@@ -2716,6 +2754,10 @@ macro_rules! impl_storage_reader_find {
                 if let Some(v) = &args.partial.txid {
                     w.add_eq("txid");
                     binds.push(BindVal::String(v.clone()));
+                }
+                if let Some(txids) = &args.txids {
+                    w.add_in("txid", txids.len());
+                    binds.extend(txids.iter().cloned().map(BindVal::String));
                 }
                 if let Some((label_ids, query_mode_all)) = label_filter {
                     let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());

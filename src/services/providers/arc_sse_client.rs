@@ -130,16 +130,14 @@ impl ArcSseClient {
         let mut backoff_secs: u64 = 1;
         let max_backoff_secs: u64 = 30;
 
-        let http_client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("[ArcSSE] Failed to build HTTP client: {e}");
-                return;
-            }
-        };
+        let http_client =
+            match crate::utility::http::build_hardened_http_client(Duration::from_secs(10), None) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!("[ArcSSE] Failed to build hardened HTTP client: {e}");
+                    return;
+                }
+            };
 
         loop {
             if self.cancel_token.is_cancelled() {

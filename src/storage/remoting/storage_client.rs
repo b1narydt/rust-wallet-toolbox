@@ -182,11 +182,21 @@ fn extract_wallet_error(val: &Value) -> Option<WalletError> {
     None
 }
 
+/// Maximum JSON-RPC response body accepted from a remote storage server (32 MiB).
+pub const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn parse_rpc_response(
     status: u16,
     body: &[u8],
     expected_id: u64,
 ) -> WalletResult<Option<Value>> {
+    if body.len() > MAX_RPC_RESPONSE_BYTES {
+        return Err(WalletError::Internal(format!(
+            "remote storage RPC response exceeded maximum size of {MAX_RPC_RESPONSE_BYTES} bytes ({} bytes)",
+            body.len()
+        )));
+    }
+
     if status >= 400 {
         if let Ok(json) = serde_json::from_slice::<Value>(body) {
             if let Some(error_val) = json.get("error").filter(|v| !v.is_null()) {
@@ -214,12 +224,15 @@ pub fn parse_rpc_response(
         return Err(wallet_error_from_object(err_obj));
     }
 
-    if let Some(id_val) = json.get("id").filter(|v| !v.is_null()) {
-        if id_val.as_u64() != Some(expected_id) {
-            return Err(WalletError::Internal(format!(
-                "JSON-RPC response id mismatch: expected {expected_id}, got {id_val}"
-            )));
-        }
+    let id_val = json.get("id").ok_or_else(|| {
+        WalletError::Internal(format!(
+            "JSON-RPC response missing required 'id' field (expected {expected_id})"
+        ))
+    })?;
+    if id_val.as_u64() != Some(expected_id) {
+        return Err(WalletError::Internal(format!(
+            "JSON-RPC response id mismatch: expected {expected_id}, got {id_val}"
+        )));
     }
 
     Ok(json.get("result").cloned())
@@ -289,10 +302,10 @@ pub struct UpdateProvenTxReqWithNewProvenTxResult {
 /// `is_available` is a cheap sync check (reads an `AtomicBool`).
 /// `get_settings` returns the cached value or errors if not yet fetched.
 pub struct StorageClient<W: WalletInterface + Clone + Send + Sync + 'static> {
-    /// BRC-31 authenticated HTTP client. Held behind tokio::sync::Mutex so
-    /// `fetch(&mut self)` can be called from async contexts without deadlocking
-    /// the Tokio executor (std::sync::Mutex must not be held across .await points).
-    auth_fetch: Mutex<AuthFetch<W>>,
+    /// BRC-31 authenticated HTTP client. `AuthFetch::fetch` takes `&self` and
+    /// manages its own internal synchronization, so callers can issue concurrent
+    /// RPC requests without holding a lock across network `.await` points.
+    auth_fetch: AuthFetch<W>,
     /// URL of the remote storage server RPC endpoint.
     endpoint_url: String,
     /// Client transport and validation options.
@@ -312,9 +325,10 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     /// Note: Endpoint HTTPS validation is enforced on every RPC call even if
     /// constructed via `new`; prefer [`Self::try_new`] or
     /// [`Self::try_new_with_options`] to validate the URL eagerly at construction.
+    #[must_use]
     pub fn new(wallet: W, endpoint_url: impl Into<String>) -> Self {
         StorageClient {
-            auth_fetch: Mutex::new(AuthFetch::new(wallet)),
+            auth_fetch: AuthFetch::new(wallet),
             endpoint_url: endpoint_url.into(),
             options: StorageClientOptions::default(),
             next_id: AtomicU64::new(1),
@@ -339,7 +353,7 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let raw = endpoint_url.into();
         let normalized = normalize_storage_endpoint_url(&raw)?;
         Ok(StorageClient {
-            auth_fetch: Mutex::new(AuthFetch::new(wallet)),
+            auth_fetch: AuthFetch::new(wallet),
             endpoint_url: normalized,
             options,
             next_id: AtomicU64::new(1),
@@ -349,6 +363,7 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     }
 
     /// Attach custom [`StorageClientOptions`] to an existing `StorageClient`.
+    #[must_use]
     pub fn with_options(mut self, options: StorageClientOptions) -> Self {
         self.options = options;
         self
@@ -372,20 +387,19 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         headers.insert("content-type".to_string(), "application/json".to_string());
 
         let timeout = self.options.request_timeout;
-        let response = tokio::time::timeout(timeout, async {
-            let fetch = self.auth_fetch.lock().await;
-            fetch
-                .fetch(&url, "POST", Some(body_bytes), Some(headers))
-                .await
-                .map_err(|e| WalletError::Internal(format!("auth fetch: {e}")))
-        })
+        let response = tokio::time::timeout(
+            timeout,
+            self.auth_fetch
+                .fetch(&url, "POST", Some(body_bytes), Some(headers)),
+        )
         .await
         .map_err(|_| {
             WalletError::Internal(format!(
                 "RPC call '{method}' to '{url}' timed out after {}ms",
                 timeout.as_millis()
             ))
-        })??;
+        })?
+        .map_err(|e| WalletError::Internal(format!("auth fetch: {e}")))?;
 
         parse_rpc_response(response.status, &response.body, id)
     }

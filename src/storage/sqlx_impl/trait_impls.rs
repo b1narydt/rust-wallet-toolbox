@@ -7,11 +7,9 @@
 #[cfg(feature = "sqlite")]
 mod sqlite_impl {
     use std::collections::HashSet;
-    use std::io::Cursor;
     use std::sync::atomic::Ordering;
 
     use async_trait::async_trait;
-    use bsv::transaction::beef::Beef;
     use sqlx::Sqlite;
 
     use crate::error::{WalletError, WalletResult};
@@ -814,8 +812,9 @@ mod sqlite_impl {
                 .await?;
                 for output in spendable_outputs {
                     let Some(txid) = output.txid else { continue };
-                    let Some(bytes) = crate::storage::beef::get_valid_beef_for_storage_reader(
+                    let Some(beef) = crate::storage::beef::get_beef_for_storage_reader_for_user(
                         self,
+                        output.user_id,
                         &txid,
                         crate::storage::beef::TrustSelf::No,
                         &HashSet::new(),
@@ -824,11 +823,6 @@ mod sqlite_impl {
                     else {
                         continue;
                     };
-                    let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
-                        WalletError::Internal(format!(
-                            "purge_data: failed to parse proof BEEF for {txid}: {e}"
-                        ))
-                    })?;
                     proof_txids.extend(beef.txs.into_iter().map(|tx| tx.txid));
                 }
 
@@ -1835,9 +1829,6 @@ macro_rules! impl_storage_rw_and_provider {
                     _trx: Option<&TrxToken>,
                 ) -> WalletResult<String> {
                     use std::collections::HashSet;
-                    use std::io::Cursor;
-
-                    use bsv::transaction::beef::Beef;
 
                     use crate::storage::sqlx_impl::dialect::placeholder;
 
@@ -2005,8 +1996,9 @@ macro_rules! impl_storage_rw_and_provider {
                         .await?;
                         for output in spendable_outputs {
                             let Some(txid) = output.txid else { continue };
-                            let Some(bytes) = crate::storage::beef::get_valid_beef_for_storage_reader(
+                            let Some(beef) = crate::storage::beef::get_beef_for_storage_reader_for_user(
                                 self,
+                                output.user_id,
                                 &txid,
                                 crate::storage::beef::TrustSelf::No,
                                 &HashSet::new(),
@@ -2015,11 +2007,6 @@ macro_rules! impl_storage_rw_and_provider {
                             else {
                                 continue;
                             };
-                            let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
-                                WalletError::Internal(format!(
-                                    "purge_data: failed to parse proof BEEF for {txid}: {e}"
-                                ))
-                            })?;
                             proof_txids.extend(beef.txs.into_iter().map(|tx| tx.txid));
                         }
 

@@ -284,11 +284,13 @@ impl WalletAuthenticationManager {
             let snapshot: StateSnapshot = serde_json::from_slice(&snapshot_bytes)?;
             let key = snapshot
                 .presentation_key
-                .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+                .as_ref()
+                .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                .cloned();
             // Never enter `Authenticated` when `inner` is `None`.
-            let safe_state = match snapshot.auth_state {
+            let safe_state = match &snapshot.auth_state {
                 AuthState::Authenticated => AuthState::Unauthenticated,
-                other => other,
+                other => other.clone(),
             };
             (safe_state, key)
         } else {
@@ -499,16 +501,24 @@ impl WalletAuthenticationManager {
                 }
             }
         } else {
+            use subtle::ConstantTimeEq;
             let cached = self.current_ump_token.lock().await;
             cached
                 .as_ref()
-                .filter(|t| t.presentation_hash == presentation_hash.as_slice())
+                .filter(|t| bool::from(t.presentation_hash.ct_eq(presentation_hash.as_slice())))
                 .cloned()
         };
 
-        let (token, is_new_user) = match existing_token {
+        // Run CPU/memory-heavy Argon2id ONCE on a blocking worker thread and
+        // zeroize all intermediate secret buffers on drop.
+        let pres_key_owned = zeroize::Zeroizing::new(presentation_key_bytes);
+        let password_owned = zeroize::Zeroizing::new(password.as_bytes().to_vec());
+        let new_user_kdf = self.new_user_kdf.clone();
+
+        let (token, is_new_user, root_key, root_privileged_key) = match existing_token {
             Some(tok) => {
-                if tok.presentation_hash != presentation_hash.as_slice() {
+                use subtle::ConstantTimeEq;
+                if !bool::from(tok.presentation_hash.ct_eq(presentation_hash.as_slice())) {
                     return Err(self
                         .fail_auth(
                             "Looked-up UMP token presentation_hash does not match presentation key"
@@ -516,51 +526,80 @@ impl WalletAuthenticationManager {
                         )
                         .await);
                 }
-                (tok, false)
+                let derive_res = tokio::task::spawn_blocking(move || {
+                    let password_key = zeroize::Zeroizing::new(cwi_logic::derive_password_key(
+                        &tok.password_salt,
+                        &password_owned,
+                        tok.password_kdf.as_ref(),
+                    )?);
+                    let root_key = zeroize::Zeroizing::new(
+                        cwi_logic::derive_root_primary_key_with_password_key(
+                            &tok,
+                            &pres_key_owned,
+                            &password_key,
+                        )?,
+                    );
+                    let root_priv_key = zeroize::Zeroizing::new(
+                        cwi_logic::derive_root_privileged_key_with_password_key(
+                            &tok,
+                            &root_key,
+                            &password_key,
+                        )?,
+                    );
+                    Ok::<_, WalletError>((tok, root_key, root_priv_key))
+                })
+                .await
+                .map_err(|e| WalletError::Internal(format!("Auth KDF worker join error: {e}")));
+
+                let (tok, rk, rpk) = match derive_res {
+                    Ok(Ok(tuple)) => tuple,
+                    Ok(Err(e)) => {
+                        return Err(self
+                            .fail_auth(format!("Failed to derive root keys during auth: {e}"))
+                            .await);
+                    }
+                    Err(e) => return Err(self.fail_auth(e.to_string()).await),
+                };
+                (tok, false, rk, rpk)
             }
             None => {
-                let minted = match ump_token::build_new_user_ump_token(
-                    &presentation_key_bytes,
-                    password.as_bytes(),
-                    &self.new_user_kdf,
-                ) {
-                    Ok(t) => t,
-                    Err(e) => {
+                let mint_res = tokio::task::spawn_blocking(move || {
+                    let (minted, password_key) = ump_token::build_new_user_ump_token_with_key(
+                        &pres_key_owned,
+                        &password_owned,
+                        &new_user_kdf,
+                    )?;
+                    let root_key = zeroize::Zeroizing::new(
+                        cwi_logic::derive_root_primary_key_with_password_key(
+                            &minted,
+                            &pres_key_owned,
+                            &password_key,
+                        )?,
+                    );
+                    let root_priv_key = zeroize::Zeroizing::new(
+                        cwi_logic::derive_root_privileged_key_with_password_key(
+                            &minted,
+                            &root_key,
+                            &password_key,
+                        )?,
+                    );
+                    Ok::<_, WalletError>((minted, root_key, root_priv_key))
+                })
+                .await
+                .map_err(|e| WalletError::Internal(format!("Auth KDF worker join error: {e}")));
+
+                let (minted, rk, rpk) = match mint_res {
+                    Ok(Ok(tuple)) => tuple,
+                    Ok(Err(e)) => {
                         return Err(self
                             .fail_auth(format!("Failed to mint UMP token during auth: {e}"))
                             .await);
                     }
+                    Err(e) => return Err(self.fail_auth(e.to_string()).await),
                 };
-                (minted, true)
+                (minted, true, rk, rpk)
             }
         };
-
-        // Recover root primary key & root privileged key via the exact same UMP
-        // decrypt path for both existing and new users.
-        let root_key = match cwi_logic::derive_root_primary_key(
-            &token,
-            &presentation_key_bytes,
-            password.as_bytes(),
-        ) {
-            Ok(k) => k,
-            Err(e) => {
-                return Err(self
-                    .fail_auth(format!("Failed to derive root key during auth: {e}"))
-                    .await);
-            }
-        };
-
-        let root_privileged_key =
-            match cwi_logic::derive_root_privileged_key(&token, &root_key, password.as_bytes()) {
-                Ok(k) => k,
-                Err(e) => {
-                    return Err(self
-                        .fail_auth(format!(
-                            "Failed to derive root privileged key during auth: {e}"
-                        ))
-                        .await);
-                }
-            };
 
         // Wire a real LocalPrivilegedKeyManager backed by root_privileged_key.
         let priv_key_manager: Arc<dyn PrivilegedKeyManager> =
@@ -568,9 +607,12 @@ impl WalletAuthenticationManager {
                 Ok(m) => Arc::new(m),
                 Err(e) => return Err(self.fail_auth(e.to_string()).await),
             };
+        drop(root_privileged_key);
 
-        // Construct inner wallet
-        let wallet = match (self.wallet_builder)(root_key, priv_key_manager).await {
+        // Construct inner wallet (transfer owned Vec<u8> while ensuring our copy is zeroized).
+        let root_key_vec = root_key.to_vec();
+        drop(root_key);
+        let wallet = match (self.wallet_builder)(root_key_vec, priv_key_manager).await {
             Ok(w) => w,
             Err(e) => return Err(self.fail_auth(e.to_string()).await),
         };
@@ -608,15 +650,17 @@ impl WalletAuthenticationManager {
         Ok(())
     }
 
-    /// Serialize current state to a JSON byte vector for persistence.
+    /// Serialize current non-secret state metadata to a JSON byte vector.
     ///
-    /// The returned bytes can be passed to `new()` as `state_snapshot` to
-    /// restore non-secret metadata across process restarts.
+    /// # Security
+    ///
+    /// `presentation_key` is intentionally omitted (`None`) because it is one of
+    /// the two cryptographic factors required to decrypt the user's UMP root key
+    /// and MUST NOT be persisted in plaintext metadata snapshots.
     pub async fn get_state_snapshot(&self) -> Result<Vec<u8>, WalletError> {
         let state = self.state.lock().await.clone();
-        let pk = self.presentation_key.lock().await.clone();
         let snapshot = StateSnapshot {
-            presentation_key: pk,
+            presentation_key: None,
             auth_state: state,
             profile: None,
             is_new_user: None,

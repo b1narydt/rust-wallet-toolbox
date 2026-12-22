@@ -463,6 +463,12 @@ impl Wallet {
         let base = args.expect("checked is_some above");
         let explicit_limit = base.limit;
         let mut offset = base.offset.unwrap_or(0);
+        if offset == i64::MIN {
+            return Err(WalletError::InvalidParameter {
+                parameter: "offset".to_string(),
+                must_be: "greater than i64::MIN".to_string(),
+            });
+        }
         let mut utxos: Vec<UtxoInfo> = Vec::new();
         let mut total: u64 = 0;
 
@@ -496,12 +502,21 @@ impl Wallet {
                 });
             }
 
-            if page_len < page_limit as usize
-                || (offset as usize + page_len) >= page.total_outputs as usize
-            {
+            let consumed = if offset < 0 {
+                // Negative offset starts at index (-offset - 1) from the end.
+                (offset.unsigned_abs().saturating_sub(1) as usize).saturating_add(page_len)
+            } else {
+                (offset as usize).saturating_add(page_len)
+            };
+
+            if page_len < page_limit as usize || consumed >= page.total_outputs as usize {
                 break;
             }
-            offset = offset.saturating_add(page_len as i64);
+            offset = if offset < 0 {
+                offset.saturating_sub(page_len as i64)
+            } else {
+                offset.saturating_add(page_len as i64)
+            };
         }
 
         Ok(WalletBalance { total, utxos })
@@ -840,24 +855,19 @@ async fn provider_symmetric_key(
     key_id: &str,
     counterparty: &Counterparty,
 ) -> Result<SymmetricKey, SdkWalletError> {
-    let key_bytes = provider
-        .derive_symmetric_key(protocol, key_id, counterparty)
-        .await
-        .map_err(to_sdk_error)?;
-    SymmetricKey::from_bytes(&key_bytes)
+    let key_bytes = zeroize::Zeroizing::new(
+        provider
+            .derive_symmetric_key(protocol, key_id, counterparty)
+            .await
+            .map_err(to_sdk_error)?,
+    );
+    SymmetricKey::from_bytes(&*key_bytes)
         .map_err(|e| SdkWalletError::Internal(format!("invalid provider symmetric key: {e}")))
 }
 
 /// Constant-time byte comparison for HMAC verification.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    subtle::ConstantTimeEq::ct_eq(a, b).into()
 }
 
 /// The NotImplemented error for key-linkage revelation under delegation: the
@@ -880,12 +890,12 @@ fn to_sdk_error(e: WalletError) -> SdkWalletError {
                 .unwrap_or_else(|_| e.to_string());
             SdkWalletError::InsufficientFunds(payload)
         }
-        WalletError::ReviewActions { .. } => {
+        WalletError::ReviewActions(_) => {
             let payload = serde_json::to_string(&e.to_wallet_error_object())
                 .unwrap_or_else(|_| e.to_string());
             SdkWalletError::ReviewActions(payload)
         }
-        WalletError::InvalidMerkleRoot { .. } => SdkWalletError::Protocol {
+        WalletError::InvalidMerkleRoot(_) => SdkWalletError::Protocol {
             code: 8,
             message: e.to_string(),
         },
@@ -1746,14 +1756,14 @@ impl WalletInterface for Wallet {
         // Check specOp throw review actions label
         for label in args.labels.as_deref().unwrap_or(&[]) {
             if crate::wallet::types::is_spec_op_throw_label(label) {
-                let err = WalletError::ReviewActions {
+                let err = WalletError::ReviewActions(Box::new(crate::error::ReviewActionsError {
                     message: "internalizeAction specOp throw review actions".to_string(),
                     review_action_results: vec![],
                     send_with_results: vec![],
                     txid: None,
                     tx: None,
                     no_send_change: vec![],
-                };
+                }));
                 return Err(to_sdk_error(err));
             }
         }
@@ -1889,32 +1899,38 @@ impl WalletInterface for Wallet {
                 let beef_trust_self = crate::storage::beef::TrustSelf::No;
                 let known_txids: HashSet<String> = HashSet::new();
                 let storage_provider = self.storage.get_active().await.map_err(to_sdk_error)?;
-
-                // Build a single merged BEEF from all txids through the SDK's
-                // merge semantics (TS listOutputs merges per-txid BEEFs with
-                // Beef.mergeBeef): merge_beef dedups bumps by (height, root)
-                // and re-derives bump indices — the previous hand-rolled
-                // bump-offset concat kept duplicate bumps, and its linear
-                // txid dedup could keep a tx pointing at the wrong copy.
-                let mut merged_beef = Beef::new(BEEF_V2);
-                for txid in &unique_txids {
-                    let beef_bytes_opt = crate::storage::beef::get_valid_beef_for_txid(
-                        storage_provider.as_ref(),
-                        txid,
-                        beef_trust_self,
-                        &known_txids,
-                    )
+                let identity_hex = self.identity_key.to_der_hex();
+                let user = storage_provider
+                    .find_user_by_identity_key(&identity_hex)
                     .await
                     .map_err(to_sdk_error)?;
 
-                    if let Some(beef_bytes) = beef_bytes_opt {
-                        merged_beef
-                            .merge_beef_from_binary(&beef_bytes)
-                            .map_err(|e| {
-                                to_sdk_error(crate::error::WalletError::Internal(format!(
-                                    "Failed to merge BEEF for {txid}: {e}"
-                                )))
-                            })?;
+                // Build a single merged BEEF from all txids through the SDK's
+                // merge semantics (TS listOutputs merges per-txid BEEFs with
+                // Beef.mergeBeef), strictly scoped to this wallet's user_id.
+                let mut merged_beef = Beef::new(BEEF_V2);
+                if let Some(user) = user {
+                    for txid in &unique_txids {
+                        let beef_bytes_opt =
+                            crate::storage::beef::get_valid_beef_for_txid_for_user(
+                                storage_provider.as_ref(),
+                                user.user_id,
+                                txid,
+                                beef_trust_self,
+                                &known_txids,
+                            )
+                            .await
+                            .map_err(to_sdk_error)?;
+
+                        if let Some(beef_bytes) = beef_bytes_opt {
+                            merged_beef
+                                .merge_beef_from_binary(&beef_bytes)
+                                .map_err(|e| {
+                                    to_sdk_error(crate::error::WalletError::Internal(format!(
+                                        "Failed to merge BEEF for {txid}: {e}"
+                                    )))
+                                })?;
+                        }
                     }
                 }
 

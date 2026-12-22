@@ -736,7 +736,7 @@ mod sqlite_impl {
             }
             if let Some(v) = &update.lock_time {
                 sets.push("lockTime = ?");
-                binds.push(BindVal::Int32(*v));
+                binds.push(BindVal::Int64(*v));
             }
             if let Some(v) = &update.satoshis {
                 sets.push("satoshis = ?");
@@ -1818,7 +1818,7 @@ macro_rules! impl_update_methods {
                     if let Some(v) = &update.lock_time {
                         idx += 1;
                         sets.push(format!("{} = {}", qc("lockTime"), ph(idx)));
-                        binds.push(BindVal::Int32(*v));
+                        binds.push(BindVal::Int64(*v));
                     }
                     if let Some(v) = &update.satoshis {
                         idx += 1;

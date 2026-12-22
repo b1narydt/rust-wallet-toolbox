@@ -956,11 +956,16 @@ impl ChaintracksManagement for Chaintracks {
     }
 
     async fn validate(&self) -> WalletResult<bool> {
-        // Validate hash linkage, block-hash integrity, PoW (when enabled), and
-        // height continuity across BOTH bulk and live ranges.
-        let storage = self.storage.read().await;
-        let bulk_ranges = storage.get_available_height_ranges().await?;
-        let live_range = storage.find_live_height_range().await?;
+        /// Number of 80-byte headers fetched per storage batch during validation.
+        const VALIDATE_BATCH_SIZE: u32 = 5_000;
+
+        // Fetch height bounds under a brief read lock, then release before batch scanning.
+        let (bulk_ranges, live_range) = {
+            let storage = self.storage.read().await;
+            let bulk_ranges = storage.get_available_height_ranges().await?;
+            let live_range = storage.find_live_height_range().await?;
+            (bulk_ranges, live_range)
+        };
 
         let mut min_height: Option<u32> = None;
         let mut max_height: Option<u32> = None;
@@ -978,40 +983,66 @@ impl ChaintracksManagement for Chaintracks {
             _ => return Ok(true),
         };
 
+        // Validate hash linkage, PoW (when enabled), and height continuity across
+        // BOTH bulk and live ranges in batches so writers are not starved.
         let mut prev_hash: Option<String> = None;
-        for height in low..=high {
-            let header = match storage.find_header_for_height(height).await? {
-                Some(h) => h,
-                None => {
-                    tracing::warn!(
-                        height = height,
-                        "Chain validation failed: missing height gap"
-                    );
-                    return Ok(false);
-                }
+        let mut cursor = u64::from(low);
+        let end = u64::from(high);
+
+        while cursor <= end {
+            let batch_count = (end - cursor + 1).min(u64::from(VALIDATE_BATCH_SIZE)) as u32;
+            let batch_start = cursor as u32;
+
+            let raw_bytes = {
+                let storage = self.storage.read().await;
+                storage.get_headers_bytes(batch_start, batch_count).await?
             };
 
-            if self.options.validate_pow && !validate_block_header_pow(&header) {
+            let expected_len = (batch_count as usize) * 80;
+            if raw_bytes.len() != expected_len {
                 tracing::warn!(
-                    height = height,
-                    hash = %header.hash,
-                    "Chain validation failed: invalid PoW or block hash mismatch"
+                    batch_start = batch_start,
+                    batch_count = batch_count,
+                    actual_bytes = raw_bytes.len(),
+                    expected_bytes = expected_len,
+                    "Chain validation failed: missing height gap"
                 );
                 return Ok(false);
             }
 
-            if let Some(expected_prev) = &prev_hash {
-                if header.previous_hash != *expected_prev {
+            for (offset, chunk) in raw_bytes.chunks_exact(80).enumerate() {
+                let height = batch_start + offset as u32;
+                let raw_arr: &[u8; 80] = chunk.try_into().expect("chunks_exact(80)");
+                let base = BaseBlockHeader::from_bytes(raw_arr);
+                let hash = compute_block_hash(raw_arr);
+
+                if self.options.validate_pow && !validate_header_pow(&base) {
                     tracing::warn!(
                         height = height,
-                        expected = %expected_prev,
-                        actual = %header.previous_hash,
-                        "Chain validation failed: previous hash mismatch"
+                        hash = %hash,
+                        "Chain validation failed: invalid PoW"
                     );
                     return Ok(false);
                 }
+
+                if let Some(expected_prev) = &prev_hash {
+                    if base.previous_hash != *expected_prev {
+                        tracing::warn!(
+                            height = height,
+                            expected = %expected_prev,
+                            actual = %base.previous_hash,
+                            "Chain validation failed: previous hash mismatch"
+                        );
+                        return Ok(false);
+                    }
+                }
+                prev_hash = Some(hash);
             }
-            prev_hash = Some(header.hash.clone());
+
+            cursor += u64::from(batch_count);
+            if cursor <= end {
+                tokio::task::yield_now().await;
+            }
         }
 
         Ok(true)

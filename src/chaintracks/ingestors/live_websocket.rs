@@ -146,8 +146,25 @@ pub struct LiveWebSocketIngestor {
     /// Error count for monitoring
     error_count: Arc<RwLock<Vec<(i32, String)>>>,
 
-    /// Stop signal sender
-    stop_signal: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// Cancellation token interrupting reconnect sleeps and active socket reads
+    cancel: Arc<Mutex<tokio_util::sync::CancellationToken>>,
+
+    /// Tracked background listener task handle for clean shutdown
+    task_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Drop for LiveWebSocketIngestor {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Ok(token) = self.cancel.try_lock() {
+            token.cancel();
+        }
+        if let Ok(mut guard) = self.task_handle.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl LiveWebSocketIngestor {
@@ -156,6 +173,7 @@ impl LiveWebSocketIngestor {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.http_timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&options.user_agent);
 
         if let Some(ref key) = options.api_key {
@@ -185,7 +203,8 @@ impl LiveWebSocketIngestor {
             running: Arc::new(AtomicBool::new(false)),
             sender,
             error_count: Arc::new(RwLock::new(Vec::new())),
-            stop_signal: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(Mutex::new(tokio_util::sync::CancellationToken::new())),
+            task_handle: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -261,10 +280,11 @@ impl LiveWebSocketIngestor {
             previousblockhash: Option<String>,
         }
 
-        let woc: WocHeaderResp = response
-            .json()
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let woc: WocHeaderResp = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await?;
         let bits = u32::from_str_radix(&woc.bits, 16).unwrap_or(0);
 
         Ok(Some(BlockHeader {
@@ -280,13 +300,24 @@ impl LiveWebSocketIngestor {
     }
 
     /// Run the WebSocket listener loop with infinite capped exponential backoff.
-    async fn websocket_loop(self: Arc<Self>, live_headers: Arc<RwLock<Vec<BlockHeader>>>) {
+    async fn websocket_loop(
+        self: Arc<Self>,
+        live_headers: Arc<RwLock<Vec<BlockHeader>>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
         info!("Starting WebSocket listener for {:?}", self.options.chain);
 
         let mut reconnect_attempts: u32 = 0;
 
-        while self.running.load(Ordering::SeqCst) {
-            match self.connect_and_listen(&live_headers).await {
+        while self.running.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => {
+                    info!("WebSocket listener cancelled");
+                    break;
+                }
+                res = self.connect_and_listen(&live_headers) => res,
+            };
+            match outcome {
                 Ok((true, _)) => {
                     // Normal shutdown requested
                     info!("WebSocket listener stopped normally");
@@ -302,7 +333,10 @@ impl LiveWebSocketIngestor {
                         "WebSocket connection lost, reconnecting in {}ms (attempt {})",
                         delay_ms, reconnect_attempts
                     );
-                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)) => {}
+                    }
                 }
                 Err(e) => {
                     reconnect_attempts = reconnect_attempts.saturating_add(1);
@@ -311,7 +345,10 @@ impl LiveWebSocketIngestor {
                         "WebSocket error: {}, reconnecting in {}ms (attempt {})",
                         e, delay_ms, reconnect_attempts
                     );
-                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)) => {}
+                    }
                 }
             }
         }
@@ -574,12 +611,19 @@ impl LiveIngestor for LiveWebSocketIngestor {
             return Ok(());
         }
 
+        // Fresh cancellation token for this session
+        let cancel = tokio_util::sync::CancellationToken::new();
+        {
+            let mut guard = self.cancel.lock().await;
+            *guard = cancel.clone();
+        }
         self.running.store(true, Ordering::SeqCst);
 
         // Wrap headers in Arc for the WebSocket loop
         let headers_arc = Arc::new(RwLock::new(live_headers.clone()));
 
-        // Clone self into Arc for the spawned task
+        // Clone self into Arc for the spawned task (with a fresh empty task_handle
+        // so the spawned task never owns or drops its own JoinHandle).
         let self_arc = Arc::new(LiveWebSocketIngestor {
             options: self.options.clone(),
             http_client: self.http_client.clone(),
@@ -587,15 +631,19 @@ impl LiveIngestor for LiveWebSocketIngestor {
             running: self.running.clone(),
             sender: self.sender.clone(),
             error_count: self.error_count.clone(),
-            stop_signal: self.stop_signal.clone(),
+            cancel: self.cancel.clone(),
+            task_handle: Arc::new(Mutex::new(None)),
         });
 
         let headers_clone = headers_arc.clone();
 
-        // Spawn the WebSocket loop
-        tokio::spawn(async move {
-            self_arc.websocket_loop(headers_clone).await;
+        // Spawn and track the WebSocket loop
+        let handle = tokio::spawn(async move {
+            self_arc.websocket_loop(headers_clone, cancel).await;
         });
+        if let Some(prev) = self.task_handle.lock().await.replace(handle) {
+            prev.abort();
+        }
 
         // Wait for initial connection
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -611,6 +659,21 @@ impl LiveIngestor for LiveWebSocketIngestor {
     async fn stop_listening(&self) -> WalletResult<()> {
         info!("Stopping WebSocket ingestor");
         self.running.store(false, Ordering::SeqCst);
+        {
+            let token = self.cancel.lock().await;
+            token.cancel();
+        }
+        let handle = self.task_handle.lock().await.take();
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                warn!("WebSocket ingestor task did not exit within 2s; aborting");
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
         Ok(())
     }
 
@@ -620,10 +683,7 @@ impl LiveIngestor for LiveWebSocketIngestor {
     }
 
     async fn shutdown(&self) -> WalletResult<()> {
-        self.stop_listening().await?;
-        // Give the WebSocket loop time to close gracefully
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        Ok(())
+        self.stop_listening().await
     }
 }
 

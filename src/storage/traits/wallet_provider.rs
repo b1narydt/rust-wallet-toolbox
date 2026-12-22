@@ -839,12 +839,15 @@ impl<T: StorageProvider> WalletStorageProvider for T {
         args: &ListOutputsArgs,
     ) -> WalletResult<ListOutputsResult> {
         let scope = resolve_user_scope(self, auth).await?;
-        // Use list_outputs_rw so that specOp basket names (e.g. wallet balance) are handled.
-        crate::storage::methods::list_outputs::list_outputs_rw(
+        let services = self.get_services().await.ok();
+        // Use list_outputs_rw_with_services so specOp basket names (balance, invalidChange,
+        // setChangeParams) and BEEF assembly have full storage + services access.
+        crate::storage::methods::list_outputs::list_outputs_rw_with_services(
             self as &dyn StorageReaderWriter,
             &auth.identity_key,
             scope.user_id(),
             args,
+            services.as_deref(),
             None,
         )
         .await

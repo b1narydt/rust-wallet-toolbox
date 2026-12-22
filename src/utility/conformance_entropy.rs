@@ -16,57 +16,72 @@
 //! The seed is process-global and the stream is consumed in call order, so a
 //! seeded section must run one wallet operation at a time.
 
-use std::sync::Mutex;
+#[cfg(any(test, feature = "conformance-testing"))]
+mod override_impl {
+    use std::sync::Mutex;
 
-use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha256};
 
-struct SeededStream {
-    seed_hash: [u8; 32],
-    counter: u64,
-}
+    struct SeededStream {
+        seed_hash: [u8; 32],
+        counter: u64,
+    }
 
-static OVERRIDE: Mutex<Option<SeededStream>> = Mutex::new(None);
+    static OVERRIDE: Mutex<Option<SeededStream>> = Mutex::new(None);
 
-/// Begin drawing deterministic entropy derived from `seed`.
-///
-/// Conformance recording/replay only. Never set this in production: it makes
-/// key-derivation prefixes predictable.
-pub fn set_conformance_entropy(seed: &str) {
-    let mut guard = OVERRIDE.lock().expect("entropy lock");
-    *guard = Some(SeededStream {
-        seed_hash: Sha256::digest(seed.as_bytes()).into(),
-        counter: 0,
-    });
-}
+    /// Begin drawing deterministic entropy derived from `seed`.
+    ///
+    /// Conformance recording/replay only. Compiled only under `#[cfg(test)]` or
+    /// the opt-in `conformance-testing` feature. Never enable in production: it
+    /// makes key-derivation prefixes predictable.
+    pub fn set_conformance_entropy(seed: &str) {
+        let mut guard = OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(SeededStream {
+            seed_hash: Sha256::digest(seed.as_bytes()).into(),
+            counter: 0,
+        });
+    }
 
-/// Return to real (thread RNG) entropy.
-pub fn clear_conformance_entropy() {
-    let mut guard = OVERRIDE.lock().expect("entropy lock");
-    *guard = None;
-}
+    /// Return to real (thread RNG) entropy.
+    pub fn clear_conformance_entropy() {
+        let mut guard = OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
 
-/// Fill `buf` from the seeded stream if one is set, else from the thread RNG.
-pub fn fill_random(buf: &mut [u8]) {
-    let mut guard = OVERRIDE.lock().expect("entropy lock");
-    match guard.as_mut() {
-        Some(stream) => {
-            let mut filled = 0;
-            while filled < buf.len() {
-                let mut hasher = Sha256::new();
-                hasher.update(stream.seed_hash);
-                hasher.update(stream.counter.to_be_bytes());
-                stream.counter += 1;
-                let block = hasher.finalize();
-                let n = (buf.len() - filled).min(block.len());
-                buf[filled..filled + n].copy_from_slice(&block[..n]);
-                filled += n;
+    /// Fill `buf` from the seeded stream if one is set, else from the thread RNG.
+    pub fn fill_random(buf: &mut [u8]) {
+        let mut guard = OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(stream) => {
+                let mut filled = 0;
+                while filled < buf.len() {
+                    let mut hasher = Sha256::new();
+                    hasher.update(stream.seed_hash);
+                    hasher.update(stream.counter.to_be_bytes());
+                    stream.counter += 1;
+                    let block = hasher.finalize();
+                    let n = (buf.len() - filled).min(block.len());
+                    buf[filled..filled + n].copy_from_slice(&block[..n]);
+                    filled += n;
+                }
+            }
+            None => {
+                use rand::RngCore;
+                rand::thread_rng().fill_bytes(buf);
             }
         }
-        None => {
-            use rand::RngCore;
-            rand::thread_rng().fill_bytes(buf);
-        }
     }
+}
+
+#[cfg(any(test, feature = "conformance-testing"))]
+pub use override_impl::{clear_conformance_entropy, fill_random, set_conformance_entropy};
+
+/// Fill `buf` with cryptographically secure random bytes from the thread-local
+/// CSPRNG with zero global locks.
+#[cfg(not(any(test, feature = "conformance-testing")))]
+pub fn fill_random(buf: &mut [u8]) {
+    use rand::RngCore;
+    rand::thread_rng().fill_bytes(buf);
 }
 
 #[cfg(test)]

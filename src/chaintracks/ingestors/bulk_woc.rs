@@ -98,6 +98,7 @@ impl BulkWocIngestor {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&options.user_agent);
 
         if let Some(ref key) = options.api_key {
@@ -177,10 +178,12 @@ impl BulkWocIngestor {
             )));
         }
 
-        let info: WocChainInfo = response
-            .json()
-            .await
-            .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
+        let info: WocChainInfo = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
 
         // Update cache
         {
@@ -226,10 +229,12 @@ impl BulkWocIngestor {
             )));
         }
 
-        let woc_header: WocHeaderResponse = response
-            .json()
-            .await
-            .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
+        let woc_header: WocHeaderResponse = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
         Ok(Some(self.convert_woc_header(&woc_header)))
     }
 
@@ -252,10 +257,12 @@ impl BulkWocIngestor {
             )));
         }
 
-        let woc_headers: Vec<WocHeaderResponse> = response
-            .json()
-            .await
-            .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
+        let woc_headers: Vec<WocHeaderResponse> = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
         let headers = woc_headers
             .iter()
             .map(|h| self.convert_woc_header(h))
@@ -283,10 +290,12 @@ impl BulkWocIngestor {
             )));
         }
 
-        let links: WocHeaderByteFileLinks = response
-            .json()
-            .await
-            .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
+        let links: WocHeaderByteFileLinks = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
 
         let parsed: Vec<FileLink> = links
             .files
@@ -349,11 +358,12 @@ impl BulkWocIngestor {
             )));
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
-        Ok(bytes.to_vec())
+        crate::utility::http::read_body_capped(
+            response,
+            crate::utility::http::MAX_BULK_HEADERS_BODY_BYTES,
+        )
+        .await
+        .map_err(|e| WalletError::NetworkChain(e.to_string()))
     }
 
     /// Parse headers from binary data

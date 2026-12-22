@@ -90,6 +90,7 @@ impl BulkCdnIngestor {
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&options.user_agent)
             .build()
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -151,10 +152,11 @@ impl BulkCdnIngestor {
             )));
         }
 
-        let info: BulkHeaderFilesInfo = response
-            .json()
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let info: BulkHeaderFilesInfo = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await?;
 
         info!("CDN has {} files available", info.files.len());
         Ok(info)
@@ -187,11 +189,11 @@ impl BulkCdnIngestor {
             )));
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
-        let data = bytes.to_vec();
+        let data = crate::utility::http::read_body_capped(
+            response,
+            crate::utility::http::MAX_BULK_HEADERS_BODY_BYTES,
+        )
+        .await?;
 
         // Validate expected size when `count` is declared.
         if file.count > 0 {

@@ -62,6 +62,13 @@ use types::{
     GroupedPermissions, PermissionRequest, PermissionResponse, PermissionToken, PermissionType,
 };
 
+/// Maximum idle per-originator spending locks retained in memory.
+const MAX_SPENDING_LOCKS: usize = 1024;
+/// Maximum pending actions tracked concurrently.
+const MAX_PENDING_ACTIONS: usize = 1024;
+/// Maximum lifetime of an uncompleted pending action before eviction.
+const PENDING_ACTION_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// State bound to a pending (signable or noSend) action reference so
 /// `sign_action` and `abort_action` can enforce originator binding and
 /// output-integrity verification (P0-06).
@@ -73,6 +80,8 @@ struct PendingAction {
     requested_outputs: Vec<(Option<Vec<u8>>, u64)>,
     /// Any P-modules involved in this action for `on_response` hooks.
     p_module_hooks: Vec<(String, PermissionRequest)>,
+    /// Creation timestamp for bounded TTL eviction.
+    created_at: std::time::Instant,
 }
 
 // ---------------------------------------------------------------------------
@@ -109,6 +118,7 @@ impl WalletPermissionsManager {
     ///
     /// The `admin_originator` domain (strictly normalized per BRC-73) will
     /// bypass all permission checks for all methods.
+    #[must_use]
     pub fn new(
         inner: Arc<dyn WalletInterface + Send + Sync>,
         admin_originator: String,
@@ -145,6 +155,7 @@ impl WalletPermissionsManager {
     }
 
     /// Check if a P-Module is registered for the given scheme ID.
+    #[must_use]
     pub fn has_permission_module(&self, scheme_id: &str) -> bool {
         self.permission_modules.contains_key(scheme_id)
     }
@@ -157,9 +168,13 @@ impl WalletPermissionsManager {
         self.permission_modules.get(scheme_id).cloned()
     }
 
-    /// Acquire the per-originator serialization lock for DSAP spending actions.
+    /// Acquire the per-originator serialization lock for DSAP spending actions,
+    /// pruning unreferenced idle locks when the map exceeds [`MAX_SPENDING_LOCKS`].
     async fn spending_lock_for(&self, canonical_originator: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.spending_locks.lock().await;
+        if locks.len() >= MAX_SPENDING_LOCKS && !locks.contains_key(canonical_originator) {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         locks
             .entry(canonical_originator.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -977,14 +992,31 @@ impl WalletInterface for WalletPermissionsManager {
 
             // Two-step flow (caller asked for sign_and_process=false, has unsigned
             // inputs, or is admin): bind reference -> originator for sign/abort.
-            self.pending_actions.lock().await.insert(
-                signable.reference.clone(),
-                PendingAction {
-                    originator: canonical_orig.clone(),
-                    requested_outputs,
-                    p_module_hooks: p_hooks.clone(),
-                },
-            );
+            {
+                let now = std::time::Instant::now();
+                let mut map = self.pending_actions.lock().await;
+                if map.len() >= MAX_PENDING_ACTIONS && !map.contains_key(&signable.reference) {
+                    map.retain(|_, p| now.duration_since(p.created_at) < PENDING_ACTION_TTL);
+                    if map.len() >= MAX_PENDING_ACTIONS {
+                        if let Some(oldest_ref) = map
+                            .iter()
+                            .min_by_key(|(_, p)| p.created_at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest_ref);
+                        }
+                    }
+                }
+                map.insert(
+                    signable.reference.clone(),
+                    PendingAction {
+                        originator: canonical_orig.clone(),
+                        requested_outputs,
+                        p_module_hooks: p_hooks.clone(),
+                        created_at: now,
+                    },
+                );
+            }
         }
 
         self.apply_p_module_responses(&p_hooks, result, &canonical_orig)

@@ -220,6 +220,7 @@ async fn open_storage_provider(
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "WalletBuilder does nothing until `.build().await` is called"]
 pub struct WalletBuilder {
     chain: Option<Chain>,
     root_key: Option<PrivateKey>,

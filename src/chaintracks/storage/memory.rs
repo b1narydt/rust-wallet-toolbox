@@ -1,7 +1,7 @@
 //! In-memory storage backend for chaintracks.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
 
@@ -10,7 +10,7 @@ use crate::chaintracks::{
     ChaintracksStorageIngest, ChaintracksStorageQuery, HeightRange, InsertHeaderResult,
     LiveBlockHeader,
 };
-use crate::error::WalletResult;
+use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -80,23 +80,41 @@ impl MemoryStorage {
         }
     }
 
+    fn read_inner(&self) -> WalletResult<RwLockReadGuard<'_, Inner>> {
+        self.inner
+            .read()
+            .map_err(|_| WalletError::Internal("chaintracks memory storage lock poisoned".into()))
+    }
+
+    fn write_inner(&self) -> WalletResult<RwLockWriteGuard<'_, Inner>> {
+        self.inner
+            .write()
+            .map_err(|_| WalletError::Internal("chaintracks memory storage lock poisoned".into()))
+    }
+
+    fn read_inner_lossy(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     // ------------------------------------------------------------------
     // Public helpers (not part of trait)
     // ------------------------------------------------------------------
 
     /// Returns the number of live headers currently stored.
     pub fn header_count(&self) -> usize {
-        self.inner.read().unwrap().headers.len()
+        self.read_inner_lossy().headers.len()
     }
 
     /// Returns the number of archived (bulk) headers currently stored.
     pub fn bulk_count(&self) -> usize {
-        self.inner.read().unwrap().bulk.len()
+        self.read_inner_lossy().bulk.len()
     }
 
     /// Returns all headers at the given height.
     pub fn get_headers_at_height(&self, height: u32) -> Vec<LiveBlockHeader> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner_lossy();
         inner
             .headers
             .values()
@@ -107,7 +125,7 @@ impl MemoryStorage {
 
     /// Returns all active headers.
     pub fn get_active_headers(&self) -> Vec<LiveBlockHeader> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner_lossy();
         inner
             .headers
             .values()
@@ -118,7 +136,7 @@ impl MemoryStorage {
 
     /// Returns all fork (inactive) headers.
     pub fn get_fork_headers(&self) -> Vec<LiveBlockHeader> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner_lossy();
         inner
             .headers
             .values()
@@ -129,7 +147,7 @@ impl MemoryStorage {
 
     /// Returns all headers whose `previous_hash` matches `parent_hash`.
     pub fn find_children(&self, parent_hash: &str) -> Vec<LiveBlockHeader> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner_lossy();
         inner
             .headers
             .values()
@@ -327,7 +345,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
     }
 
     async fn find_chain_tip_header(&self) -> WalletResult<Option<LiveBlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         match inner.tip_id {
             Some(id) => Ok(inner.headers.get(&id).cloned()),
             None => Ok(None),
@@ -340,7 +358,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
     }
 
     async fn find_header_for_height(&self, height: u32) -> WalletResult<Option<BlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         // Live (active) window first, then fall back to archived bulk storage so
         // heights migrated out of the live window remain reachable and still
         // validate. Matches TS `findHeaderForHeightOrUndefined`.
@@ -354,7 +372,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
         &self,
         hash: &str,
     ) -> WalletResult<Option<LiveBlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         match inner.hash_to_id.get(hash) {
             Some(&id) => Ok(inner.headers.get(&id).cloned()),
             None => Ok(None),
@@ -362,7 +380,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
     }
 
     async fn find_header_for_block_hash(&self, hash: &str) -> WalletResult<Option<BlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         if let Some(&id) = inner.hash_to_id.get(hash) {
             if let Some(live) = inner.headers.get(&id) {
                 return Ok(Some(BlockHeader::from(live.clone())));
@@ -375,7 +393,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
         &self,
         merkle_root: &str,
     ) -> WalletResult<Option<LiveBlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         match inner.merkle_to_id.get(merkle_root) {
             Some(&id) => Ok(inner.headers.get(&id).cloned()),
             None => Ok(None),
@@ -384,7 +402,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
 
     async fn get_headers_bytes(&self, height: u32, count: u32) -> WalletResult<Vec<u8>> {
         let mut result = Vec::with_capacity(count as usize * 80);
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
 
         for h in height..height + count {
             // Live (active) window first, then archived bulk storage, so ranges
@@ -417,7 +435,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
     }
 
     async fn get_live_headers(&self) -> WalletResult<Vec<LiveBlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         let mut all: Vec<LiveBlockHeader> = inner.headers.values().cloned().collect();
         all.sort_by_key(|b| std::cmp::Reverse(b.height));
         Ok(all)
@@ -427,12 +445,12 @@ impl ChaintracksStorageQuery for MemoryStorage {
         // Contiguous height ranges covered by archived bulk storage. Live-only
         // heights are reported by `find_live_height_range`; this reports what is
         // reachable from the bulk store after migration.
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         Ok(contiguous_ranges(inner.bulk.keys().copied()))
     }
 
     async fn find_live_height_range(&self) -> WalletResult<Option<HeightRange>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
         let headers = &inner.headers;
         if headers.is_empty() {
             return Ok(None);
@@ -455,7 +473,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
         h1: &LiveBlockHeader,
         h2: &LiveBlockHeader,
     ) -> WalletResult<Option<LiveBlockHeader>> {
-        let inner = self.inner.read().unwrap();
+        let inner = self.read_inner()?;
 
         let id1 = match h1.header_id {
             Some(id) => id,
@@ -512,7 +530,7 @@ impl ChaintracksStorageIngest for MemoryStorage {
         // the TS `addWork(parent.chainWork, convertBitsToWork(header.bits))`.
         let block_work = calculate_work(header.bits);
 
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.write_inner()?;
         let mut result = InsertHeaderResult::default();
 
         // 1. Check duplicate by hash (atomic with insertion -- no TOCTOU race)
@@ -643,7 +661,7 @@ impl ChaintracksStorageIngest for MemoryStorage {
 
     async fn prune_live_block_headers(&self, active_tip_height: u32) -> WalletResult<u32> {
         let threshold = active_tip_height.saturating_sub(self.live_height_threshold);
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.write_inner()?;
 
         let to_remove: Vec<u64> = inner
             .headers
@@ -676,7 +694,7 @@ impl ChaintracksStorageIngest for MemoryStorage {
         if count == 0 {
             return Ok(0);
         }
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.write_inner()?;
 
         // Never migrate the current chain tip: leaving it in the live window
         // keeps fork-choice and tip invariants intact (fail-closed). Candidates
@@ -731,7 +749,7 @@ impl ChaintracksStorageIngest for MemoryStorage {
     }
 
     async fn delete_older_live_block_headers(&self, max_height: u32) -> WalletResult<u32> {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.write_inner()?;
 
         let to_remove: Vec<u64> = inner
             .headers
@@ -774,7 +792,7 @@ impl ChaintracksStorageIngest for MemoryStorage {
     }
 
     async fn drop_all_data(&self) -> WalletResult<()> {
-        let mut inner = self.inner.write().unwrap();
+        let mut inner = self.write_inner()?;
         inner.headers.clear();
         inner.hash_to_id.clear();
         inner.height_to_id.clear();

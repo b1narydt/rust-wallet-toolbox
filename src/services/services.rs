@@ -203,13 +203,19 @@ fn validate_status_for_txids_result(
     Ok(())
 }
 
-/// Build the default HTTP client with bounded connect and request timeouts (P1-4).
+/// Build the default hardened HTTP client with bounded connect/request timeouts
+/// and redirects disabled (P1-11).
 fn build_default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    crate::utility::http::shared_http_client()
+        .cloned()
+        .unwrap_or_else(|e| {
+            tracing::error!("failed to build shared hardened HTTP client: {e}");
+            crate::utility::http::build_hardened_http_client(
+                Duration::from_secs(10),
+                Some(Duration::from_secs(30)),
+            )
+            .expect("default hardened TLS/HTTP client")
+        })
 }
 
 /// The main services orchestrator struct.
@@ -500,9 +506,14 @@ impl Services {
 
     /// Compute the BIP113 11-block Median Time Past from the current chain tip.
     pub async fn get_median_time_past(&self) -> WalletResult<u32> {
-        let tip_height = self.get_height().await?;
+        let mut current = match self.chain_tracker.get_chain_tip().await {
+            Ok(Some(tip)) => tip,
+            _ => {
+                let tip_height = self.get_height().await?;
+                self.chain_tracker.get_header_for_height(tip_height).await?
+            }
+        };
         let mut times = Vec::with_capacity(11);
-        let mut current = self.chain_tracker.get_header_for_height(tip_height).await?;
         times.push(current.time);
 
         for _ in 1..11 {

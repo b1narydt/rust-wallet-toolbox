@@ -40,20 +40,32 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Parse an OutpointString ("txid.vout") into a StorageOutPoint.
-fn parse_outpoint_string(s: &str) -> StorageOutPoint {
-    let parts: Vec<&str> = s.rsplitn(2, '.').collect();
-    if parts.len() == 2 {
-        StorageOutPoint {
-            txid: parts[1].to_string(),
-            vout: parts[0].parse().unwrap_or(0),
-        }
-    } else {
-        StorageOutPoint {
-            txid: s.to_string(),
-            vout: 0,
-        }
+/// Parse an OutpointString ("txid.vout") into a StorageOutPoint, validating
+/// both the 64-character hex txid and the u32 vout index.
+fn parse_outpoint_string(s: &str) -> WalletResult<StorageOutPoint> {
+    let Some((txid, vout_str)) = s.rsplit_once('.') else {
+        return Err(WalletError::InvalidParameter {
+            parameter: "noSendChange".to_string(),
+            must_be: "a valid outpoint string of the form '<64-hex-txid>.<vout>'".to_string(),
+        });
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WalletError::InvalidParameter {
+            parameter: "noSendChange".to_string(),
+            must_be: "a 64-character hexadecimal txid in outpoint '<txid>.<vout>'".to_string(),
+        });
     }
+    let vout = vout_str
+        .parse::<u32>()
+        .map_err(|_| WalletError::InvalidParameter {
+            parameter: "noSendChange".to_string(),
+            must_be: "a valid non-negative 32-bit integer vout in outpoint '<txid>.<vout>'"
+                .to_string(),
+        })?;
+    Ok(StorageOutPoint {
+        txid: txid.to_string(),
+        vout,
+    })
 }
 
 /// Convert ValidCreateActionArgs to StorageCreateActionArgs.
@@ -64,10 +76,17 @@ fn parse_outpoint_string(s: &str) -> StorageOutPoint {
 pub(crate) fn to_storage_args(
     args: &ValidCreateActionArgs,
     ctx: &SigningContext,
-) -> StorageCreateActionArgs {
+) -> WalletResult<StorageCreateActionArgs> {
     use bsv::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
 
     let opts = &args.options;
+    let no_send_change = opts
+        .no_send_change
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| parse_outpoint_string(s))
+        .collect::<WalletResult<Vec<_>>>()?;
     let storage_options = StorageCreateActionOptions {
         sign_and_process: BooleanDefaultTrue(opts.sign_and_process.0),
         accept_delayed_broadcast: BooleanDefaultTrue(opts.accept_delayed_broadcast.0),
@@ -75,18 +94,12 @@ pub(crate) fn to_storage_args(
         known_txids: opts.known_txids.clone().unwrap_or_default(),
         return_txid_only: BooleanDefaultFalse(opts.return_txid_only.0),
         no_send: BooleanDefaultFalse(opts.no_send.0),
-        no_send_change: opts
-            .no_send_change
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(|s| parse_outpoint_string(s))
-            .collect(),
+        no_send_change,
         send_with: opts.send_with.clone().unwrap_or_default(),
         randomize_outputs: BooleanDefaultTrue(opts.randomize_outputs.0),
     };
 
-    StorageCreateActionArgs {
+    Ok(StorageCreateActionArgs {
         description: args.description.clone(),
         inputs: args
             .inputs
@@ -138,7 +151,7 @@ pub(crate) fn to_storage_args(
         is_test_werr_review_actions: None,
         include_all_source_transactions: ctx.include_all_source_transactions,
         random_vals: ctx.random_vals.clone(),
-    }
+    })
 }
 
 /// Reconcile `#46`: if storage marked a `sendWith` txid as `Failed` solely
@@ -561,7 +574,7 @@ pub async fn signer_create_action(
     }
 
     // --- Step 1: Storage create action ---
-    let storage_args = to_storage_args(args, ctx);
+    let storage_args = to_storage_args(args, ctx)?;
     // The spend lock serializes UTXO allocation across concurrent callers.
     // It covers exactly the allocating call (and the read-back of what was
     // allocated) — NOT signing or broadcast, which can take seconds over the
@@ -970,7 +983,7 @@ pub(crate) async fn merge_input_beef_signer(
     auth: &str,
     dcr: &mut crate::storage::action_types::StorageCreateActionResult,
 ) -> WalletResult<()> {
-    use crate::storage::beef::{get_valid_beef_for_txid, TrustSelf};
+    use crate::storage::beef::{get_valid_beef_for_txid_for_user, TrustSelf};
     use bsv::transaction::beef::{Beef, BEEF_V2};
     use std::collections::HashSet;
 
@@ -978,6 +991,8 @@ pub(crate) async fn merge_input_beef_signer(
         Some(a) => a.clone(),
         None => return Ok(()),
     };
+
+    let user = active.find_user_by_identity_key(auth).await?;
 
     let mut beef = Beef::new(BEEF_V2);
 
@@ -996,24 +1011,35 @@ pub(crate) async fn merge_input_beef_signer(
     // Merge BEEF for every input not already represented in the assembled
     // BEEF (the caller's inputBEEF is the base, merged above). TrustSelf::No:
     // the walk must produce full raw txs + proofs, never trust-elided
-    // txid-only entries (#326 posture).
+    // txid-only entries (#326 posture). Strictly scoped to `user.user_id` so
+    // unmined transactions of other tenants are never hydrated.
     let mut known_txids: HashSet<String> = HashSet::new();
     for input in &dcr.inputs {
         let txid = &input.source_txid;
         if !txid.is_empty() && beef.find_txid(txid).is_none() {
-            let tx_beef_bytes =
-                get_valid_beef_for_txid(&*active, txid, TrustSelf::No, &known_txids)
-                    .await
-                    .map_err(|e| {
-                        WalletError::Internal(format!("Failed to fetch BEEF for input {txid}: {e}"))
-                    })?
-                    .ok_or_else(|| {
-                        WalletError::Internal(format!(
-                            "No BEEF ancestry available for input {txid}: not in the provided \
+            let user_id = user.as_ref().map(|u| u.user_id).ok_or_else(|| {
+                WalletError::Unauthorized(format!(
+                    "Cannot hydrate BEEF for input {txid}: authenticated user not found"
+                ))
+            })?;
+            let tx_beef_bytes = get_valid_beef_for_txid_for_user(
+                &*active,
+                user_id,
+                txid,
+                TrustSelf::No,
+                &known_txids,
+            )
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to fetch BEEF for input {txid}: {e}"))
+            })?
+            .ok_or_else(|| {
+                WalletError::Internal(format!(
+                    "No BEEF ancestry available for input {txid}: not in the provided \
                          inputBEEF and storage cannot produce its transaction (fail closed \
                          rather than return a partial BEEF)"
-                        ))
-                    })?;
+                ))
+            })?;
 
             beef.merge_beef_from_binary(&tx_beef_bytes).map_err(|e| {
                 WalletError::Internal(format!("Failed to merge BEEF for input {txid}: {e}"))
@@ -1026,7 +1052,7 @@ pub(crate) async fn merge_input_beef_signer(
     // Merge any stored inputBEEF from source transactions belonging to THIS user.
     // F-16: Scope strictly by `user_id` so multi-tenant storage never merges another
     // user's transaction records when two users reference the same source txid.
-    if let Some(user) = active.find_user_by_identity_key(auth).await? {
+    if let Some(user) = user {
         for input in &dcr.inputs {
             if !input.source_txid.is_empty() {
                 let txs = active

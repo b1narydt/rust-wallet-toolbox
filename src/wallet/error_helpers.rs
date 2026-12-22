@@ -11,12 +11,13 @@ use bsv::wallet::interfaces::{
 };
 use bsv::wallet::types::OutpointString;
 
-use crate::error::WalletError as ToolboxWalletError;
+use crate::error::{ReviewActionsError, WalletError as ToolboxWalletError};
 
 /// Check whether a `ReviewActionResultStatus` requires caller review.
 ///
 /// Matches TS `throwIfAnyUnsuccessful*`: `Success` is accepted; `DoubleSpend`,
 /// `ServiceError`, and `InvalidTx` require review.
+#[must_use]
 pub fn review_result_requires_review(status: &ReviewActionResultStatus) -> bool {
     !matches!(status, ReviewActionResultStatus::Success)
 }
@@ -52,17 +53,19 @@ pub fn check_undelayed_review_results(
         {
             details.push(format!("txid={} status={}", swr.txid, swr.status.as_str()));
         }
-        return Err(ToolboxWalletError::ReviewActions {
-            message: format!(
-                "Undelayed broadcast results require review: {}",
-                details.join(", ")
-            ),
-            review_action_results: review_results.to_vec(),
-            send_with_results: sw_results.to_vec(),
-            txid,
-            tx,
-            no_send_change: no_send_change.unwrap_or_default(),
-        });
+        return Err(ToolboxWalletError::ReviewActions(Box::new(
+            ReviewActionsError {
+                message: format!(
+                    "Undelayed broadcast results require review: {}",
+                    details.join(", ")
+                ),
+                review_action_results: review_results.to_vec(),
+                send_with_results: sw_results.to_vec(),
+                txid,
+                tx,
+                no_send_change: no_send_change.unwrap_or_default(),
+            },
+        )));
     }
 
     Ok(())
@@ -83,7 +86,7 @@ pub fn throw_if_any_unsuccessful_create_actions(r: &CreateActionResult) -> Resul
         .collect();
 
     if !failures.is_empty() {
-        let toolbox_err = ToolboxWalletError::ReviewActions {
+        let toolbox_err = ToolboxWalletError::ReviewActions(Box::new(ReviewActionsError {
             message: format!(
                 "createAction had unsuccessful results: {}",
                 failures.join(", ")
@@ -93,7 +96,7 @@ pub fn throw_if_any_unsuccessful_create_actions(r: &CreateActionResult) -> Resul
             txid: r.txid.clone(),
             tx: r.tx.clone(),
             no_send_change: r.no_send_change.clone().unwrap_or_default(),
-        };
+        }));
         let payload = serde_json::to_string(&toolbox_err.to_wallet_error_object())
             .unwrap_or_else(|_| toolbox_err.to_string());
         return Err(WalletError::ReviewActions(payload));
@@ -116,7 +119,7 @@ pub fn throw_if_any_unsuccessful_sign_actions(r: &SignActionResult) -> Result<()
         .collect();
 
     if !failures.is_empty() {
-        let toolbox_err = ToolboxWalletError::ReviewActions {
+        let toolbox_err = ToolboxWalletError::ReviewActions(Box::new(ReviewActionsError {
             message: format!(
                 "signAction had unsuccessful results: {}",
                 failures.join(", ")
@@ -126,7 +129,7 @@ pub fn throw_if_any_unsuccessful_sign_actions(r: &SignActionResult) -> Result<()
             txid: r.txid.clone(),
             tx: r.tx.clone(),
             no_send_change: vec![],
-        };
+        }));
         let payload = serde_json::to_string(&toolbox_err.to_wallet_error_object())
             .unwrap_or_else(|_| toolbox_err.to_string());
         return Err(WalletError::ReviewActions(payload));
@@ -141,14 +144,14 @@ pub fn throw_if_unsuccessful_internalize_action(
     r: &InternalizeActionResult,
 ) -> Result<(), WalletError> {
     if !r.accepted {
-        let toolbox_err = ToolboxWalletError::ReviewActions {
+        let toolbox_err = ToolboxWalletError::ReviewActions(Box::new(ReviewActionsError {
             message: "internalizeAction was not accepted".to_string(),
             review_action_results: vec![],
             send_with_results: vec![],
             txid: None,
             tx: None,
             no_send_change: vec![],
-        };
+        }));
         let payload = serde_json::to_string(&toolbox_err.to_wallet_error_object())
             .unwrap_or_else(|_| toolbox_err.to_string());
         return Err(WalletError::ReviewActions(payload));

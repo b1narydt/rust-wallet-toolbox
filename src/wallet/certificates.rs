@@ -681,16 +681,17 @@ pub async fn acquire_issuance_certificate_with_auth_fetch<W: WalletInterface + C
         )));
     }
 
-    let expected_certifier_hex = certifier_pk.to_der_hex();
-    let header_identity = response.server_identity_key.or_else(|| {
-        response
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("x-bsv-auth-identity-key"))
-            .map(|(_, v)| v.clone())
-    });
+    if response.body.len() > crate::utility::http::MAX_JSON_BODY_BYTES {
+        return Err(WalletError::Internal(format!(
+            "Certifier response body exceeded maximum allowed size ({} bytes)",
+            crate::utility::http::MAX_JSON_BODY_BYTES
+        )));
+    }
 
-    match header_identity {
+    let expected_certifier_hex = certifier_pk.to_der_hex();
+    // Require the cryptographically verified BRC-31 peer identity key from AuthFetch;
+    // never fall back to an unauthenticated plain HTTP response header.
+    match response.server_identity_key {
         Some(ref key) if key == &expected_certifier_hex => {}
         Some(ref key) => {
             return Err(WalletError::Unauthorized(format!(
@@ -699,7 +700,7 @@ pub async fn acquire_issuance_certificate_with_auth_fetch<W: WalletInterface + C
         }
         None => {
             return Err(WalletError::Unauthorized(
-                "Missing authenticated certifier identity key in response".to_string(),
+                "Missing BRC-31 authenticated certifier identity key in response".to_string(),
             ));
         }
     }
@@ -725,12 +726,16 @@ pub async fn acquire_issuance_certificate_with_auth_fetch<W: WalletInterface + C
 /// Perform the issuance protocol: nonce exchange + CSR to a certifier.
 ///
 /// Validates HTTPS URL, uses counterparty-scoped BRC-52 nonces, enforces HTTP
-/// timeout and 2xx status, and fails closed if `x-bsv-auth-identity-key` is
+/// timeout, disables redirects (`Policy::none()`) to prevent SSRF bypasses,
+/// bounds response body size, and fails closed if `x-bsv-auth-identity-key` is
 /// absent or does not match `args.certifier`.
 ///
-/// For full BRC-31 mutual authentication using `AuthFetch`, prefer
+/// # Security
+/// This legacy plain-HTTP path does **not** perform BRC-31 mutual cryptographic
+/// authentication on the transport response header (only TLS + nonce/signature
+/// verification on the returned certificate). Prefer
 /// [`acquire_issuance_certificate_with_auth_fetch`] (used automatically by
-/// `Wallet::acquire_certificate`).
+/// `Wallet::acquire_certificate`) for full BRC-31 mutual authentication.
 pub async fn acquire_issuance_certificate<W: WalletInterface + ?Sized>(
     storage: &WalletStorageManager,
     wallet: &W,
@@ -758,7 +763,8 @@ pub async fn acquire_issuance_certificate<W: WalletInterface + ?Sized>(
                 WalletError::Internal(format!("Failed to create certificate fields: {e}"))
             })?;
 
-    // Step 3: Make POST to certifierUrl/signCertificate with explicit timeout.
+    // Step 3: Make POST to certifierUrl/signCertificate using pooled hardened client
+    // (connect_timeout + Policy::none() so 3xx redirects cannot bypass validate_certifier_url).
     let cert_type_b64 = base64_encode(&args.cert_type.0);
     let request_body = serde_json::json!({
         "clientNonce": client_nonce,
@@ -769,13 +775,11 @@ pub async fn acquire_issuance_certificate<W: WalletInterface + ?Sized>(
 
     let url = format!("{}/signCertificate", certifier_url.trim_end_matches('/'));
 
-    let http_client = reqwest::Client::builder()
-        .timeout(ISSUANCE_HTTP_TIMEOUT)
-        .build()
-        .map_err(|e| WalletError::Internal(format!("Failed to build HTTP client: {e}")))?;
+    let http_client = crate::utility::http::shared_http_client()?;
 
     let response = http_client
         .post(&url)
+        .timeout(ISSUANCE_HTTP_TIMEOUT)
         .header("Content-Type", "application/json")
         .json(&request_body)
         .send()
@@ -811,11 +815,13 @@ pub async fn acquire_issuance_certificate<W: WalletInterface + ?Sized>(
         }
     }
 
-    // Step 5: Parse response and finish verification & persistence.
-    let response_body: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| WalletError::Internal(format!("Failed to parse certifier response: {e}")))?;
+    // Step 5: Parse capped response and finish verification & persistence.
+    let response_body: serde_json::Value =
+        crate::utility::http::read_json_capped(response, crate::utility::http::MAX_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to parse certifier response: {e}"))
+            })?;
 
     finish_issuance_certificate(
         storage,
