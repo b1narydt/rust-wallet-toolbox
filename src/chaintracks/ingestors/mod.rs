@@ -186,34 +186,56 @@ pub struct WocWsBlockHeader {
 // ---------------------------------------------------------------------------
 
 /// CDN bulk header file metadata.
+///
+/// Accepts both the legacy schema (`fromHeight`/`toHeight`) and the production
+/// Babbage CDN manifest schema (`firstHeight`, optional `toHeight`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkHeaderFileInfo {
     /// File name.
     pub file_name: String,
     /// Starting height.
+    #[serde(alias = "firstHeight")]
     pub from_height: u32,
-    /// Ending height.
+    /// Ending height (defaults to `from_height + count - 1` when omitted in CDN manifest).
+    #[serde(default)]
     pub to_height: u32,
     /// Number of headers in file.
     pub count: u32,
-    /// SHA256 hash of file contents.
+    /// SHA256 hash of file contents (hex or base64).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_hash: Option<String>,
     /// Chain this file is for.
+    #[serde(default)]
     pub chain: String,
     /// Source URL override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
 }
 
+impl BulkHeaderFileInfo {
+    /// Returns the inclusive end height, computing `from_height + count - 1` when
+    /// `to_height` was omitted (0) in a production CDN manifest.
+    pub fn effective_to_height(&self) -> u32 {
+        if self.to_height == 0 && self.count > 0 {
+            self.from_height.saturating_add(self.count.saturating_sub(1))
+        } else {
+            self.to_height
+        }
+    }
+}
+
 /// CDN file listing response.
+///
+/// Accepts both legacy and production Babbage CDN manifest fields
+/// (`rootFolder`, `jsonFilename`, `headersPerFile`, `files`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkHeaderFilesInfo {
     /// List of available files.
     pub files: Vec<BulkHeaderFileInfo>,
     /// Default headers per file.
+    #[serde(default)]
     pub headers_per_file: u32,
     /// Last updated timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]

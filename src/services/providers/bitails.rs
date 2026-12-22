@@ -64,10 +64,20 @@ impl Bitails {
             Chain::Main => "https://api.bitails.io".to_string(),
             Chain::Test => "https://test-api.bitails.io".to_string(),
         };
+        Self::with_base_url(chain, base_url, api_key, client)
+    }
+
+    /// Create a new Bitails provider with a custom base URL (e.g. for tests).
+    pub fn with_base_url(
+        chain: Chain,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             chain,
             api_key,
-            base_url,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
             client,
         }
     }
@@ -231,29 +241,35 @@ impl PostBeefProvider for Bitails {
             }
         }
 
-        // Build per-txid result tracking
+        // Build per-txid result tracking fail-closed: every txid starts as error
+        // with service_error=true and is only flipped to success on a verified
+        // acceptance response from Bitails (matches TS #1541).
         let mut result = PostBeefResult {
             name: "Bitails".to_string(),
-            status: "success".to_string(),
+            status: "error".to_string(),
             error: None,
             txid_results: txids
                 .iter()
                 .map(|txid| PostTxResultForTxid {
                     txid: txid.clone(),
-                    status: "success".to_string(),
+                    status: "error".to_string(),
                     already_known: None,
                     double_spend: None,
                     block_hash: None,
                     block_height: None,
                     competing_txs: None,
-                    service_error: None,
+                    service_error: Some(true),
                     orphan_mempool: None,
                 })
                 .collect(),
         };
 
+        if txids.is_empty() {
+            result.error = Some("No txids provided for broadcast".to_string());
+            return result;
+        }
+
         if raws.is_empty() {
-            result.status = "error".to_string();
             result.error = Some("No raw transactions extracted from BEEF".to_string());
             return result;
         }
@@ -271,23 +287,13 @@ impl PostBeefProvider for Bitails {
         {
             Ok(r) => r,
             Err(e) => {
-                result.status = "error".to_string();
                 result.error = Some(format!("HTTP request failed: {e}"));
-                for tr in &mut result.txid_results {
-                    tr.status = "error".to_string();
-                    tr.service_error = Some(true);
-                }
                 return result;
             }
         };
 
         if !resp.status().is_success() {
-            result.status = "error".to_string();
             result.error = Some(format!("Bitails postBeef status {}", resp.status()));
-            for tr in &mut result.txid_results {
-                tr.status = "error".to_string();
-                tr.service_error = Some(true);
-            }
             return result;
         }
 
@@ -295,15 +301,17 @@ impl PostBeefProvider for Bitails {
         let btrs: Vec<BitailsPostRawsResultEntry> = match resp.json().await {
             Ok(d) => d,
             Err(e) => {
-                result.status = "error".to_string();
                 result.error = Some(format!("Failed to parse response: {e}"));
                 return result;
             }
         };
 
         if btrs.len() != raws.len() {
-            result.status = "error".to_string();
-            result.error = Some("Response results count mismatch".to_string());
+            result.error = Some(format!(
+                "Response results count mismatch: expected {}, got {}",
+                raws.len(),
+                btrs.len()
+            ));
             return result;
         }
 
@@ -322,23 +330,33 @@ impl PostBeefProvider for Bitails {
                 if let Some(ref err) = btr.error {
                     if err.code == -27 {
                         // already-in-mempool -- treat as success
+                        tr.status = "success".to_string();
                         tr.already_known = Some(true);
+                        tr.service_error = None;
                     } else if err.code == -25 {
                         // missing-inputs -- possible double spend
                         tr.status = "error".to_string();
                         tr.double_spend = Some(true);
+                        tr.service_error = None;
                     } else {
                         tr.status = "error".to_string();
                         tr.service_error = Some(true);
                     }
+                } else {
+                    // Explicit entry with no error = verified broadcast acceptance
+                    tr.status = "success".to_string();
+                    tr.service_error = None;
                 }
-                // No error = success (already initialized)
             }
         }
 
-        // Update overall status
-        if result.txid_results.iter().any(|tr| tr.status != "success") {
-            result.status = "error".to_string();
+        // Update overall status: success ONLY if all requested txids verified success
+        if !result.txid_results.is_empty()
+            && result.txid_results.iter().all(|tr| tr.status == "success")
+        {
+            result.status = "success".to_string();
+        } else if result.error.is_none() {
+            result.error = Some("One or more transactions failed to broadcast via Bitails".to_string());
         }
 
         result
