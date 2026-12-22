@@ -360,7 +360,9 @@ pub fn decode_authenticated_ump_script(
     let data_fields = &pd.fields[..data_count];
     let sig_bytes = &pd.fields[data_count];
     let sig = Signature::from_der(sig_bytes).map_err(|e| {
-        WalletError::Internal(format!("UMP PushDrop trailing signature is invalid DER: {e}"))
+        WalletError::Internal(format!(
+            "UMP PushDrop trailing signature is invalid DER: {e}"
+        ))
     })?;
 
     let mut signed_payload = Vec::new();
@@ -519,7 +521,9 @@ fn parse_optional_u32_json(
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(v) => {
             let n = v.as_u64().ok_or_else(|| {
-                WalletError::Internal(format!("UMP KDF param {key:?} must be a non-negative integer"))
+                WalletError::Internal(format!(
+                    "UMP KDF param {key:?} must be a non-negative integer"
+                ))
             })?;
             let narrowed = u32::try_from(n).map_err(|_| {
                 WalletError::Internal(format!("UMP KDF param {key:?} overflows u32: {n}"))
@@ -672,9 +676,7 @@ pub fn build_new_user_ump_token(
         .map_err(|e| WalletError::Internal(format!("Failed to generate root primary key: {e}")))?
         .to_bytes();
     let root_privileged_key = PrivateKey::from_random()
-        .map_err(|e| {
-            WalletError::Internal(format!("Failed to generate root privileged key: {e}"))
-        })?
+        .map_err(|e| WalletError::Internal(format!("Failed to generate root privileged key: {e}")))?
         .to_bytes();
 
     let presentation_password = sym_key(&xor_keys(presentation_key, &password_key))?;

@@ -8,8 +8,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::chaintracks::{
-    validate_block_header_pow, BlockHeader, BulkIngestor, BulkSyncResult,
-    ChaintracksStorageIngest, HeightRange, LiveBlockHeader,
+    validate_block_header_pow, BlockHeader, BulkIngestor, BulkSyncResult, ChaintracksStorageIngest,
+    HeightRange, LiveBlockHeader,
 };
 use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
@@ -140,7 +140,9 @@ impl BulkWocIngestor {
     pub fn api_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_API_URL_MAIN,
-            Chain::Test => WOC_API_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_API_URL_TEST
+            }
         }
     }
 

@@ -669,10 +669,10 @@ pub async fn acquire_issuance_certificate_with_auth_fetch<W: WalletInterface + C
         auth_fetch.fetch(&url, "POST", Some(body_bytes), Some(headers)),
     )
     .await
-    .map_err(|_| {
-        WalletError::Internal("Certifier issuance request timed out".to_string())
-    })?
-    .map_err(|e| WalletError::Internal(format!("Authenticated request to certifier failed: {e}")))?;
+    .map_err(|_| WalletError::Internal("Certifier issuance request timed out".to_string()))?
+    .map_err(|e| {
+        WalletError::Internal(format!("Authenticated request to certifier failed: {e}"))
+    })?;
 
     if !(200..300).contains(&response.status) {
         return Err(WalletError::Internal(format!(
@@ -949,12 +949,9 @@ async fn finish_issuance_certificate<W: WalletInterface + ?Sized>(
         )));
     }
 
-    let identity_key = get_identity_key_with_privilege(
-        wallet,
-        args.privileged,
-        args.privileged_reason.clone(),
-    )
-    .await?;
+    let identity_key =
+        get_identity_key_with_privilege(wallet, args.privileged, args.privileged_reason.clone())
+            .await?;
     if resp_subject != identity_key {
         return Err(WalletError::Internal(format!(
             "Invalid certificate subject! Expected: {identity_key}, Received: {resp_subject}"
@@ -1121,7 +1118,7 @@ fn hex_encode(data: &[u8]) -> String {
 
 /// Strictly decode a hex string into bytes, rejecting odd lengths or invalid characters.
 pub(crate) fn hex_decode_bytes_strict(hex: &str) -> WalletResult<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if (hex.len() & 1) != 0 {
         return Err(WalletError::InvalidParameter {
             parameter: "hex".to_string(),
             must_be: "an even-length hex string".to_string(),

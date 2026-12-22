@@ -46,7 +46,12 @@ impl ChaintracksServiceClient {
             None => {
                 let net = match chain {
                     Chain::Main => "mainnet",
-                    Chain::Test => "testnet",
+                    Chain::Test
+                    | Chain::Stn
+                    | Chain::Ttn
+                    | Chain::Tstn
+                    | Chain::Regtest
+                    | Chain::Mock => "testnet",
                 };
                 format!("https://{net}-chaintracks.babbage.systems")
             }

@@ -165,9 +165,7 @@ async fn resolve_permission(
                         denial_msg.to_string(),
                     ))
                 }
-                Some(Err(e)) => {
-                    return Err(bsv::wallet::error::WalletError::NotImplemented(e))
-                }
+                Some(Err(e)) => return Err(bsv::wallet::error::WalletError::NotImplemented(e)),
                 None => {
                     return Err(bsv::wallet::error::WalletError::NotImplemented(
                         denial_msg.to_string(),

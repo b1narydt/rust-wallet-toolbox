@@ -1529,17 +1529,16 @@ impl WalletStorageManager {
         // Decode the BUMP merkle path, extract the leaf index, compute the root,
         // and verify against both the header and the ChainTracker (P0-4).
         let mut cursor = std::io::Cursor::new(&merkle_path_bytes);
-        let decoded_mp =
-            match bsv::transaction::merkle_path::MerklePath::from_binary(&mut cursor) {
-                Ok(mp) => mp,
-                Err(_) => {
-                    return Ok(ReproveProvenResult {
-                        updated: None,
-                        unchanged: false,
-                        unavailable: true,
-                    });
-                }
-            };
+        let decoded_mp = match bsv::transaction::merkle_path::MerklePath::from_binary(&mut cursor) {
+            Ok(mp) => mp,
+            Err(_) => {
+                return Ok(ReproveProvenResult {
+                    updated: None,
+                    unchanged: false,
+                    unavailable: true,
+                });
+            }
+        };
 
         let computed_root = match decoded_mp.compute_root(Some(&ptx.txid)) {
             Ok(root) => root,
@@ -1568,7 +1567,9 @@ impl WalletStorageManager {
         let root_valid = chain_tracker
             .is_valid_root_for_height(&computed_root, header.height)
             .await
-            .map_err(|e| WalletError::Internal(format!("ChainTracker error in reprove_proven: {e}")))?;
+            .map_err(|e| {
+                WalletError::Internal(format!("ChainTracker error in reprove_proven: {e}"))
+            })?;
         if !root_valid {
             return Ok(ReproveProvenResult {
                 updated: None,

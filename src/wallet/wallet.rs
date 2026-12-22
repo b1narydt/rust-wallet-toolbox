@@ -213,7 +213,9 @@ impl Wallet {
         // Captured before `args.chain` moves into the struct below.
         let resolver_network = match args.chain {
             Chain::Main => bsv::services::overlay_tools::Network::Mainnet,
-            Chain::Test => bsv::services::overlay_tools::Network::Testnet,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                bsv::services::overlay_tools::Network::Testnet
+            }
         };
 
         Ok(Wallet {
@@ -494,7 +496,9 @@ impl Wallet {
                 });
             }
 
-            if page_len < page_limit as usize || (offset as usize + page_len) >= page.total_outputs as usize {
+            if page_len < page_limit as usize
+                || (offset as usize + page_len) >= page.total_outputs as usize
+            {
                 break;
             }
             offset = offset.saturating_add(page_len as i64);
@@ -1044,8 +1048,7 @@ impl WalletInterface for AuthFetchCryptoWallet {
         originator: Option<&str>,
     ) -> Result<CreateSignatureResult, SdkWalletError> {
         if let Some(ref provider) = self.signing_provider {
-            let counterparty =
-                effective_counterparty(&args.counterparty, CounterpartyType::Anyone);
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Anyone);
             let digest = signature_digest(
                 args.data.as_deref(),
                 args.hash_to_directly_sign.as_deref(),
@@ -1116,62 +1119,162 @@ impl WalletInterface for AuthFetchCryptoWallet {
             .await
     }
 
-    async fn is_authenticated(&self, _o: Option<&str>) -> Result<AuthenticatedResult, SdkWalletError> {
-        Ok(AuthenticatedResult { authenticated: true })
+    async fn is_authenticated(
+        &self,
+        _o: Option<&str>,
+    ) -> Result<AuthenticatedResult, SdkWalletError> {
+        Ok(AuthenticatedResult {
+            authenticated: true,
+        })
     }
-    async fn wait_for_authentication(&self, _o: Option<&str>) -> Result<AuthenticatedResult, SdkWalletError> {
-        Ok(AuthenticatedResult { authenticated: true })
+    async fn wait_for_authentication(
+        &self,
+        _o: Option<&str>,
+    ) -> Result<AuthenticatedResult, SdkWalletError> {
+        Ok(AuthenticatedResult {
+            authenticated: true,
+        })
     }
     async fn get_height(&self, _o: Option<&str>) -> Result<GetHeightResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::get_height".into()))
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_height".into(),
+        ))
     }
-    async fn get_header_for_height(&self, _a: GetHeaderArgs, _o: Option<&str>) -> Result<GetHeaderResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::get_header_for_height".into()))
+    async fn get_header_for_height(
+        &self,
+        _a: GetHeaderArgs,
+        _o: Option<&str>,
+    ) -> Result<GetHeaderResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_header_for_height".into(),
+        ))
     }
     async fn get_network(&self, _o: Option<&str>) -> Result<GetNetworkResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::get_network".into()))
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_network".into(),
+        ))
     }
     async fn get_version(&self, _o: Option<&str>) -> Result<GetVersionResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::get_version".into()))
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_version".into(),
+        ))
     }
-    async fn create_action(&self, _a: CreateActionArgs, _o: Option<&str>) -> Result<CreateActionResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::create_action".into()))
+    async fn create_action(
+        &self,
+        _a: CreateActionArgs,
+        _o: Option<&str>,
+    ) -> Result<CreateActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::create_action".into(),
+        ))
     }
-    async fn sign_action(&self, _a: SignActionArgs, _o: Option<&str>) -> Result<SignActionResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::sign_action".into()))
+    async fn sign_action(
+        &self,
+        _a: SignActionArgs,
+        _o: Option<&str>,
+    ) -> Result<SignActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::sign_action".into(),
+        ))
     }
-    async fn internalize_action(&self, _a: InternalizeActionArgs, _o: Option<&str>) -> Result<InternalizeActionResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::internalize_action".into()))
+    async fn internalize_action(
+        &self,
+        _a: InternalizeActionArgs,
+        _o: Option<&str>,
+    ) -> Result<InternalizeActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::internalize_action".into(),
+        ))
     }
-    async fn abort_action(&self, _a: AbortActionArgs, _o: Option<&str>) -> Result<AbortActionResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::abort_action".into()))
+    async fn abort_action(
+        &self,
+        _a: AbortActionArgs,
+        _o: Option<&str>,
+    ) -> Result<AbortActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::abort_action".into(),
+        ))
     }
-    async fn list_actions(&self, _a: ListActionsArgs, _o: Option<&str>) -> Result<ListActionsResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::list_actions".into()))
+    async fn list_actions(
+        &self,
+        _a: ListActionsArgs,
+        _o: Option<&str>,
+    ) -> Result<ListActionsResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::list_actions".into(),
+        ))
     }
-    async fn list_outputs(&self, _a: ListOutputsArgs, _o: Option<&str>) -> Result<ListOutputsResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::list_outputs".into()))
+    async fn list_outputs(
+        &self,
+        _a: ListOutputsArgs,
+        _o: Option<&str>,
+    ) -> Result<ListOutputsResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::list_outputs".into(),
+        ))
     }
-    async fn list_certificates(&self, _a: ListCertificatesArgs, _o: Option<&str>) -> Result<ListCertificatesResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::list_certificates".into()))
+    async fn list_certificates(
+        &self,
+        _a: ListCertificatesArgs,
+        _o: Option<&str>,
+    ) -> Result<ListCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::list_certificates".into(),
+        ))
     }
-    async fn relinquish_output(&self, _a: RelinquishOutputArgs, _o: Option<&str>) -> Result<RelinquishOutputResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::relinquish_output".into()))
+    async fn relinquish_output(
+        &self,
+        _a: RelinquishOutputArgs,
+        _o: Option<&str>,
+    ) -> Result<RelinquishOutputResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::relinquish_output".into(),
+        ))
     }
-    async fn relinquish_certificate(&self, _a: RelinquishCertificateArgs, _o: Option<&str>) -> Result<RelinquishCertificateResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::relinquish_certificate".into()))
+    async fn relinquish_certificate(
+        &self,
+        _a: RelinquishCertificateArgs,
+        _o: Option<&str>,
+    ) -> Result<RelinquishCertificateResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::relinquish_certificate".into(),
+        ))
     }
-    async fn acquire_certificate(&self, _a: AcquireCertificateArgs, _o: Option<&str>) -> Result<Certificate, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::acquire_certificate".into()))
+    async fn acquire_certificate(
+        &self,
+        _a: AcquireCertificateArgs,
+        _o: Option<&str>,
+    ) -> Result<Certificate, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::acquire_certificate".into(),
+        ))
     }
-    async fn prove_certificate(&self, _a: ProveCertificateArgs, _o: Option<&str>) -> Result<ProveCertificateResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::prove_certificate".into()))
+    async fn prove_certificate(
+        &self,
+        _a: ProveCertificateArgs,
+        _o: Option<&str>,
+    ) -> Result<ProveCertificateResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::prove_certificate".into(),
+        ))
     }
-    async fn discover_by_identity_key(&self, _a: DiscoverByIdentityKeyArgs, _o: Option<&str>) -> Result<DiscoverCertificatesResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::discover_by_identity_key".into()))
+    async fn discover_by_identity_key(
+        &self,
+        _a: DiscoverByIdentityKeyArgs,
+        _o: Option<&str>,
+    ) -> Result<DiscoverCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::discover_by_identity_key".into(),
+        ))
     }
-    async fn discover_by_attributes(&self, _a: DiscoverByAttributesArgs, _o: Option<&str>) -> Result<DiscoverCertificatesResult, SdkWalletError> {
-        Err(SdkWalletError::NotImplemented("AuthFetchCryptoWallet::discover_by_attributes".into()))
+    async fn discover_by_attributes(
+        &self,
+        _a: DiscoverByAttributesArgs,
+        _o: Option<&str>,
+    ) -> Result<DiscoverCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::discover_by_attributes".into(),
+        ))
     }
 }
 
@@ -1564,7 +1667,9 @@ impl WalletInterface for Wallet {
         self.validate_originator(originator).map_err(to_sdk_error)?;
         let network = match self.chain {
             Chain::Main => Network::Mainnet,
-            Chain::Test => Network::Testnet,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                Network::Testnet
+            }
         };
         Ok(GetNetworkResult { network })
     }
@@ -1925,9 +2030,8 @@ impl WalletInterface for Wallet {
         let serial_number =
             crate::wallet::certificates::parse_serial_number_base64(&result.serial_number)
                 .map_err(to_sdk_error)?;
-        let signature =
-            crate::wallet::certificates::hex_decode_bytes_strict(&result.signature)
-                .map_err(to_sdk_error)?;
+        let signature = crate::wallet::certificates::hex_decode_bytes_strict(&result.signature)
+            .map_err(to_sdk_error)?;
 
         Ok(Certificate {
             cert_type: args.cert_type,
@@ -2116,9 +2220,10 @@ impl ContextualWallet for Wallet {
         };
 
         // F-20: Thread wallet-level include_all_source_transactions and random_vals flags.
-        let effective_ctx = ctx
-            .clone()
-            .with_wallet_flags(self.include_all_source_transactions, self.random_vals.clone());
+        let effective_ctx = ctx.clone().with_wallet_flags(
+            self.include_all_source_transactions,
+            self.random_vals.clone(),
+        );
 
         let signer_result = self
             .signer

@@ -36,9 +36,9 @@ use crate::storage::action_types::{
 use crate::storage::find_args::{
     CertificatePartial, FindCertificateFieldsArgs, FindCertificatesArgs, FindMonitorEventsArgs,
     FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs,
-    FindSettingsArgs, FindSyncStatesArgs, FindTransactionsArgs, OutputBasketPartial,
-    OutputPartial, ProvenTxPartial, ProvenTxReqPartial, PurgeParams, SettingsPartial,
-    SyncStatePartial, TransactionPartial, UserPartial,
+    FindSettingsArgs, FindSyncStatesArgs, FindTransactionsArgs, OutputBasketPartial, OutputPartial,
+    ProvenTxPartial, ProvenTxReqPartial, PurgeParams, SettingsPartial, SyncStatePartial,
+    TransactionPartial, UserPartial,
 };
 use crate::storage::sync::get_sync_chunk::{GetSyncChunkArgs, SyncChunkOffsets};
 use crate::storage::sync::request_args::{RequestSyncChunkArgs, SyncChunkOffset};
@@ -48,8 +48,8 @@ use crate::storage::traits::provider::StorageProvider;
 use crate::storage::traits::reader::StorageReader;
 use crate::storage::traits::reader_writer::StorageReaderWriter;
 use crate::storage::traits::scope::resolve_user_scope;
-use crate::storage::TrxToken;
 use crate::storage::verify_one_or_none;
+use crate::storage::TrxToken;
 use crate::tables::{
     Certificate, CertificateField, MonitorEvent, Output, OutputBasket, ProvenTx, ProvenTxReq,
     Settings, SyncState, Transaction, User,
@@ -928,9 +928,10 @@ impl<T: StorageProvider> WalletStorageProvider for T {
     ) -> WalletResult<i64> {
         let scope = resolve_user_scope(self, auth).await?;
         let certifier_hex = args.certifier.to_der_hex();
-        let cert_type_b64 = base64::engine::general_purpose::STANDARD.encode(args.cert_type.bytes());
+        let cert_type_b64 =
+            base64::engine::general_purpose::STANDARD.encode(args.cert_type.bytes());
         let serial_number_b64 =
-            base64::engine::general_purpose::STANDARD.encode(&args.serial_number.0);
+            base64::engine::general_purpose::STANDARD.encode(args.serial_number.0);
 
         // Only the caller's own non-deleted certificate is eligible: a foreign
         // user's matching (certifier, serial, type) triple looks like "not found".
@@ -1098,12 +1099,17 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             )
             .await?;
 
-            let basket = baskets.into_iter().next().ok_or_else(|| {
-                WalletError::InvalidParameter {
-                    parameter: "basket".to_string(),
-                    must_be: format!("an existing basket owned by the user (got '{}')", args.basket),
-                }
-            })?;
+            let basket =
+                baskets
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| WalletError::InvalidParameter {
+                        parameter: "basket".to_string(),
+                        must_be: format!(
+                            "an existing basket owned by the user (got '{}')",
+                            args.basket
+                        ),
+                    })?;
 
             if output.basket_id != Some(basket.basket_id) {
                 return Err(WalletError::InvalidParameter {
@@ -1317,9 +1323,12 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             // EntitySyncState.fromStorage parses the stored syncMap (EntitySyncState.ts:51)
             // and processSyncChunk writes it back (line 411). Rebuilding a fresh
             // SyncMap each chunk discards cross-chunk FK mappings and offsets.
-            let (user, _) =
-                StorageReaderWriter::find_or_insert_user(self, &chunk.user_identity_key, Some(&trx))
-                    .await?;
+            let (user, _) = StorageReaderWriter::find_or_insert_user(
+                self,
+                &chunk.user_identity_key,
+                Some(&trx),
+            )
+            .await?;
             let existing = verify_one_or_none(
                 StorageReader::find_sync_states(
                     self,

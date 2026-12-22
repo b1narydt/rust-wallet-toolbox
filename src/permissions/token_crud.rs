@@ -1641,7 +1641,10 @@ mod tests {
         assert_eq!(parse_strict_outpoint(&format!("{txid}.0")), Some((txid, 0)));
         assert_eq!(parse_strict_outpoint("abc123.5"), None);
         assert_eq!(parse_strict_outpoint("noDotHere"), None);
-        assert_eq!(parse_strict_outpoint(&format!("{}.01", "a".repeat(64))), None);
+        assert_eq!(
+            parse_strict_outpoint(&format!("{}.01", "a".repeat(64))),
+            None
+        );
     }
 
     #[test]

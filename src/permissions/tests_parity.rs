@@ -249,9 +249,11 @@ impl WalletInterface for StatefulWallet {
         for inp in args.inputs.as_deref().unwrap_or(&[]) {
             spent_outpoints.push(inp.outpoint.clone());
             let (src_txid, vout) = inp.outpoint.split_once('.').unwrap_or(("", "0"));
-            let mut tx_in = TransactionInput::default();
-            tx_in.source_txid = Some(src_txid.to_string());
-            tx_in.source_output_index = vout.parse::<u32>().unwrap_or(0);
+            let tx_in = TransactionInput {
+                source_txid: Some(src_txid.to_string()),
+                source_output_index: vout.parse::<u32>().unwrap_or(0),
+                ..Default::default()
+            };
             tx.inputs.push(tx_in);
         }
 

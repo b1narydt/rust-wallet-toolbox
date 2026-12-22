@@ -39,10 +39,7 @@ fn random_bytes_base64(n: usize) -> String {
 }
 
 /// Extract the block leaf index (`offset`) of `txid` from level 0 of a `MerklePath`.
-fn merkle_path_leaf_index(
-    bump: &bsv::transaction::merkle_path::MerklePath,
-    txid: &str,
-) -> i32 {
+fn merkle_path_leaf_index(bump: &bsv::transaction::merkle_path::MerklePath, txid: &str) -> i32 {
     bump.path
         .first()
         .and_then(|leaves| {
@@ -180,9 +177,7 @@ fn append_history_note(existing_history: &str, note: serde_json::Value) -> Strin
         _ => serde_json::json!({ "notes": [] }),
     };
     if let Some(obj) = history.as_object_mut() {
-        let notes = obj
-            .entry("notes")
-            .or_insert_with(|| serde_json::json!([]));
+        let notes = obj.entry("notes").or_insert_with(|| serde_json::json!([]));
         if !notes.is_array() {
             *notes = serde_json::json!([]);
         }
@@ -552,9 +547,7 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                     proven_tx_id: merged_proven_tx_id,
                     ..Default::default()
                 };
-                storage
-                    .update_transaction(tid, &update, active_trx)
-                    .await?;
+                storage.update_transaction(tid, &update, active_trx).await?;
             }
             tid
         } else {
@@ -638,9 +631,8 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                             },
                             ..Default::default()
                         };
-                        let eo = verify_one_or_none(
-                            storage.find_outputs(&find_out, active_trx).await?,
-                        )?;
+                        let eo =
+                            verify_one_or_none(storage.find_outputs(&find_out, active_trx).await?)?;
 
                         if let Some(existing_output) = eo {
                             if existing_output.basket_id == Some(default_basket.basket_id) {
@@ -720,9 +712,8 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                             },
                             ..Default::default()
                         };
-                        let eo = verify_one_or_none(
-                            storage.find_outputs(&find_out, active_trx).await?,
-                        )?;
+                        let eo =
+                            verify_one_or_none(storage.find_outputs(&find_out, active_trx).await?)?;
 
                         if let Some(existing_output) = eo {
                             let update = OutputPartial {

@@ -279,9 +279,8 @@ impl PostBeefProvider for ArcadeProvider {
             .map(|(index, tx_outcome)| match tx_outcome {
                 Some((tr, err_desc)) => {
                     if tr.status != "success" && first_error.is_none() {
-                        first_error = err_desc.or_else(|| {
-                            Some(format!("Arcade rejected transaction {}", tr.txid))
-                        });
+                        first_error = err_desc
+                            .or_else(|| Some(format!("Arcade rejected transaction {}", tr.txid)));
                     }
                     tr
                 }

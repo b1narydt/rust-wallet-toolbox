@@ -282,9 +282,9 @@ impl WalletAuthenticationManager {
 
         let (initial_state, initial_key) = if let Some(snapshot_bytes) = state_snapshot {
             let snapshot: StateSnapshot = serde_json::from_slice(&snapshot_bytes)?;
-            let key = snapshot.presentation_key.filter(|k| {
-                k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())
-            });
+            let key = snapshot
+                .presentation_key
+                .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
             // Never enter `Authenticated` when `inner` is `None`.
             let safe_state = match snapshot.auth_state {
                 AuthState::Authenticated => AuthState::Unauthenticated,
@@ -456,10 +456,9 @@ impl WalletAuthenticationManager {
         let presentation_key_hex = match result.presentation_key {
             Some(pk) => pk,
             None => {
-                return Err(
-                    self.fail_auth("No presentation key returned from WAB".to_string())
-                        .await,
-                )
+                return Err(self
+                    .fail_auth("No presentation key returned from WAB".to_string())
+                    .await)
             }
         };
 
@@ -480,8 +479,10 @@ impl WalletAuthenticationManager {
         };
 
         let presentation_hash = sha256(&presentation_key_bytes);
-        let presentation_hash_hex: String =
-            presentation_hash.iter().map(|b| format!("{b:02x}")).collect();
+        let presentation_hash_hex: String = presentation_hash
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
 
         // Check for an existing UMP token before deciding whether this is a new
         // or existing user. Never overwrite an existing user's UMP token!
@@ -554,7 +555,9 @@ impl WalletAuthenticationManager {
                 Ok(k) => k,
                 Err(e) => {
                     return Err(self
-                        .fail_auth(format!("Failed to derive root privileged key during auth: {e}"))
+                        .fail_auth(format!(
+                            "Failed to derive root privileged key during auth: {e}"
+                        ))
                         .await);
                 }
             };
@@ -721,9 +724,10 @@ impl WalletAuthenticationManager {
         })?;
 
         // Bounds-checked lookup of source output on input 0 (never panics on OOB vout).
-        let input0 = tx.inputs.first().ok_or_else(|| {
-            WalletError::Internal("Faucet signable tx has no inputs".to_string())
-        })?;
+        let input0 = tx
+            .inputs
+            .first()
+            .ok_or_else(|| WalletError::Internal("Faucet signable tx has no inputs".to_string()))?;
         let stx = input0.source_transaction.as_ref().ok_or_else(|| {
             WalletError::Internal(
                 "Faucet signable tx missing source transaction on input 0".to_string(),

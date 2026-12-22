@@ -95,10 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -----------------------------------------------------------------------
     // 2. Write examples/.env
     // -----------------------------------------------------------------------
-    let chain_str = match chain {
-        Chain::Main => "main",
-        Chain::Test => "test",
-    };
+    let chain_str = chain.to_string();
     let env_content = format!(
         "BSV_CHAIN={}\nBSV_PRIVATE_KEY={}\nBSV_PRIVATE_KEY_2={}\n",
         chain_str,

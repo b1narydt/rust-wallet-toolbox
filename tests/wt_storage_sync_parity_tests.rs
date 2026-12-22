@@ -304,12 +304,7 @@ impl WalletServices for ConfigurableServices {
         String::new()
     }
 
-    async fn is_utxo(
-        &self,
-        _locking_script: &[u8],
-        _txid: &str,
-        _vout: u32,
-    ) -> WalletResult<bool> {
+    async fn is_utxo(&self, _locking_script: &[u8], _txid: &str, _vout: u32) -> WalletResult<bool> {
         Ok(true)
     }
 }
@@ -666,7 +661,11 @@ async fn p0_2_tenant_isolation_sync_manager_and_send_with() {
     let (alice, _) = storage.find_or_insert_user(ID_ALICE, None).await.unwrap();
     let (bob, _) = storage.find_or_insert_user(ID_BOB, None).await.unwrap();
     let now = Utc::now().naive_utc();
-    let local_sik = storage.get_settings(None).await.unwrap().storage_identity_key;
+    let local_sik = storage
+        .get_settings(None)
+        .await
+        .unwrap()
+        .storage_identity_key;
 
     // 1. Cross-tenant chunk.user hijack in process_sync_chunk is rejected.
     let mut sync_map = SyncMap::new();
@@ -1291,7 +1290,10 @@ async fn p0_5_and_p1_2_process_action_history_abort_and_spendable() {
         )
         .await
         .unwrap();
-    let rec = outs.iter().find(|o| o.output_id == recipient_out_id).unwrap();
+    let rec = outs
+        .iter()
+        .find(|o| o.output_id == recipient_out_id)
+        .unwrap();
     let chg = outs.iter().find(|o| o.output_id == change_out_id).unwrap();
     assert!(!rec.spendable, "recipient output must stay spendable=false");
     assert!(chg.spendable, "change output must become spendable=true");
@@ -1363,9 +1365,7 @@ async fn p0_6_and_p1_3_p1_4_internalize_multitenant_hydration_and_index() {
     full_beef
         .txs
         .push(BeefTx::from_tx(parent_tx.clone(), Some(0)).unwrap());
-    full_beef
-        .txs
-        .push(BeefTx::from_tx(child_tx, None).unwrap());
+    full_beef.txs.push(BeefTx::from_tx(child_tx, None).unwrap());
     let full_atomic_bytes = full_beef.to_binary_atomic(&child_txid).unwrap();
 
     let services = ConfigurableServices::accept_all().with_allowed_root(800_200, parent_root);
@@ -1421,7 +1421,10 @@ async fn p0_6_and_p1_3_p1_4_internalize_multitenant_hydration_and_index() {
     .await
     .unwrap();
     assert!(bob_res.accepted);
-    assert_eq!(bob_res.satoshis, 0, "BasketInsertion does not change default balance");
+    assert_eq!(
+        bob_res.satoshis, 0,
+        "BasketInsertion does not change default balance"
+    );
     let bob_outs = storage
         .find_outputs(
             &FindOutputsArgs {
@@ -1509,9 +1512,7 @@ async fn p0_6_and_p1_3_p1_4_internalize_multitenant_hydration_and_index() {
     // #68: BRC-96 txid-only ancestor hydration from local proven_txs!
     let (child2_tx, _, child2_txid) = make_bsv_tx(&parent_txid, &[(3000, SCRIPT_A)]);
     let mut txid_only_beef = Beef::new(BEEF_V2);
-    txid_only_beef
-        .txs
-        .push(BeefTx::from_txid(parent_txid));
+    txid_only_beef.txs.push(BeefTx::from_txid(parent_txid));
     txid_only_beef
         .txs
         .push(BeefTx::from_tx(child2_tx, None).unwrap());
@@ -1608,13 +1609,10 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
         serial_number: SerialNumber(raw_serial),
         certifier: certifier_pk,
     };
-    let rows_affected = wallet_provider::WalletStorageProvider::relinquish_certificate(
-        &storage,
-        &auth,
-        &rel_args,
-    )
-    .await
-    .unwrap();
+    let rows_affected =
+        wallet_provider::WalletStorageProvider::relinquish_certificate(&storage, &auth, &rel_args)
+            .await
+            .unwrap();
     assert_eq!(rows_affected, 1);
 
     // Verify soft-deleted.
@@ -1634,13 +1632,10 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
     assert!(cert_after[0].is_deleted);
 
     // Calling relinquish_certificate again on the already-deleted cert returns InvalidParameter.
-    let dup_err = wallet_provider::WalletStorageProvider::relinquish_certificate(
-        &storage,
-        &auth,
-        &rel_args,
-    )
-    .await
-    .expect_err("already deleted certificate must error");
+    let dup_err =
+        wallet_provider::WalletStorageProvider::relinquish_certificate(&storage, &auth, &rel_args)
+            .await
+            .expect_err("already deleted certificate must error");
     assert!(matches!(dup_err, WalletError::InvalidParameter { .. }));
 
     // P0-8: relinquish_output validates basket ownership and clears basket_id to NULL.
@@ -1722,7 +1717,10 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
     )
     .await
     .expect_err("wrong basket must be rejected");
-    assert!(matches!(wrong_basket_err, WalletError::InvalidParameter { .. }));
+    assert!(matches!(
+        wrong_basket_err,
+        WalletError::InvalidParameter { .. }
+    ));
 
     // Nonexistent basket must be rejected.
     let missing_basket_err = wallet_provider::WalletStorageProvider::relinquish_output(
@@ -1735,7 +1733,10 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
     )
     .await
     .expect_err("missing basket must be rejected");
-    assert!(matches!(missing_basket_err, WalletError::InvalidParameter { .. }));
+    assert!(matches!(
+        missing_basket_err,
+        WalletError::InvalidParameter { .. }
+    ));
 
     // Correct basket succeeds and clears basket_id to NULL (None), NOT Some(0)!
     let out_rows = wallet_provider::WalletStorageProvider::relinquish_output(
@@ -2004,8 +2005,15 @@ async fn p0_9_purge_data_preserves_live_utxos_and_spv_ancestors() {
         )
         .await
         .unwrap();
-    assert_eq!(proven_txs.len(), 1, "completed transaction must NOT be deleted");
-    assert_eq!(proven_txs[0].raw_tx, None, "raw_tx should be scrubbed to NULL");
+    assert_eq!(
+        proven_txs.len(),
+        1,
+        "completed transaction must NOT be deleted"
+    );
+    assert_eq!(
+        proven_txs[0].raw_tx, None,
+        "raw_tx should be scrubbed to NULL"
+    );
     assert_eq!(
         proven_txs[0].input_beef, None,
         "input_beef should be scrubbed to NULL"
@@ -2595,12 +2603,8 @@ fn p1_8_storage_client_url_and_rpc_parsing() {
     assert!(matches!(werr_data, WalletError::InvalidParameter { .. }));
 
     // JSON-RPC parsing: mismatched id rejected.
-    let id_err = parse_rpc_response(
-        200,
-        br#"{"jsonrpc":"2.0","id":99,"result":1}"#,
-        7,
-    )
-    .expect_err("mismatched JSON-RPC id must error");
+    let id_err = parse_rpc_response(200, br#"{"jsonrpc":"2.0","id":99,"result":1}"#, 7)
+        .expect_err("mismatched JSON-RPC id must error");
     assert!(matches!(id_err, WalletError::Internal(_)));
 
     // JSON-RPC parsing: void method (`destroy`) without "result" returns Ok(None).
@@ -2628,8 +2632,7 @@ async fn p1_9_p1_10_p1_11_p1_12_p1_14_settings_serde_and_active_storage() {
     assert!(created);
     assert_eq!(user.active_storage, sik);
 
-    let provider: Arc<dyn wallet_provider::WalletStorageProvider> =
-        Arc::new(setup_storage().await);
+    let provider: Arc<dyn wallet_provider::WalletStorageProvider> = Arc::new(setup_storage().await);
     let mgr = WalletStorageManager::new(ID_ALICE.to_string(), Some(provider), vec![]);
     mgr.make_available().await.unwrap();
     assert!(mgr.is_active_enabled().await);
@@ -2681,7 +2684,11 @@ async fn p1_9_p1_10_p1_11_p1_12_p1_14_settings_serde_and_active_storage() {
 async fn p1_13_sync_atomicity_autostate_and_nullable_output_merge() {
     let storage = setup_storage().await;
     let (alice, _) = storage.find_or_insert_user(ID_ALICE, None).await.unwrap();
-    let local_sik = storage.get_settings(None).await.unwrap().storage_identity_key;
+    let local_sik = storage
+        .get_settings(None)
+        .await
+        .unwrap()
+        .storage_identity_key;
     let now = Utc::now().naive_utc();
 
     // 1. Atomic rollback: chunk inserts a valid OutputBasket AND then an Output with a
@@ -2748,15 +2755,11 @@ async fn p1_13_sync_atomicity_autostate_and_nullable_output_merge() {
         max_items: 100,
         offsets: vec![],
     };
-    assert!(
-        wallet_provider::WalletStorageProvider::process_sync_chunk(
-            &storage,
-            &req_args,
-            &bad_chunk,
-        )
-        .await
-        .is_err()
-    );
+    assert!(wallet_provider::WalletStorageProvider::process_sync_chunk(
+        &storage, &req_args, &bad_chunk,
+    )
+    .await
+    .is_err());
     let baskets_after_rollback = storage
         .find_output_baskets(
             &FindOutputBasketsArgs {

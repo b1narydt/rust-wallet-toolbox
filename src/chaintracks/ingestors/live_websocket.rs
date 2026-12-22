@@ -203,7 +203,9 @@ impl LiveWebSocketIngestor {
     fn ws_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_WS_URL_MAIN,
-            Chain::Test => WOC_WS_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_WS_URL_TEST
+            }
         }
     }
 
@@ -211,7 +213,9 @@ impl LiveWebSocketIngestor {
     fn api_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_API_URL_MAIN,
-            Chain::Test => WOC_API_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_API_URL_TEST
+            }
         }
     }
 
@@ -335,9 +339,7 @@ impl LiveWebSocketIngestor {
             WalletError::NetworkChain(format!("Invalid WebSocket request URL: {e}"))
         })?;
         if let Some(ref api_key) = self.options.api_key {
-            if let Ok(val) =
-                tokio_tungstenite::tungstenite::http::HeaderValue::from_str(api_key)
-            {
+            if let Ok(val) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(api_key) {
                 request.headers_mut().insert("woc-api-key", val);
             }
         }
@@ -356,13 +358,17 @@ impl LiveWebSocketIngestor {
                 r#"{"connect":{"name":"bsv-wallet-toolbox"},"id":1}"#.to_string(),
             ))
             .await
-            .map_err(|e| WalletError::NetworkChain(format!("WebSocket connect frame failed: {e}")))?;
+            .map_err(|e| {
+                WalletError::NetworkChain(format!("WebSocket connect frame failed: {e}"))
+            })?;
         write
             .send(Message::Text(
                 r#"{"subscribe":{"channel":"blockHeaders"},"id":2}"#.to_string(),
             ))
             .await
-            .map_err(|e| WalletError::NetworkChain(format!("WebSocket subscribe frame failed: {e}")))?;
+            .map_err(|e| {
+                WalletError::NetworkChain(format!("WebSocket subscribe frame failed: {e}"))
+            })?;
 
         let mut last_message_time = std::time::Instant::now();
         let idle_timeout = std::time::Duration::from_millis(self.options.idle_timeout_ms);

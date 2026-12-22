@@ -265,7 +265,10 @@ pub async fn confirm_double_spend(
         if res.status != "success" {
             return DoubleSpendConfirmation::Inconclusive;
         }
-        let matching = res.results.iter().find(|r| r.txid.eq_ignore_ascii_case(txid));
+        let matching = res
+            .results
+            .iter()
+            .find(|r| r.txid.eq_ignore_ascii_case(txid));
         match matching.map(|r| r.status.as_str()) {
             Some("mined") | Some("known") => {
                 return DoubleSpendConfirmation::OnChain;

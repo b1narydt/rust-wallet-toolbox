@@ -218,7 +218,8 @@ impl BulkHeaderFileInfo {
     /// `to_height` was omitted (0) in a production CDN manifest.
     pub fn effective_to_height(&self) -> u32 {
         if self.to_height == 0 && self.count > 0 {
-            self.from_height.saturating_add(self.count.saturating_sub(1))
+            self.from_height
+                .saturating_add(self.count.saturating_sub(1))
         } else {
             self.to_height
         }

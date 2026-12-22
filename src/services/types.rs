@@ -635,7 +635,7 @@ impl From<Chain> for ServicesConfig {
                 Some("https://arc.gorillapool.io".to_string()),
                 "https://mainnet-chaintracks.babbage.systems".to_string(),
             ),
-            Chain::Test => (
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => (
                 "https://arc-test.taal.com".to_string(),
                 None,
                 "https://testnet-chaintracks.babbage.systems".to_string(),

@@ -81,9 +81,7 @@ mod wt_core_signer_parity_tests {
         filter_certificates_by_attributes, filter_certificates_by_identity_key,
         parse_results_with_tracker, transform_verifiable_certificates_with_trust_paged,
     };
-    use bsv_wallet_toolbox::wallet::settings::{
-        default_settings, TrustSettings, TrustedCertifier,
-    };
+    use bsv_wallet_toolbox::wallet::settings::{default_settings, TrustSettings, TrustedCertifier};
     use bsv_wallet_toolbox::wallet::setup::{SetupWallet, WalletBuilder};
     use bsv_wallet_toolbox::wallet::types::{AuthId, WalletArgs};
     use bsv_wallet_toolbox::wallet::validation::{canonical_originator, validate_originator};
@@ -498,14 +496,13 @@ mod wt_core_signer_parity_tests {
         let certifier_wallet = ProtoWallet::new(certifier_key.clone());
         let certifier_pub = certifier_key.to_public_key();
 
-        let (certificate_fields, master_keyring) =
-            MasterCertificate::create_certificate_fields(
-                &plain_fields,
-                &certifier_wallet,
-                &subject_pub,
-            )
-            .await
-            .expect("create encrypted certificate fields");
+        let (certificate_fields, master_keyring) = MasterCertificate::create_certificate_fields(
+            &plain_fields,
+            &certifier_wallet,
+            &subject_pub,
+        )
+        .await
+        .expect("create encrypted certificate fields");
 
         let serial = SerialNumber([0x42u8; 32]);
         let cert_type = CertificateType([0x11u8; 32]);
@@ -557,8 +554,7 @@ mod wt_core_signer_parity_tests {
 
         let mut fields = IndexMap::new();
         fields.insert("email".to_string(), "alice@example.com".to_string());
-        let mut args =
-            issue_signed_direct_cert_args(subject_pub, certifier_key, fields).await;
+        let mut args = issue_signed_direct_cert_args(subject_pub, certifier_key, fields).await;
         // Corrupt the signature bytes.
         args.signature = Some(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
 
@@ -597,8 +593,7 @@ mod wt_core_signer_parity_tests {
 
         let mut fields = IndexMap::new();
         fields.insert("name".to_string(), "Alice".to_string());
-        let mut args =
-            issue_signed_direct_cert_args(subject_pub, certifier_key, fields).await;
+        let mut args = issue_signed_direct_cert_args(subject_pub, certifier_key, fields).await;
         // Tamper with keyring_for_subject so field decryption fails.
         args.keyring_for_subject = Some(IndexMap::new());
 
@@ -630,12 +625,9 @@ mod wt_core_signer_parity_tests {
         plain_fields.insert("email".to_string(), "alice@example.com".to_string());
         plain_fields.insert("handle".to_string(), "@alice".to_string());
 
-        let args = issue_signed_direct_cert_args(
-            subject_pub.clone(),
-            certifier_key.clone(),
-            plain_fields,
-        )
-        .await;
+        let args =
+            issue_signed_direct_cert_args(subject_pub.clone(), certifier_key.clone(), plain_fields)
+                .await;
 
         let acquired = setup
             .wallet
@@ -1001,8 +993,12 @@ mod wt_core_signer_parity_tests {
         ];
 
         // Page 1: offset=0, limit=1
-        let page1 =
-            transform_verifiable_certificates_with_trust_paged(&trust_settings, &certs, Some(0), Some(1));
+        let page1 = transform_verifiable_certificates_with_trust_paged(
+            &trust_settings,
+            &certs,
+            Some(0),
+            Some(1),
+        );
         assert_eq!(
             page1.total_certificates, 2,
             "Only the 2 certs for subj_valid should meet threshold; single certifier cannot inflate trust"
@@ -1014,8 +1010,12 @@ mod wt_core_signer_parity_tests {
         );
 
         // Page 2: offset=1, limit=1
-        let page2 =
-            transform_verifiable_certificates_with_trust_paged(&trust_settings, &certs, Some(1), Some(1));
+        let page2 = transform_verifiable_certificates_with_trust_paged(
+            &trust_settings,
+            &certs,
+            Some(1),
+            Some(1),
+        );
         assert_eq!(page2.total_certificates, 2);
         assert_eq!(page2.certificates.len(), 1);
         assert!(
@@ -1246,20 +1246,12 @@ mod wt_core_signer_parity_tests {
             sw_res.txid.is_none(),
             "sendWith-only action must not fabricate a new txid"
         );
-        let sw_results = sw_res
-            .send_with_results
-            .expect("send_with_results present");
+        let sw_results = sw_res.send_with_results.expect("send_with_results present");
         assert_eq!(sw_results.len(), 1);
         assert_eq!(sw_results[0].txid, nosend_txid);
         assert_eq!(sw_results[0].status, ActionResultStatus::Unproven);
 
-        let all_posted: Vec<String> = posted
-            .lock()
-            .unwrap()
-            .iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let all_posted: Vec<String> = posted.lock().unwrap().iter().flatten().cloned().collect();
         assert!(
             all_posted.contains(&nosend_txid),
             "post_beef must have been called with the noSend txid"
@@ -1608,10 +1600,9 @@ mod wt_core_signer_parity_tests {
         })
         .expect("Wallet::new succeeds when services match Chain::Main");
 
-        let err = wallet
-            .verify_storage_chain()
-            .await
-            .expect_err("verify_storage_chain must reject Chain::Test storage on Chain::Main wallet");
+        let err = wallet.verify_storage_chain().await.expect_err(
+            "verify_storage_chain must reject Chain::Test storage on Chain::Main wallet",
+        );
         assert!(
             matches!(err, WalletError::NetworkChain(_)),
             "Expected WalletError::NetworkChain, got {err:?}"

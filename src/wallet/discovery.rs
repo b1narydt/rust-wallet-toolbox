@@ -723,7 +723,10 @@ fn base64_decode_exact_32(s: &str, field: &str) -> Result<[u8; 32], WalletError>
         .decode(s)
         .map_err(|e| WalletError::Internal(format!("Invalid base64 for {field}: {e}")))?;
     decoded.try_into().map_err(|v: Vec<u8>| {
-        WalletError::Internal(format!("Invalid {field} length: expected 32 bytes, got {}", v.len()))
+        WalletError::Internal(format!(
+            "Invalid {field} length: expected 32 bytes, got {}",
+            v.len()
+        ))
     })
 }
 

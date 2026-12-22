@@ -63,7 +63,9 @@ pub async fn validate_canonical_merkle_path(
     chain_tracker: &dyn ChainTracker,
 ) -> WalletResult<VerifiedMerkleProof> {
     let merkle_path = MerklePath::from_binary(&mut std::io::Cursor::new(merkle_path_bytes))
-        .map_err(|e| WalletError::Internal(format!("Invalid merkle path binary for {txid}: {e}")))?;
+        .map_err(|e| {
+            WalletError::Internal(format!("Invalid merkle path binary for {txid}: {e}"))
+        })?;
 
     let level0 = merkle_path.path.first().ok_or_else(|| {
         WalletError::Internal(format!("Merkle path for {txid} has empty path levels"))
@@ -186,7 +188,10 @@ fn validate_status_for_txids_result(
         match entry.status.as_str() {
             "mined" => {
                 if entry.depth.unwrap_or(0) == 0 {
-                    return Err(format!("mined txid {txid} has invalid depth {:?}", entry.depth));
+                    return Err(format!(
+                        "mined txid {txid} has invalid depth {:?}",
+                        entry.depth
+                    ));
                 }
             }
             "known" | "unknown" => {}
@@ -287,7 +292,10 @@ impl Services {
         let mut get_merkle_path_coll =
             ServiceCollection::<dyn GetMerklePathProvider>::new("getMerklePath");
         if let Some(ref arcade) = arcade_provider {
-            get_merkle_path_coll.add_arc("Arcade", Arc::clone(arcade) as Arc<dyn GetMerklePathProvider>);
+            get_merkle_path_coll.add_arc(
+                "Arcade",
+                Arc::clone(arcade) as Arc<dyn GetMerklePathProvider>,
+            );
         }
         get_merkle_path_coll.add_arc(
             "WhatsOnChain",
@@ -337,10 +345,7 @@ impl Services {
             Arc::clone(&arc_taal_provider) as Arc<dyn PostBeefProvider>,
         );
         if let Some(ref bitails) = bitails_provider {
-            post_beef_coll.add_arc(
-                "Bitails",
-                Arc::clone(bitails) as Arc<dyn PostBeefProvider>,
-            );
+            post_beef_coll.add_arc("Bitails", Arc::clone(bitails) as Arc<dyn PostBeefProvider>);
         }
         post_beef_coll.add_arc(
             "WhatsOnChain",
@@ -504,12 +509,17 @@ impl Services {
             if current.height == 0 {
                 break;
             }
-            let prev = match self.chain_tracker.hash_to_header(&current.previous_hash).await {
+            let prev = match self
+                .chain_tracker
+                .hash_to_header(&current.previous_hash)
+                .await
+            {
                 Ok(h) => h,
-                Err(_) => self
-                    .chain_tracker
-                    .get_header_for_height(current.height - 1)
-                    .await?,
+                Err(_) => {
+                    self.chain_tracker
+                        .get_header_for_height(current.height - 1)
+                        .await?
+                }
             };
             times.push(prev.time);
             current = prev;
@@ -600,7 +610,8 @@ impl WalletServices for Services {
                         return validated_result;
                     }
                     Err(e) => {
-                        let err_msg = format!("Non-canonical merkle path from {provider_name}: {e}");
+                        let err_msg =
+                            format!("Non-canonical merkle path from {provider_name}: {e}");
                         tracing::warn!("{err_msg}");
                         let mut coll = self
                             .get_merkle_path
@@ -876,9 +887,10 @@ impl WalletServices for Services {
                 .get_status_for_txids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let err_str = result.error.clone().or_else(|| {
-                validate_status_for_txids_result(&result, txids).err()
-            });
+            let err_str = result
+                .error
+                .clone()
+                .or_else(|| validate_status_for_txids_result(&result, txids).err());
             if let Some(ref msg) = err_str {
                 let call = ServiceCall {
                     when: start,
@@ -1057,44 +1069,32 @@ impl WalletServices for Services {
     fn get_services_call_history(&self, reset: bool) -> ServicesCallHistory {
         // Collections use std::sync::Mutex and are never held across .await,
         // so locking here is fast and never drops telemetry.
-        let mut services = Vec::with_capacity(6);
-
-        services.push(
+        let services = vec![
             self.get_merkle_path
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_service_call_history(reset),
-        );
-        services.push(
             self.get_raw_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_service_call_history(reset),
-        );
-        services.push(
             self.post_beef
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_service_call_history(reset),
-        );
-        services.push(
             self.get_utxo_status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_service_call_history(reset),
-        );
-        services.push(
             self.get_status_for_txids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_service_call_history(reset),
-        );
-        services.push(
             self.get_script_hash_history
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_service_call_history(reset),
-        );
+        ];
 
         ServicesCallHistory { services }
     }
@@ -1133,9 +1133,10 @@ impl WalletServices for Services {
             OutputUtxoVerdict::Spent => Ok(false),
             OutputUtxoVerdict::Unknown => Err(WalletError::Internal(format!(
                 "Inconclusive UTXO status for {outpoint}: {}",
-                result
-                    .error
-                    .unwrap_or_else(|| format!("provider '{}' returned status '{}'", result.name, result.status))
+                result.error.unwrap_or_else(|| format!(
+                    "provider '{}' returned status '{}'",
+                    result.name, result.status
+                ))
             ))),
         }
     }
@@ -1605,9 +1606,9 @@ where
             MerklePath::from_binary(&mut std::io::Cursor::new(&mp_bytes)).map_err(|e| {
                 WalletError::Internal(format!("Failed to parse merkle path for {txid}: {e}"))
             })?;
-        let bump_index = beef.merge_bump(&merkle_path).map_err(|e| {
-            WalletError::Internal(format!("Failed to merge bump for {txid}: {e}"))
-        })?;
+        let bump_index = beef
+            .merge_bump(&merkle_path)
+            .map_err(|e| WalletError::Internal(format!("Failed to merge bump for {txid}: {e}")))?;
         let beef_tx = BeefTx::from_tx(tx, Some(bump_index)).map_err(|e| {
             WalletError::Internal(format!("Failed to build BeefTx for {txid}: {e}"))
         })?;

@@ -62,7 +62,9 @@ impl Bitails {
     pub fn new(chain: Chain, api_key: Option<String>, client: reqwest::Client) -> Self {
         let base_url = match chain {
             Chain::Main => "https://api.bitails.io".to_string(),
-            Chain::Test => "https://test-api.bitails.io".to_string(),
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                "https://test-api.bitails.io".to_string()
+            }
         };
         Self::with_base_url(chain, base_url, api_key, client)
     }
@@ -356,7 +358,8 @@ impl PostBeefProvider for Bitails {
         {
             result.status = "success".to_string();
         } else if result.error.is_none() {
-            result.error = Some("One or more transactions failed to broadcast via Bitails".to_string());
+            result.error =
+                Some("One or more transactions failed to broadcast via Bitails".to_string());
         }
 
         result

@@ -491,10 +491,7 @@ impl PostBeefProvider for ArcProvider {
                 match response.json::<ArcResponse>().await {
                     Ok(arc_resp) => {
                         let tx_status = arc_resp.tx_status.unwrap_or_default();
-                        let extra_info = arc_resp
-                            .extra_info
-                            .or(arc_resp.detail)
-                            .or(arc_resp.title);
+                        let extra_info = arc_resp.extra_info.or(arc_resp.detail).or(arc_resp.title);
                         let primary_txid = if arc_resp.txid.is_empty() {
                             txids.first().cloned().unwrap_or_default()
                         } else {

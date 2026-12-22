@@ -15,6 +15,16 @@ pub enum Chain {
     Main,
     /// BSV testnet
     Test,
+    /// BSV Scaling Test Network
+    Stn,
+    /// BSV Teranode Test Network
+    Ttn,
+    /// BSV Teranode Scaling Test Network
+    Tstn,
+    /// Local regression test network
+    Regtest,
+    /// In-memory mock chain
+    Mock,
 }
 
 /// Indicates who provides the storage backend.
@@ -36,3 +46,31 @@ pub enum StorageProvidedBy {
 impl_sqlx_string_enum!(Chain);
 #[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 impl_sqlx_string_enum!(StorageProvidedBy);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn test_chain_all_seven_variants_roundtrip() {
+        let cases = [
+            (Chain::Main, "main"),
+            (Chain::Test, "test"),
+            (Chain::Stn, "stn"),
+            (Chain::Ttn, "ttn"),
+            (Chain::Tstn, "tstn"),
+            (Chain::Regtest, "regtest"),
+            (Chain::Mock, "mock"),
+        ];
+
+        for (variant, expected) in cases {
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(Chain::from_str(expected).unwrap(), variant);
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{}\"", expected));
+            let parsed: Chain = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, variant);
+        }
+    }
+}

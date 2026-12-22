@@ -319,7 +319,8 @@ impl WhatsOnChain {
     pub fn new(chain: Chain, api_key: Option<String>, client: reqwest::Client) -> Self {
         let network = match chain {
             Chain::Main => "main",
-            Chain::Test => "test",
+            Chain::Stn => "stn",
+            Chain::Test | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => "test",
         };
         let base_url = format!("https://api.whatsonchain.com/v1/bsv/{network}");
         Self::with_base_url(chain, base_url, api_key, client)

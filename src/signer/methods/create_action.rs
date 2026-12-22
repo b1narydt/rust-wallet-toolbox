@@ -169,10 +169,7 @@ pub(crate) async fn reconcile_proven_send_with_results(
 }
 
 /// Classify `PostBeefResult` entries scoped to a single `txid` within a batch.
-fn classify_broadcast_results_for_txid(
-    results: &[PostBeefResult],
-    txid: &str,
-) -> BroadcastOutcome {
+fn classify_broadcast_results_for_txid(results: &[PostBeefResult], txid: &str) -> BroadcastOutcome {
     let scoped: Vec<PostBeefResult> = results
         .iter()
         .map(|pr| {
@@ -218,11 +215,9 @@ pub(crate) async fn broadcast_and_review_action(
     is_send_with: bool,
     initial_send_with_results: Option<Vec<SendWithResult>>,
 ) -> WalletResult<(Vec<SendWithResult>, Vec<ReviewActionResult>)> {
-    let mut send_with_results = reconcile_proven_send_with_results(
-        storage,
-        initial_send_with_results.unwrap_or_default(),
-    )
-    .await?;
+    let mut send_with_results =
+        reconcile_proven_send_with_results(storage, initial_send_with_results.unwrap_or_default())
+            .await?;
 
     // Collect every txid that needs immediate broadcast (ready sendWith txids + primary txid).
     let mut batch_txids: Vec<String> = Vec::new();
@@ -244,9 +239,7 @@ pub(crate) async fn broadcast_and_review_action(
     }
 
     // Build combined BEEF containing the primary tx and any queued sendWith txs.
-    let mut combined_beef = primary_beef
-        .cloned()
-        .unwrap_or_else(|| Beef::new(BEEF_V2));
+    let mut combined_beef = primary_beef.cloned().unwrap_or_else(|| Beef::new(BEEF_V2));
 
     for txid in &batch_txids {
         if combined_beef.find_txid(txid).is_some() {

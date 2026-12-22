@@ -134,7 +134,7 @@ impl TaskReviewProvenTxs {
             .await?;
 
         let mut sorted = events;
-        sorted.sort_by(|a, b| b.id.cmp(&a.id));
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.id));
         for ev in sorted {
             if let Some(ref details) = ev.details {
                 if let Ok(cp) = serde_json::from_str::<ReviewProvenTxsCheckpoint>(details) {
@@ -239,7 +239,7 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
             .await?;
 
         let mut sorted = events;
-        sorted.sort_by(|a, b| b.id.cmp(&a.id));
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.id));
         for ev in sorted {
             if let Some(ref details) = ev.details {
                 if let Ok(cp) = serde_json::from_str::<ReviewProvenTxsCheckpoint>(details) {

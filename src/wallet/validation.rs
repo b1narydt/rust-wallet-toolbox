@@ -142,7 +142,14 @@ mod tests {
     #[test]
     fn test_validate_originator_too_long_rejected() {
         // Valid labels exceeding 250 total chars
-        let long = format!("{}.{}.{}.{}.{}", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60), "e".repeat(10));
+        let long = format!(
+            "{}.{}.{}.{}.{}",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(60),
+            "d".repeat(60),
+            "e".repeat(10)
+        );
         assert!(long.len() > 250);
         assert!(validate_originator(Some(&long)).is_err());
     }

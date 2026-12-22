@@ -329,7 +329,10 @@ impl SqliteStorage {
     }
 
     /// Set the chain tip inside an active SQLite transaction (clears old tip, sets new tip active).
-    async fn set_tip_tx(tx: &mut sqlx::Transaction<'_, Sqlite>, header_id: i64) -> WalletResult<()> {
+    async fn set_tip_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        header_id: i64,
+    ) -> WalletResult<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE chaintracks_live_headers SET is_chain_tip = 0, updated_at = ? WHERE is_chain_tip = 1",

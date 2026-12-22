@@ -116,6 +116,7 @@ struct TestWallet {
     counter: Mutex<u32>,
     fail_list_actions: AtomicBool,
     /// Optional forced signable-tx outputs override (for tamper testing).
+    #[allow(clippy::type_complexity)]
     tamper_signable_outputs: Mutex<Option<Vec<(Vec<u8>, u64)>>>,
     /// Optional simulated fee (input satoshis > output satoshis) on signable txs.
     simulated_input_satoshis: Mutex<Option<u64>>,
@@ -180,9 +181,11 @@ fn build_tx_and_beef_with_inputs(
         if !src_raw.is_empty() {
             let _ = beef.merge_raw_tx(src_raw, None);
         }
-        let mut tx_in = TransactionInput::default();
-        tx_in.source_txid = Some(src_txid.clone());
-        tx_in.source_output_index = *vout;
+        let mut tx_in = TransactionInput {
+            source_txid: Some(src_txid.clone()),
+            source_output_index: *vout,
+            ..Default::default()
+        };
         if let Ok(src_tx) = Transaction::from_binary(&mut std::io::Cursor::new(src_raw)) {
             tx_in.source_transaction = Some(Box::new(src_tx));
         }
@@ -203,10 +206,12 @@ fn build_tx_and_beef_with_inputs(
         src_tx.to_binary(&mut src_raw).unwrap();
         beef.merge_raw_tx(&src_raw, None).unwrap();
 
-        let mut tx_in = TransactionInput::default();
-        tx_in.source_txid = Some(src_txid);
-        tx_in.source_output_index = 0;
-        tx_in.source_transaction = Some(Box::new(src_tx));
+        let tx_in = TransactionInput {
+            source_txid: Some(src_txid),
+            source_output_index: 0,
+            source_transaction: Some(Box::new(src_tx)),
+            ..Default::default()
+        };
         tx.inputs.push(tx_in);
     }
 
@@ -1160,7 +1165,8 @@ async fn test_p0_04_strict_brc73_originator_validation_blocks_spoofing() {
 #[tokio::test]
 async fn test_p0_05_dsap_port_bypass_overflow_fee_only_and_fail_closed() {
     let wallet = Arc::new(TestWallet::new());
-    let mgr = WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), config_no_metadata());
+    let mgr =
+        WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), config_no_metadata());
 
     // Mint a 1000-sat DSAP token for canonical "app.com".
     token_crud::create_permission_token(
@@ -1275,7 +1281,10 @@ async fn test_p0_05_dsap_port_bypass_overflow_fee_only_and_fail_closed() {
             Some("app.com"),
         )
         .await;
-    assert!(overflow.is_err(), "u64 output satoshi sum overflow must fail");
+    assert!(
+        overflow.is_err(),
+        "u64 output satoshi sum overflow must fail"
+    );
 
     // Fee-only / 0-satoshi output action when inner tx charges 500-sat fee (600 + 500 > 1000) -> MUST FAIL!
     *wallet.simulated_input_satoshis.lock().unwrap() = Some(500);
@@ -1470,7 +1479,8 @@ async fn test_issue_62_query_spent_since_paginates_past_10000_actions() {
 #[tokio::test]
 async fn test_p0_06_cross_originator_sign_and_abort_blocked_and_tamper_aborted() {
     let wallet = Arc::new(TestWallet::new());
-    let mgr = WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), config_no_metadata());
+    let mgr =
+        WalletPermissionsManager::new(wallet.clone(), ADMIN.to_string(), config_no_metadata());
 
     // Mint DSAP for victim.com.
     token_crud::create_permission_token(
@@ -1633,7 +1643,10 @@ impl PermissionsModule for TestPModule {
         self.requests_seen.lock().unwrap().push(format!(
             "{}:{:?}",
             originator,
-            request.protocol.as_deref().or(request.basket_name.as_deref())
+            request
+                .protocol
+                .as_deref()
+                .or(request.basket_name.as_deref())
         ));
         if !self.allow.load(Ordering::SeqCst) {
             return Ok(PermissionResponse::Deny {
@@ -2842,7 +2855,13 @@ async fn test_p0_12_auth_manager_existing_user_recovery_and_real_privileged_key_
         wrong_res.is_err(),
         "existing user with wrong password must fail authentication"
     );
-    assert!(!mgr_wrong.is_authenticated(None).await.unwrap().authenticated);
+    assert!(
+        !mgr_wrong
+            .is_authenticated(None)
+            .await
+            .unwrap()
+            .authenticated
+    );
     assert_eq!(
         ump_store.len().await,
         1,
@@ -2966,7 +2985,10 @@ async fn test_p1_08_wab_client_status_schema_size_and_https_hardening() {
         ),
         "/auth/start" => {
             // > 1 MiB payload!
-            let huge = format!(r#"{{"success":true,"message":"{}"}}"#, "A".repeat(1_200_000));
+            let huge = format!(
+                r#"{{"success":true,"message":"{}"}}"#,
+                "A".repeat(1_200_000)
+            );
             (200, huge.into_bytes())
         }
         _ => (404, b"{}".to_vec()),
@@ -3025,9 +3047,11 @@ async fn test_p1_09_redeem_faucet_oob_vout_returns_err_instead_of_panicking() {
             src_tx.to_binary(&mut src_raw).unwrap();
 
             let mut spend_tx = Transaction::new();
-            let mut tx_in = TransactionInput::default();
-            tx_in.source_txid = Some(src_txid);
-            tx_in.source_output_index = 99; // OOB!
+            let tx_in = TransactionInput {
+                source_txid: Some(src_txid),
+                source_output_index: 99, // OOB!
+                ..Default::default()
+            };
             spend_tx.inputs.push(tx_in);
             spend_tx.outputs.push(TransactionOutput {
                 satoshis: Some(900),
@@ -3055,37 +3079,185 @@ async fn test_p1_09_redeem_faucet_oob_vout_returns_err_instead_of_panicking() {
             })
         }
 
-        async fn is_authenticated(&self, _o: Option<&str>) -> Result<AuthenticatedResult, SdkWalletError> {
-            Ok(AuthenticatedResult { authenticated: true })
+        async fn is_authenticated(
+            &self,
+            _o: Option<&str>,
+        ) -> Result<AuthenticatedResult, SdkWalletError> {
+            Ok(AuthenticatedResult {
+                authenticated: true,
+            })
         }
-        async fn wait_for_authentication(&self, _o: Option<&str>) -> Result<AuthenticatedResult, SdkWalletError> {
-            Ok(AuthenticatedResult { authenticated: true })
+        async fn wait_for_authentication(
+            &self,
+            _o: Option<&str>,
+        ) -> Result<AuthenticatedResult, SdkWalletError> {
+            Ok(AuthenticatedResult {
+                authenticated: true,
+            })
         }
-        async fn get_height(&self, _o: Option<&str>) -> Result<GetHeightResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn get_header_for_height(&self, _a: GetHeaderArgs, _o: Option<&str>) -> Result<GetHeaderResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn get_network(&self, _o: Option<&str>) -> Result<GetNetworkResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn get_version(&self, _o: Option<&str>) -> Result<GetVersionResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn sign_action(&self, _a: SignActionArgs, _o: Option<&str>) -> Result<SignActionResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn abort_action(&self, _a: AbortActionArgs, _o: Option<&str>) -> Result<AbortActionResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn list_actions(&self, _a: ListActionsArgs, _o: Option<&str>) -> Result<ListActionsResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn internalize_action(&self, _a: InternalizeActionArgs, _o: Option<&str>) -> Result<InternalizeActionResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn list_outputs(&self, _a: ListOutputsArgs, _o: Option<&str>) -> Result<ListOutputsResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn relinquish_output(&self, _a: RelinquishOutputArgs, _o: Option<&str>) -> Result<RelinquishOutputResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn get_public_key(&self, _a: GetPublicKeyArgs, _o: Option<&str>) -> Result<GetPublicKeyResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn reveal_counterparty_key_linkage(&self, _a: RevealCounterpartyKeyLinkageArgs, _o: Option<&str>) -> Result<RevealCounterpartyKeyLinkageResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn reveal_specific_key_linkage(&self, _a: RevealSpecificKeyLinkageArgs, _o: Option<&str>) -> Result<RevealSpecificKeyLinkageResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn encrypt(&self, _a: EncryptArgs, _o: Option<&str>) -> Result<EncryptResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn decrypt(&self, _a: DecryptArgs, _o: Option<&str>) -> Result<DecryptResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn create_hmac(&self, _a: CreateHmacArgs, _o: Option<&str>) -> Result<CreateHmacResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn verify_hmac(&self, _a: VerifyHmacArgs, _o: Option<&str>) -> Result<VerifyHmacResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn create_signature(&self, _a: CreateSignatureArgs, _o: Option<&str>) -> Result<CreateSignatureResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn verify_signature(&self, _a: VerifySignatureArgs, _o: Option<&str>) -> Result<VerifySignatureResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn acquire_certificate(&self, _a: AcquireCertificateArgs, _o: Option<&str>) -> Result<Certificate, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn list_certificates(&self, _a: ListCertificatesArgs, _o: Option<&str>) -> Result<ListCertificatesResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn prove_certificate(&self, _a: ProveCertificateArgs, _o: Option<&str>) -> Result<ProveCertificateResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn relinquish_certificate(&self, _a: RelinquishCertificateArgs, _o: Option<&str>) -> Result<RelinquishCertificateResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn discover_by_identity_key(&self, _a: DiscoverByIdentityKeyArgs, _o: Option<&str>) -> Result<DiscoverCertificatesResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
-        async fn discover_by_attributes(&self, _a: DiscoverByAttributesArgs, _o: Option<&str>) -> Result<DiscoverCertificatesResult, SdkWalletError> { Err(SdkWalletError::NotImplemented("m".into())) }
+        async fn get_height(&self, _o: Option<&str>) -> Result<GetHeightResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn get_header_for_height(
+            &self,
+            _a: GetHeaderArgs,
+            _o: Option<&str>,
+        ) -> Result<GetHeaderResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn get_network(&self, _o: Option<&str>) -> Result<GetNetworkResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn get_version(&self, _o: Option<&str>) -> Result<GetVersionResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn sign_action(
+            &self,
+            _a: SignActionArgs,
+            _o: Option<&str>,
+        ) -> Result<SignActionResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn abort_action(
+            &self,
+            _a: AbortActionArgs,
+            _o: Option<&str>,
+        ) -> Result<AbortActionResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn list_actions(
+            &self,
+            _a: ListActionsArgs,
+            _o: Option<&str>,
+        ) -> Result<ListActionsResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn internalize_action(
+            &self,
+            _a: InternalizeActionArgs,
+            _o: Option<&str>,
+        ) -> Result<InternalizeActionResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn list_outputs(
+            &self,
+            _a: ListOutputsArgs,
+            _o: Option<&str>,
+        ) -> Result<ListOutputsResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn relinquish_output(
+            &self,
+            _a: RelinquishOutputArgs,
+            _o: Option<&str>,
+        ) -> Result<RelinquishOutputResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn get_public_key(
+            &self,
+            _a: GetPublicKeyArgs,
+            _o: Option<&str>,
+        ) -> Result<GetPublicKeyResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            _a: RevealCounterpartyKeyLinkageArgs,
+            _o: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            _a: RevealSpecificKeyLinkageArgs,
+            _o: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn encrypt(
+            &self,
+            _a: EncryptArgs,
+            _o: Option<&str>,
+        ) -> Result<EncryptResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn decrypt(
+            &self,
+            _a: DecryptArgs,
+            _o: Option<&str>,
+        ) -> Result<DecryptResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn create_hmac(
+            &self,
+            _a: CreateHmacArgs,
+            _o: Option<&str>,
+        ) -> Result<CreateHmacResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn verify_hmac(
+            &self,
+            _a: VerifyHmacArgs,
+            _o: Option<&str>,
+        ) -> Result<VerifyHmacResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn create_signature(
+            &self,
+            _a: CreateSignatureArgs,
+            _o: Option<&str>,
+        ) -> Result<CreateSignatureResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn verify_signature(
+            &self,
+            _a: VerifySignatureArgs,
+            _o: Option<&str>,
+        ) -> Result<VerifySignatureResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn acquire_certificate(
+            &self,
+            _a: AcquireCertificateArgs,
+            _o: Option<&str>,
+        ) -> Result<Certificate, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn list_certificates(
+            &self,
+            _a: ListCertificatesArgs,
+            _o: Option<&str>,
+        ) -> Result<ListCertificatesResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn prove_certificate(
+            &self,
+            _a: ProveCertificateArgs,
+            _o: Option<&str>,
+        ) -> Result<ProveCertificateResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn relinquish_certificate(
+            &self,
+            _a: RelinquishCertificateArgs,
+            _o: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn discover_by_identity_key(
+            &self,
+            _a: DiscoverByIdentityKeyArgs,
+            _o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
+        async fn discover_by_attributes(
+            &self,
+            _a: DiscoverByAttributesArgs,
+            _o: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, SdkWalletError> {
+            Err(SdkWalletError::NotImplemented("m".into()))
+        }
     }
 
     let builder: WalletBuilderFn = Box::new(|_rk, _pkm| {

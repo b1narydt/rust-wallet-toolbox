@@ -16,6 +16,7 @@ use crate::storage::sqlx_impl::dialect::Dialect;
 /// in MySQL, so an unquoted projection is a hard syntax error there (ERROR 1064)
 /// while SQLite accepts it silently. The migrations already backtick it; this
 /// list exists so the read path cannot drift from that.
+#[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 const OUTPUTS_COLUMNS_WITHOUT_LOCKING_SCRIPT: &[&str] = &[
     "created_at",
     "updated_at",
@@ -45,6 +46,7 @@ const OUTPUTS_COLUMNS_WITHOUT_LOCKING_SCRIPT: &[&str] = &[
 
 /// Build the `no_script` projection for `dialect`, quoting every identifier so
 /// reserved words are safe on all three backends.
+#[cfg(any(feature = "sqlite", feature = "mysql", feature = "postgres"))]
 fn outputs_without_locking_script(dialect: Dialect) -> String {
     let mut cols: Vec<String> = OUTPUTS_COLUMNS_WITHOUT_LOCKING_SCRIPT
         .iter()

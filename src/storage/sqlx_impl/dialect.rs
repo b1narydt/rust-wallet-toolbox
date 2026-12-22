@@ -307,7 +307,7 @@ impl WhereBuilder {
         }
     }
 
-    /// Build " ORDER BY <cols> LIMIT n OFFSET m" for a paged query.
+    /// Build `" ORDER BY <cols> LIMIT n OFFSET m"` for a paged query.
     ///
     /// Offset pagination is only stable over a total order: SQL leaves the
     /// enumeration order of an unordered SELECT plan-dependent, so paging

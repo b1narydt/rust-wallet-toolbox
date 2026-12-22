@@ -169,7 +169,9 @@ pub fn validate_wab_server_url(raw: &str) -> Result<String, WalletError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
         {
-            return Err(invalid_url("a host containing only valid DNS/IP characters"));
+            return Err(invalid_url(
+                "a host containing only valid DNS/IP characters",
+            ));
         }
     }
 

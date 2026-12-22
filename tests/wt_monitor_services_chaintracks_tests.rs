@@ -98,9 +98,9 @@ use bsv_wallet_toolbox::services::traits::{
 };
 use bsv_wallet_toolbox::services::types::{
     ArcConfig, ArcSseEvent, BlockHeader, BsvExchangeRate, FiatExchangeRates, GetMerklePathResult,
-    GetRawTxResult, GetScriptHashHistoryResult, GetStatusForTxidsResult,
-    GetUtxoStatusOutputFormat, GetUtxoStatusResult, NLockTimeInput, PostBeefResult,
-    PostTxResultForTxid, ServicesCallHistory, ServicesConfig, StatusForTxidResult,
+    GetRawTxResult, GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
+    GetUtxoStatusResult, NLockTimeInput, PostBeefResult, PostTxResultForTxid, ServicesCallHistory,
+    ServicesConfig, StatusForTxidResult,
 };
 use bsv_wallet_toolbox::status::{ProvenTxReqStatus, TransactionStatus};
 use bsv_wallet_toolbox::storage::find_args::{
@@ -211,8 +211,9 @@ async fn create_test_storage() -> (Arc<WalletStorageManager>, Arc<SqliteStorage>
     StorageProvider::migrate_database(&*sqlite)
         .await
         .expect("migrate");
-    let provider: Arc<dyn bsv_wallet_toolbox::storage::traits::wallet_provider::WalletStorageProvider> =
-        sqlite.clone();
+    let provider: Arc<
+        dyn bsv_wallet_toolbox::storage::traits::wallet_provider::WalletStorageProvider,
+    > = sqlite.clone();
     let identity_key = "02".to_string() + &"aa".repeat(32);
     let mgr = Arc::new(WalletStorageManager::new(
         identity_key.clone(),
@@ -252,13 +253,17 @@ fn make_raw_tx(prev_txid: &str, vout: u32, lock_time: u32) -> (Vec<u8>, String) 
     let mut tx = BsvTransaction::new();
     tx.version = 1;
     tx.lock_time = lock_time;
-    let mut input = TransactionInput::default();
-    input.source_txid = Some(prev_txid.to_string());
-    input.source_output_index = vout;
-    input.sequence = 0xffff_ffff;
+    let input = TransactionInput {
+        source_txid: Some(prev_txid.to_string()),
+        source_output_index: vout,
+        sequence: 0xffff_ffff,
+        ..Default::default()
+    };
     tx.inputs.push(input);
-    let mut out = TransactionOutput::default();
-    out.satoshis = Some(1000);
+    let out = TransactionOutput {
+        satoshis: Some(1000),
+        ..Default::default()
+    };
     tx.outputs.push(out);
     let mut bytes = Vec::new();
     tx.to_binary(&mut bytes).expect("serialize tx");
@@ -649,7 +654,9 @@ async fn p0_4_bitails_post_beef_fails_closed_on_malformed_and_truncated() {
     .await;
     let bitails_bad =
         Bitails::with_base_url(Chain::Test, &bad_json_url, None, reqwest::Client::new());
-    let res = bitails_bad.post_beef(&beef1_bytes, &[txid1.clone()]).await;
+    let res = bitails_bad
+        .post_beef(&beef1_bytes, std::slice::from_ref(&txid1))
+        .await;
     assert_eq!(res.status, "error");
     assert_eq!(res.txid_results[0].status, "error");
     assert_eq!(res.txid_results[0].service_error, Some(true));
@@ -678,9 +685,7 @@ async fn p0_4_bitails_post_beef_fails_closed_on_malformed_and_truncated() {
     let empty_beef = bsv::transaction::beef::Beef::new(bsv::transaction::beef::BEEF_V2);
     let mut empty_beef_bytes = Vec::new();
     empty_beef.to_binary(&mut empty_beef_bytes).unwrap();
-    let res3 = bitails_trunc
-        .post_beef(&empty_beef_bytes, &[txid1])
-        .await;
+    let res3 = bitails_trunc.post_beef(&empty_beef_bytes, &[txid1]).await;
     assert_eq!(res3.status, "error");
     assert_eq!(res3.txid_results[0].status, "error");
     assert_eq!(res3.txid_results[0].service_error, Some(true));
@@ -737,7 +742,12 @@ async fn p0_5_arcade_and_arc_classify_rejections_auth_and_new_statuses() {
     .await;
 
     let arcade = ArcadeProvider::new(&url, ArcConfig::default(), reqwest::Client::new());
-    let arc = ArcProvider::new("arc-test", &url, ArcConfig::default(), reqwest::Client::new());
+    let arc = ArcProvider::new(
+        "arc-test",
+        &url,
+        ArcConfig::default(),
+        reqwest::Client::new(),
+    );
     let mut beef = bsv::transaction::beef::Beef::new(bsv::transaction::beef::BEEF_V2);
     beef.merge_raw_tx(&parent_raw, None).unwrap();
     beef.merge_raw_tx(&raw_tx, None).unwrap();
@@ -885,7 +895,10 @@ async fn p1_4_service_collection_rotation_and_concurrent_services_calls() {
     );
     // Call history must NOT silently drop active collections while requests are in flight
     assert!(
-        history.services.iter().any(|s| s.service_name == "postBeef"),
+        history
+            .services
+            .iter()
+            .any(|s| s.service_name == "postBeef"),
         "call history dropped active collection"
     );
 }
@@ -936,33 +949,27 @@ async fn p1_12_n_lock_time_is_final_height_plus_one_and_bip113_mtp() {
     }
 
     // Height check: lock_time == height (800_000) IS final for next block (height + 1 = 800_001)
-    assert!(
-        mock.n_lock_time_is_final(NLockTimeInput::Raw(800_000))
-            .await
-            .unwrap()
-    );
+    assert!(mock
+        .n_lock_time_is_final(NLockTimeInput::Raw(800_000))
+        .await
+        .unwrap());
     // lock_time == height + 1 (800_001) is NOT final
-    assert!(
-        !mock
-            .n_lock_time_is_final(NLockTimeInput::Raw(800_001))
-            .await
-            .unwrap()
-    );
+    assert!(!mock
+        .n_lock_time_is_final(NLockTimeInput::Raw(800_001))
+        .await
+        .unwrap());
 
     // BIP113 MTP = 1_700_000_050:
     // 1_700_000_049 < MTP -> final
-    assert!(
-        mock.n_lock_time_is_final(NLockTimeInput::Raw(1_700_000_049))
-            .await
-            .unwrap()
-    );
+    assert!(mock
+        .n_lock_time_is_final(NLockTimeInput::Raw(1_700_000_049))
+        .await
+        .unwrap());
     // 1_700_000_050 == MTP -> NOT final (even though wall clock Utc::now() is far greater!)
-    assert!(
-        !mock
-            .n_lock_time_is_final(NLockTimeInput::Raw(1_700_000_050))
-            .await
-            .unwrap()
-    );
+    assert!(!mock
+        .n_lock_time_is_final(NLockTimeInput::Raw(1_700_000_050))
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -1047,13 +1054,17 @@ async fn p1_14_woc_mempool_spent_retry_429_strict_status_and_single_tx_bump() {
     assert_eq!(unspent_check.is_utxo, Some(true));
 
     // 2. POST /txs/status retries on 429 and returns mined on attempt 2
-    let st = woc.get_status_for_txids(&[txid_mined.clone()]).await;
+    let st = woc
+        .get_status_for_txids(std::slice::from_ref(&txid_mined))
+        .await;
     assert_eq!(st.status, "success");
     assert_eq!(st.results[0].status, "mined");
     assert!(post_attempts.load(Ordering::SeqCst) >= 2);
 
     // 3. Malformed entry (blockhash without confirmations) must error, NOT return "known"
-    let st_bad = woc.get_status_for_txids(&[txid_malformed.clone()]).await;
+    let st_bad = woc
+        .get_status_for_txids(std::slice::from_ref(&txid_malformed))
+        .await;
     assert_eq!(st_bad.status, "error");
     assert_ne!(
         st_bad.results.first().map(|r| r.status.as_str()),
@@ -1095,7 +1106,9 @@ async fn p1_15_arcade_registered_in_get_merkle_path_and_get_status_for_txids() {
     let arcade = ArcadeProvider::new(&url, ArcConfig::default(), reqwest::Client::new());
 
     // Direct GetStatusForTxidsProvider
-    let status = arcade.get_status_for_txids(&[txid.clone()]).await;
+    let status = arcade
+        .get_status_for_txids(std::slice::from_ref(&txid))
+        .await;
     assert_eq!(status.status, "success");
     assert_eq!(status.results[0].status, "mined");
 
@@ -1198,7 +1211,10 @@ async fn p0_7_sqlite_atomic_reorg_memory_prune_and_pow_validation() {
     sqlite.insert_header(to_live_header(&b2)).await.unwrap();
     let reorg_res = sqlite.insert_header(to_live_header(&b3)).await.unwrap();
 
-    assert!(reorg_res.reorg_depth > 0, "expected reorg on heavier branch B");
+    assert!(
+        reorg_res.reorg_depth > 0,
+        "expected reorg on heavier branch B"
+    );
     assert_eq!(reorg_res.reorg_depth, 2);
     assert!(reorg_res.is_active_tip);
     let deact_hashes: Vec<String> = reorg_res
@@ -1302,21 +1318,24 @@ async fn p0_2_get_proofs_canonical_verification_real_index_raw_tx_check_and_fail
     let (good_mp, good_hdr) = make_valid_bump_and_header(&txid1, 3, 500, 0xbb);
 
     let req1_id = provider
-        .insert_proven_tx_req(&ProvenTxReq {
-            created_at: now,
-            updated_at: now,
-            proven_tx_req_id: 0,
-            proven_tx_id: None,
-            status: ProvenTxReqStatus::Unmined,
-            attempts: 0,
-            notified: false,
-            txid: txid1.clone(),
-            batch: None,
-            history: "{}".to_string(),
-            notify: "{}".to_string(),
-            raw_tx: raw1.clone(),
-            input_beef: None,
-        }, None)
+        .insert_proven_tx_req(
+            &ProvenTxReq {
+                created_at: now,
+                updated_at: now,
+                proven_tx_req_id: 0,
+                proven_tx_id: None,
+                status: ProvenTxReqStatus::Unmined,
+                attempts: 0,
+                notified: false,
+                txid: txid1.clone(),
+                batch: None,
+                history: "{}".to_string(),
+                notify: "{}".to_string(),
+                raw_tx: raw1.clone(),
+                input_beef: None,
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -1324,71 +1343,80 @@ async fn p0_2_get_proofs_canonical_verification_real_index_raw_tx_check_and_fail
     let (raw2_wrong, _) = make_raw_tx(&"00".repeat(32), 1, 102);
     let txid2_fake = "cc".repeat(32);
     let tx2_id = provider
-        .insert_transaction(&Transaction {
-            created_at: now,
-            updated_at: now,
-            transaction_id: 0,
-            user_id,
-            proven_tx_id: None,
-            status: TransactionStatus::Unproven,
-            reference: "ref-corrupt".to_string(),
-            is_outgoing: true,
-            satoshis: -500,
-            description: "corrupt".to_string(),
-            version: Some(1),
-            lock_time: Some(0),
-            txid: Some(txid2_fake.clone()),
-            input_beef: None,
-            raw_tx: Some(raw2_wrong.clone()),
-        }, None)
+        .insert_transaction(
+            &Transaction {
+                created_at: now,
+                updated_at: now,
+                transaction_id: 0,
+                user_id,
+                proven_tx_id: None,
+                status: TransactionStatus::Unproven,
+                reference: "ref-corrupt".to_string(),
+                is_outgoing: true,
+                satoshis: -500,
+                description: "corrupt".to_string(),
+                version: Some(1),
+                lock_time: Some(0),
+                txid: Some(txid2_fake.clone()),
+                input_beef: None,
+                raw_tx: Some(raw2_wrong.clone()),
+            },
+            None,
+        )
         .await
         .unwrap();
     let out2_id = provider
-        .insert_output(&Output {
-            created_at: now,
-            updated_at: now,
-            output_id: 0,
-            user_id,
-            transaction_id: tx2_id,
-            basket_id: None,
-            spendable: false,
-            change: false,
-            output_description: None,
-            vout: 0,
-            satoshis: 500,
-            provided_by: StorageProvidedBy::You,
-            purpose: "test".to_string(),
-            output_type: "P2PKH".to_string(),
-            txid: Some("dd".repeat(32)),
-            sender_identity_key: None,
-            derivation_prefix: None,
-            derivation_suffix: None,
-            custom_instructions: None,
-            spent_by: Some(tx2_id),
-            sequence_number: None,
-            spending_description: None,
-            script_length: Some(2),
-            script_offset: Some(0),
-            locking_script: Some(vec![0x76, 0xa9]),
-        }, None)
+        .insert_output(
+            &Output {
+                created_at: now,
+                updated_at: now,
+                output_id: 0,
+                user_id,
+                transaction_id: tx2_id,
+                basket_id: None,
+                spendable: false,
+                change: false,
+                output_description: None,
+                vout: 0,
+                satoshis: 500,
+                provided_by: StorageProvidedBy::You,
+                purpose: "test".to_string(),
+                output_type: "P2PKH".to_string(),
+                txid: Some("dd".repeat(32)),
+                sender_identity_key: None,
+                derivation_prefix: None,
+                derivation_suffix: None,
+                custom_instructions: None,
+                spent_by: Some(tx2_id),
+                sequence_number: None,
+                spending_description: None,
+                script_length: Some(2),
+                script_offset: Some(0),
+                locking_script: Some(vec![0x76, 0xa9]),
+            },
+            None,
+        )
         .await
         .unwrap();
     let req2_id = provider
-        .insert_proven_tx_req(&ProvenTxReq {
-            created_at: now,
-            updated_at: now,
-            proven_tx_req_id: 0,
-            proven_tx_id: None,
-            status: ProvenTxReqStatus::Unmined,
-            attempts: 0,
-            notified: false,
-            txid: txid2_fake.clone(),
-            batch: None,
-            history: "{}".to_string(),
-            notify: format!(r#"{{"transactionIds":[{tx2_id}]}}"#),
-            raw_tx: raw2_wrong,
-            input_beef: None,
-        }, None)
+        .insert_proven_tx_req(
+            &ProvenTxReq {
+                created_at: now,
+                updated_at: now,
+                proven_tx_req_id: 0,
+                proven_tx_id: None,
+                status: ProvenTxReqStatus::Unmined,
+                attempts: 0,
+                notified: false,
+                txid: txid2_fake.clone(),
+                batch: None,
+                history: "{}".to_string(),
+                notify: format!(r#"{{"transactionIds":[{tx2_id}]}}"#),
+                raw_tx: raw2_wrong,
+                input_beef: None,
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -1421,9 +1449,17 @@ async fn p0_2_get_proofs_canonical_verification_real_index_raw_tx_check_and_fail
         .find_proven_tx_reqs(&FindProvenTxReqsArgs::default())
         .await
         .unwrap();
-    let res = get_proofs(&storage, &services, &reqs, &Chain::Test, 10, true, Some(600))
-        .await
-        .unwrap();
+    let res = get_proofs(
+        &storage,
+        &services,
+        &reqs,
+        &Chain::Test,
+        10,
+        true,
+        Some(600),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(res.proven.len(), 1);
     assert_eq!(res.proven[0].proven_tx_req_id, req1_id);
@@ -1529,18 +1565,21 @@ async fn p0_3_monitor_chaintracks_reorg_subscription_and_task_reorg_dual_query_a
     let (raw_tx, txid) = make_raw_tx(&"00".repeat(32), 0, 200);
     let (new_mp, new_hdr) = make_valid_bump_and_header(&txid, 2, 100, 0xee);
     provider
-        .insert_proven_tx(&ProvenTx {
-            created_at: now,
-            updated_at: now,
-            proven_tx_id: 0,
-            txid: txid.clone(),
-            height: 100,
-            index: 0,
-            merkle_path: vec![0x01],
-            raw_tx,
-            block_hash: String::new(), // empty block_hash like internalize_action!
-            merkle_root: "00".repeat(32),
-        }, None)
+        .insert_proven_tx(
+            &ProvenTx {
+                created_at: now,
+                updated_at: now,
+                proven_tx_id: 0,
+                txid: txid.clone(),
+                height: 100,
+                index: 0,
+                merkle_path: vec![0x01],
+                raw_tx,
+                block_hash: String::new(), // empty block_hash like internalize_action!
+                merkle_root: "00".repeat(32),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -1575,8 +1614,14 @@ async fn p0_3_monitor_chaintracks_reorg_subscription_and_task_reorg_dual_query_a
         },
     }]));
 
-    let mut reorg_task =
-        TaskReorg::with_intervals(storage.clone(), services.clone(), deact_queue.clone(), 0, 3, 0);
+    let mut reorg_task = TaskReorg::with_intervals(
+        storage.clone(),
+        services.clone(),
+        deact_queue.clone(),
+        0,
+        3,
+        0,
+    );
     let log = reorg_task.run_task().await.unwrap();
     assert!(
         log.contains(&txid),
@@ -1615,126 +1660,144 @@ async fn p1_1_task_review_status_reconciles_proven_and_failed_reqs() {
 
     // Case 1: proven_tx_id > 0 on Unmined req + Unproven tx -> reconciled to Completed
     let ptx_id = provider
-        .insert_proven_tx(&ProvenTx {
-            created_at: old,
-            updated_at: old,
-            proven_tx_id: 0,
-            txid: txid1.clone(),
-            height: 100,
-            index: 1,
-            merkle_path: vec![1],
-            raw_tx: raw1.clone(),
-            block_hash: "aa".repeat(32),
-            merkle_root: "bb".repeat(32),
-        }, None)
+        .insert_proven_tx(
+            &ProvenTx {
+                created_at: old,
+                updated_at: old,
+                proven_tx_id: 0,
+                txid: txid1.clone(),
+                height: 100,
+                index: 1,
+                merkle_path: vec![1],
+                raw_tx: raw1.clone(),
+                block_hash: "aa".repeat(32),
+                merkle_root: "bb".repeat(32),
+            },
+            None,
+        )
         .await
         .unwrap();
     let tx1_id = provider
-        .insert_transaction(&Transaction {
-            created_at: old,
-            updated_at: old,
-            transaction_id: 0,
-            user_id,
-            proven_tx_id: None,
-            status: TransactionStatus::Unproven,
-            reference: "r1".to_string(),
-            is_outgoing: true,
-            satoshis: -100,
-            description: "proven".to_string(),
-            version: Some(1),
-            lock_time: Some(0),
-            txid: Some(txid1.clone()),
-            input_beef: None,
-            raw_tx: Some(raw1.clone()),
-        }, None)
+        .insert_transaction(
+            &Transaction {
+                created_at: old,
+                updated_at: old,
+                transaction_id: 0,
+                user_id,
+                proven_tx_id: None,
+                status: TransactionStatus::Unproven,
+                reference: "r1".to_string(),
+                is_outgoing: true,
+                satoshis: -100,
+                description: "proven".to_string(),
+                version: Some(1),
+                lock_time: Some(0),
+                txid: Some(txid1.clone()),
+                input_beef: None,
+                raw_tx: Some(raw1.clone()),
+            },
+            None,
+        )
         .await
         .unwrap();
     let req1_id = provider
-        .insert_proven_tx_req(&ProvenTxReq {
-            created_at: old,
-            updated_at: old,
-            proven_tx_req_id: 0,
-            proven_tx_id: Some(ptx_id),
-            status: ProvenTxReqStatus::Unmined,
-            attempts: 1,
-            notified: false,
-            txid: txid1.clone(),
-            batch: None,
-            history: "{}".to_string(),
-            notify: format!(r#"{{"transactionIds":[{tx1_id}]}}"#),
-            raw_tx: raw1,
-            input_beef: None,
-        }, None)
+        .insert_proven_tx_req(
+            &ProvenTxReq {
+                created_at: old,
+                updated_at: old,
+                proven_tx_req_id: 0,
+                proven_tx_id: Some(ptx_id),
+                status: ProvenTxReqStatus::Unmined,
+                attempts: 1,
+                notified: false,
+                txid: txid1.clone(),
+                batch: None,
+                history: "{}".to_string(),
+                notify: format!(r#"{{"transactionIds":[{tx1_id}]}}"#),
+                raw_tx: raw1,
+                input_beef: None,
+            },
+            None,
+        )
         .await
         .unwrap();
 
     // Case 2: Aged Invalid req with Unproven tx -> reconciled to Failed + restored input
     let tx2_id = provider
-        .insert_transaction(&Transaction {
-            created_at: old,
-            updated_at: old,
-            transaction_id: 0,
-            user_id,
-            proven_tx_id: None,
-            status: TransactionStatus::Unproven,
-            reference: "r2".to_string(),
-            is_outgoing: true,
-            satoshis: -200,
-            description: "invalid".to_string(),
-            version: Some(1),
-            lock_time: Some(0),
-            txid: Some(txid2.clone()),
-            input_beef: None,
-            raw_tx: Some(raw2.clone()),
-        }, None)
+        .insert_transaction(
+            &Transaction {
+                created_at: old,
+                updated_at: old,
+                transaction_id: 0,
+                user_id,
+                proven_tx_id: None,
+                status: TransactionStatus::Unproven,
+                reference: "r2".to_string(),
+                is_outgoing: true,
+                satoshis: -200,
+                description: "invalid".to_string(),
+                version: Some(1),
+                lock_time: Some(0),
+                txid: Some(txid2.clone()),
+                input_beef: None,
+                raw_tx: Some(raw2.clone()),
+            },
+            None,
+        )
         .await
         .unwrap();
     let out2_id = provider
-        .insert_output(&Output {
-            created_at: old,
-            updated_at: old,
-            output_id: 0,
-            user_id,
-            transaction_id: tx2_id,
-            basket_id: None,
-            spendable: false,
-            change: false,
-            output_description: None,
-            vout: 0,
-            satoshis: 200,
-            provided_by: StorageProvidedBy::You,
-            purpose: "test".to_string(),
-            output_type: "P2PKH".to_string(),
-            txid: Some("ee".repeat(32)),
-            sender_identity_key: None,
-            derivation_prefix: None,
-            derivation_suffix: None,
-            custom_instructions: None,
-            spent_by: Some(tx2_id),
-            sequence_number: None,
-            spending_description: None,
-            script_length: Some(2),
-            script_offset: Some(0),
-            locking_script: Some(vec![0x76, 0xa9]),
-        }, None)
+        .insert_output(
+            &Output {
+                created_at: old,
+                updated_at: old,
+                output_id: 0,
+                user_id,
+                transaction_id: tx2_id,
+                basket_id: None,
+                spendable: false,
+                change: false,
+                output_description: None,
+                vout: 0,
+                satoshis: 200,
+                provided_by: StorageProvidedBy::You,
+                purpose: "test".to_string(),
+                output_type: "P2PKH".to_string(),
+                txid: Some("ee".repeat(32)),
+                sender_identity_key: None,
+                derivation_prefix: None,
+                derivation_suffix: None,
+                custom_instructions: None,
+                spent_by: Some(tx2_id),
+                sequence_number: None,
+                spending_description: None,
+                script_length: Some(2),
+                script_offset: Some(0),
+                locking_script: Some(vec![0x76, 0xa9]),
+            },
+            None,
+        )
         .await
         .unwrap();
     provider
-        .insert_proven_tx_req(&ProvenTxReq {
-            created_at: old,
-            updated_at: old,
-            proven_tx_req_id: 0,
-            proven_tx_id: None,
-            status: ProvenTxReqStatus::Invalid,
-            attempts: 5,
-            notified: false,
-            txid: txid2.clone(),
-            batch: None,
-            history: "{}".to_string(),
-            notify: format!(r#"{{"transactionIds":[{tx2_id}]}}"#),
-            raw_tx: raw2,
-            input_beef: None,
-        }, None)
+        .insert_proven_tx_req(
+            &ProvenTxReq {
+                created_at: old,
+                updated_at: old,
+                proven_tx_req_id: 0,
+                proven_tx_id: None,
+                status: ProvenTxReqStatus::Invalid,
+                attempts: 5,
+                notified: false,
+                txid: txid2.clone(),
+                batch: None,
+                history: "{}".to_string(),
+                notify: format!(r#"{{"transactionIds":[{tx2_id}]}}"#),
+                raw_tx: raw2,
+                input_beef: None,
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -1896,53 +1959,59 @@ async fn p1_5_and_p1_7_offset_drift_pagination_and_unsigned_txid_none_abandoned(
     let mut out_ids = Vec::new();
     for i in 0..5u32 {
         let tx_id = provider
-            .insert_transaction(&Transaction {
-                created_at: old,
-                updated_at: old,
-                transaction_id: 0,
-                user_id,
-                proven_tx_id: None,
-                status: TransactionStatus::Unsigned,
-                reference: format!("abandoned-{i}"),
-                is_outgoing: true,
-                satoshis: -100,
-                description: "unsigned abandoned".to_string(),
-                version: Some(1),
-                lock_time: Some(0),
-                txid: None, // P1-7: txid is None!
-                input_beef: None,
-                raw_tx: None,
-            }, None)
+            .insert_transaction(
+                &Transaction {
+                    created_at: old,
+                    updated_at: old,
+                    transaction_id: 0,
+                    user_id,
+                    proven_tx_id: None,
+                    status: TransactionStatus::Unsigned,
+                    reference: format!("abandoned-{i}"),
+                    is_outgoing: true,
+                    satoshis: -100,
+                    description: "unsigned abandoned".to_string(),
+                    version: Some(1),
+                    lock_time: Some(0),
+                    txid: None, // P1-7: txid is None!
+                    input_beef: None,
+                    raw_tx: None,
+                },
+                None,
+            )
             .await
             .unwrap();
         let out_id = provider
-            .insert_output(&Output {
-                created_at: old,
-                updated_at: old,
-                output_id: 0,
-                user_id,
-                transaction_id: tx_id,
-                basket_id: None,
-                spendable: false,
-                change: false,
-                output_description: None,
-                vout: i as i32,
-                satoshis: 100,
-                provided_by: StorageProvidedBy::You,
-                purpose: "test".to_string(),
-                output_type: "P2PKH".to_string(),
-                txid: Some("aa".repeat(32)),
-                sender_identity_key: None,
-                derivation_prefix: None,
-                derivation_suffix: None,
-                custom_instructions: None,
-                spent_by: Some(tx_id),
-                sequence_number: None,
-                spending_description: None,
-                script_length: None,
-                script_offset: None,
-                locking_script: None,
-            }, None)
+            .insert_output(
+                &Output {
+                    created_at: old,
+                    updated_at: old,
+                    output_id: 0,
+                    user_id,
+                    transaction_id: tx_id,
+                    basket_id: None,
+                    spendable: false,
+                    change: false,
+                    output_description: None,
+                    vout: i as i32,
+                    satoshis: 100,
+                    provided_by: StorageProvidedBy::You,
+                    purpose: "test".to_string(),
+                    output_type: "P2PKH".to_string(),
+                    txid: Some("aa".repeat(32)),
+                    sender_identity_key: None,
+                    derivation_prefix: None,
+                    derivation_suffix: None,
+                    custom_instructions: None,
+                    spent_by: Some(tx_id),
+                    sequence_number: None,
+                    spending_description: None,
+                    script_length: None,
+                    script_offset: None,
+                    locking_script: None,
+                },
+                None,
+            )
             .await
             .unwrap();
         out_ids.push(out_id);
@@ -1997,21 +2066,24 @@ async fn p1_5_and_p1_7_offset_drift_pagination_and_unsigned_txid_none_abandoned(
             },
         );
         provider
-            .insert_proven_tx_req(&ProvenTxReq {
-                created_at: now,
-                updated_at: now,
-                proven_tx_req_id: 0,
-                proven_tx_id: None,
-                status: ProvenTxReqStatus::Unmined,
-                attempts: 0,
-                notified: false,
-                txid,
-                batch: None,
-                history: "{}".to_string(),
-                notify: "{}".to_string(),
-                raw_tx: raw,
-                input_beef: None,
-            }, None)
+            .insert_proven_tx_req(
+                &ProvenTxReq {
+                    created_at: now,
+                    updated_at: now,
+                    proven_tx_req_id: 0,
+                    proven_tx_id: None,
+                    status: ProvenTxReqStatus::Unmined,
+                    attempts: 0,
+                    notified: false,
+                    txid,
+                    batch: None,
+                    history: "{}".to_string(),
+                    notify: "{}".to_string(),
+                    raw_tx: raw,
+                    input_beef: None,
+                },
+                None,
+            )
             .await
             .unwrap();
     }
@@ -2246,33 +2318,39 @@ async fn p1_10_task_review_proven_txs_min_height_bootstrap_checkpoint_and_transi
     let (raw1, txid1) = make_raw_tx(&"00".repeat(32), 0, 601);
     let (raw2, txid2) = make_raw_tx(&"00".repeat(32), 1, 602);
     provider
-        .insert_proven_tx(&ProvenTx {
-            created_at: now,
-            updated_at: now,
-            proven_tx_id: 0,
-            txid: txid1,
-            height: 850_000,
-            index: 0,
-            merkle_path: vec![1],
-            raw_tx: raw1,
-            block_hash: "aa".repeat(32),
-            merkle_root: "11".repeat(32),
-        }, None)
+        .insert_proven_tx(
+            &ProvenTx {
+                created_at: now,
+                updated_at: now,
+                proven_tx_id: 0,
+                txid: txid1,
+                height: 850_000,
+                index: 0,
+                merkle_path: vec![1],
+                raw_tx: raw1,
+                block_hash: "aa".repeat(32),
+                merkle_root: "11".repeat(32),
+            },
+            None,
+        )
         .await
         .unwrap();
     provider
-        .insert_proven_tx(&ProvenTx {
-            created_at: now,
-            updated_at: now,
-            proven_tx_id: 0,
-            txid: txid2,
-            height: 850_001,
-            index: 0,
-            merkle_path: vec![1],
-            raw_tx: raw2,
-            block_hash: "bb".repeat(32),
-            merkle_root: "22".repeat(32),
-        }, None)
+        .insert_proven_tx(
+            &ProvenTx {
+                created_at: now,
+                updated_at: now,
+                proven_tx_id: 0,
+                txid: txid2,
+                height: 850_001,
+                index: 0,
+                merkle_path: vec![1],
+                raw_tx: raw2,
+                block_hash: "bb".repeat(32),
+                merkle_root: "22".repeat(32),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -2332,71 +2410,80 @@ async fn p1_11_task_arc_sse_handles_mined_orphan_terminal_and_persists_checkpoin
         (&txid_rej, &raw_rej),
     ] {
         let tx_id = provider
-            .insert_transaction(&Transaction {
-                created_at: now,
-                updated_at: now,
-                transaction_id: 0,
-                user_id,
-                proven_tx_id: None,
-                status: TransactionStatus::Sending,
-                reference: format!("sse-{txid}"),
-                is_outgoing: true,
-                satoshis: -100,
-                description: "sse test".to_string(),
-                version: Some(1),
-                lock_time: Some(0),
-                txid: Some(txid.clone()),
-                input_beef: None,
-                raw_tx: Some(raw.clone()),
-            }, None)
+            .insert_transaction(
+                &Transaction {
+                    created_at: now,
+                    updated_at: now,
+                    transaction_id: 0,
+                    user_id,
+                    proven_tx_id: None,
+                    status: TransactionStatus::Sending,
+                    reference: format!("sse-{txid}"),
+                    is_outgoing: true,
+                    satoshis: -100,
+                    description: "sse test".to_string(),
+                    version: Some(1),
+                    lock_time: Some(0),
+                    txid: Some(txid.clone()),
+                    input_beef: None,
+                    raw_tx: Some(raw.clone()),
+                },
+                None,
+            )
             .await
             .unwrap();
         provider
-            .insert_output(&Output {
-                created_at: now,
-                updated_at: now,
-                output_id: 0,
-                user_id,
-                transaction_id: tx_id,
-                basket_id: None,
-                spendable: false,
-                change: false,
-                output_description: None,
-                vout: 0,
-                satoshis: 100,
-                provided_by: StorageProvidedBy::You,
-                purpose: "test".to_string(),
-                output_type: "P2PKH".to_string(),
-                txid: Some("aa".repeat(32)),
-                sender_identity_key: None,
-                derivation_prefix: None,
-                derivation_suffix: None,
-                custom_instructions: None,
-                spent_by: Some(tx_id),
-                sequence_number: None,
-                spending_description: None,
-                script_length: Some(2),
-                script_offset: Some(0),
-                locking_script: Some(vec![0x76, 0xa9]),
-            }, None)
+            .insert_output(
+                &Output {
+                    created_at: now,
+                    updated_at: now,
+                    output_id: 0,
+                    user_id,
+                    transaction_id: tx_id,
+                    basket_id: None,
+                    spendable: false,
+                    change: false,
+                    output_description: None,
+                    vout: 0,
+                    satoshis: 100,
+                    provided_by: StorageProvidedBy::You,
+                    purpose: "test".to_string(),
+                    output_type: "P2PKH".to_string(),
+                    txid: Some("aa".repeat(32)),
+                    sender_identity_key: None,
+                    derivation_prefix: None,
+                    derivation_suffix: None,
+                    custom_instructions: None,
+                    spent_by: Some(tx_id),
+                    sequence_number: None,
+                    spending_description: None,
+                    script_length: Some(2),
+                    script_offset: Some(0),
+                    locking_script: Some(vec![0x76, 0xa9]),
+                },
+                None,
+            )
             .await
             .unwrap();
         provider
-            .insert_proven_tx_req(&ProvenTxReq {
-                created_at: now,
-                updated_at: now,
-                proven_tx_req_id: 0,
-                proven_tx_id: None,
-                status: ProvenTxReqStatus::Sending,
-                attempts: 0,
-                notified: false,
-                txid: txid.clone(),
-                batch: None,
-                history: "{}".to_string(),
-                notify: format!(r#"{{"transactionIds":[{tx_id}]}}"#),
-                raw_tx: raw.clone(),
-                input_beef: None,
-            }, None)
+            .insert_proven_tx_req(
+                &ProvenTxReq {
+                    created_at: now,
+                    updated_at: now,
+                    proven_tx_req_id: 0,
+                    proven_tx_id: None,
+                    status: ProvenTxReqStatus::Sending,
+                    attempts: 0,
+                    notified: false,
+                    txid: txid.clone(),
+                    batch: None,
+                    history: "{}".to_string(),
+                    notify: format!(r#"{{"transactionIds":[{tx_id}]}}"#),
+                    raw_tx: raw.clone(),
+                    input_beef: None,
+                },
+                None,
+            )
             .await
             .unwrap();
     }
@@ -2510,8 +2597,7 @@ async fn p1_11_task_arc_sse_handles_mined_orphan_terminal_and_persists_checkpoin
         .unwrap();
     assert!(
         events.iter().any(|e| {
-            e.event == "ArcadeSSECheckpoint"
-                && e.details.as_deref().unwrap_or("").contains("evt-3")
+            e.event == "ArcadeSSECheckpoint" && e.details.as_deref().unwrap_or("").contains("evt-3")
         }),
         "durable ArcadeSSECheckpoint evt-3 must be persisted"
     );
@@ -2529,21 +2615,24 @@ async fn p1_17_pr50_task_review_double_spends_batching_and_rescue() {
         let (raw, txid) = make_raw_tx(&"00".repeat(32), i, 800 + i);
         txids.push(txid.clone());
         provider
-            .insert_proven_tx_req(&ProvenTxReq {
-                created_at: old,
-                updated_at: old,
-                proven_tx_req_id: 0,
-                proven_tx_id: None,
-                status: ProvenTxReqStatus::DoubleSpend,
-                attempts: 0,
-                notified: false,
-                txid,
-                batch: None,
-                history: "{}".to_string(),
-                notify: "{}".to_string(),
-                raw_tx: raw,
-                input_beef: None,
-            }, None)
+            .insert_proven_tx_req(
+                &ProvenTxReq {
+                    created_at: old,
+                    updated_at: old,
+                    proven_tx_req_id: 0,
+                    proven_tx_id: None,
+                    status: ProvenTxReqStatus::DoubleSpend,
+                    attempts: 0,
+                    notified: false,
+                    txid,
+                    batch: None,
+                    history: "{}".to_string(),
+                    notify: "{}".to_string(),
+                    raw_tx: raw,
+                    input_beef: None,
+                },
+                None,
+            )
             .await
             .unwrap();
     }

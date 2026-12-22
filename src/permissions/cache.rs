@@ -394,7 +394,8 @@ mod tests {
             _ => panic!("Expected Wait"),
         };
 
-        let waiter = tokio::spawn(async move { wait_for_deduplicated_result(notify, holder).await });
+        let waiter =
+            tokio::spawn(async move { wait_for_deduplicated_result(notify, holder).await });
 
         // Drop the leader handle without completing (simulating cancellation/panic)
         drop(handle);

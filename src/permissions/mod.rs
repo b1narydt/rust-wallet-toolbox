@@ -1017,11 +1017,7 @@ impl WalletInterface for WalletPermissionsManager {
         };
 
         let reference = args.reference.clone();
-        let result = match self
-            .inner
-            .sign_action(args, Some(&canonical_orig))
-            .await
-        {
+        let result = match self.inner.sign_action(args, Some(&canonical_orig)).await {
             Ok(res) => res,
             Err(e) => {
                 let _ = self
@@ -1070,9 +1066,7 @@ impl WalletInterface for WalletPermissionsManager {
             map.remove(&args.reference);
         }
 
-        self.inner
-            .abort_action(args, Some(&canonical_orig))
-            .await
+        self.inner.abort_action(args, Some(&canonical_orig)).await
     }
 
     /// Enforces BRC-114 label parsing, rejects empty non-time labels for
@@ -1139,10 +1133,7 @@ impl WalletInterface for WalletPermissionsManager {
             }
         }
 
-        let mut result = self
-            .inner
-            .list_actions(args, Some(&canonical_orig))
-            .await?;
+        let mut result = self.inner.list_actions(args, Some(&canonical_orig)).await?;
 
         // Strip admin* labels from returned actions for non-admin callers.
         if !is_admin {
@@ -1238,9 +1229,7 @@ impl WalletInterface for WalletPermissionsManager {
                                 cert_fields: None,
                                 verifier: None,
                                 amount: None,
-                                description: Some(format!(
-                                    "Label access for \"{label}\" (apply)"
-                                )),
+                                description: Some(format!("Label access for \"{label}\" (apply)")),
                                 labels: Some(vec![label.clone()]),
                                 is_new_user: false,
                             },
@@ -1262,8 +1251,7 @@ impl WalletInterface for WalletPermissionsManager {
                             seek_permission,
                         )
                         .await?;
-                        if let Some(scheme_id) =
-                            p_module::detect_p_module_scheme(&insertion.basket)
+                        if let Some(scheme_id) = p_module::detect_p_module_scheme(&insertion.basket)
                         {
                             p_hooks.push((
                                 scheme_id.to_string(),
@@ -1368,7 +1356,10 @@ impl WalletInterface for WalletPermissionsManager {
                         cert_fields: None,
                         verifier: None,
                         amount: None,
-                        description: Some(format!("Basket access for \"{}\" (listing)", args.basket)),
+                        description: Some(format!(
+                            "Basket access for \"{}\" (listing)",
+                            args.basket
+                        )),
                         labels: None,
                         is_new_user: false,
                     },
@@ -1376,10 +1367,7 @@ impl WalletInterface for WalletPermissionsManager {
             }
         }
 
-        let mut result = self
-            .inner
-            .list_outputs(args, Some(&canonical_orig))
-            .await?;
+        let mut result = self.inner.list_outputs(args, Some(&canonical_orig)).await?;
 
         // Decrypt custom instructions metadata if configured
         if self.config.encrypt_wallet_metadata {

@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -----------------------------------------------------------------------
     let ingestor_opts = match chain {
         Chain::Main => BulkWocOptions::mainnet(),
-        Chain::Test => BulkWocOptions::testnet(),
+        _ => BulkWocOptions::testnet(),
     };
     let ingestor = BulkWocIngestor::new(ingestor_opts)?;
 
@@ -98,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -----------------------------------------------------------------------
     let options = match chain {
         Chain::Main => ChaintracksOptions::default_mainnet(),
-        Chain::Test => ChaintracksOptions::default_testnet(),
+        _ => ChaintracksOptions::default_testnet(),
     };
     let ct = Chaintracks::new(options, Box::new(storage));
     ct.make_available().await?;

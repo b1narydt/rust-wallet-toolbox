@@ -284,9 +284,7 @@ pub fn bits_to_target(bits: u32) -> Option<[u8; 32]> {
     }
 
     // Overflow check matching Bitcoin Core SetCompact.
-    if (exponent > 34)
-        || (mantissa > 0xff && exponent > 33)
-        || (mantissa > 0xffff && exponent > 32)
+    if (exponent > 34) || (mantissa > 0xff && exponent > 33) || (mantissa > 0xffff && exponent > 32)
     {
         return None;
     }
@@ -314,7 +312,7 @@ pub fn bits_to_target(bits: u32) -> Option<[u8; 32]> {
             }
             // Big-endian index = 32 - exponent + i
             let idx_signed = 32isize - (exponent as isize) + (i as isize);
-            if idx_signed < 0 || idx_signed >= 32 {
+            if !(0..32).contains(&idx_signed) {
                 return None;
             }
             target[idx_signed as usize] = byte;

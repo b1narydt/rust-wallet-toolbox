@@ -150,9 +150,8 @@ pub fn normalize_storage_endpoint_url(url: &str) -> WalletResult<String> {
     };
 
     let host_lower = host.to_ascii_lowercase();
-    let is_loopback = host_lower == "localhost"
-        || host_lower == "127.0.0.1"
-        || host_lower == "[::1]";
+    let is_loopback =
+        host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]";
 
     if !is_https && !is_loopback {
         return Err(WalletError::InvalidParameter {

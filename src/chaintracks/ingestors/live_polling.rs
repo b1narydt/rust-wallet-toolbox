@@ -145,7 +145,9 @@ impl LivePollingIngestor {
     fn api_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_API_URL_MAIN,
-            Chain::Test => WOC_API_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_API_URL_TEST
+            }
         }
     }
 

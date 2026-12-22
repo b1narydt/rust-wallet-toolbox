@@ -179,7 +179,7 @@ pub struct Monitor {
     /// The chain this monitor is configured for.
     pub chain: Chain,
 
-    /// Scheduled tasks -- shared behind Arc<Mutex> so stop_tasks() preserves them
+    /// Scheduled tasks -- shared behind `Arc<Mutex>` so `stop_tasks()` preserves them
     /// across start/stop/restart/run_once cycles (P1-2).
     tasks: Arc<tokio::sync::Mutex<Vec<Box<dyn WalletMonitorTask>>>>,
 
@@ -270,14 +270,14 @@ async fn await_after_task(
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             callback(task_name.to_owned())
         })) {
-            Ok(fut) => match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut))
-                .await
-            {
-                Ok(res) => res,
-                Err(_) => Err(WalletError::Internal(format!(
-                    "after_task callback PANICKED after {task_name}"
-                ))),
-            },
+            Ok(fut) => {
+                match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(WalletError::Internal(format!(
+                        "after_task callback PANICKED after {task_name}"
+                    ))),
+                }
+            }
             Err(_) => Err(WalletError::Internal(format!(
                 "after_task callback constructor PANICKED after {task_name}"
             ))),
@@ -938,8 +938,8 @@ impl MonitorBuilder {
 
         // Unproven attempt limits based on chain
         let unproven_limit = match chain {
-            Chain::Test => self.options.unproven_attempts_limit_test,
-            _ => self.options.unproven_attempts_limit_main,
+            Chain::Main => self.options.unproven_attempts_limit_main,
+            _ => self.options.unproven_attempts_limit_test,
         };
 
         // Build task list based on preset.

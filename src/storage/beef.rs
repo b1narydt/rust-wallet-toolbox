@@ -88,11 +88,9 @@ pub async fn verify_beef_proofs(
     chain_tracker: &dyn ChainTracker,
 ) -> WalletResult<()> {
     let mut cursor = Cursor::new(beef_bytes);
-    let beef = Beef::from_binary(&mut cursor).map_err(|e| {
-        WalletError::InvalidParameter {
-            parameter: "beef".to_string(),
-            must_be: format!("valid binary BEEF: {e}"),
-        }
+    let beef = Beef::from_binary(&mut cursor).map_err(|e| WalletError::InvalidParameter {
+        parameter: "beef".to_string(),
+        must_be: format!("valid binary BEEF: {e}"),
     })?;
 
     for (idx, bump) in beef.bumps.iter().enumerate() {

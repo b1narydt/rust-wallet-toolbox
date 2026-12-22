@@ -97,30 +97,22 @@ impl From<PersistedDeactivatedHeader> for DeactivatedHeader {
     }
 }
 
-/// Build the `ProvenTxPartial` update for a reproved transaction.
-///
-/// INTEGRATION_HOOK: ProvenTxPartial.{merkle_path,merkle_root,index}
-/// Once the Storage Agent adds `merkle_path: Option<Vec<u8>>`,
-/// `merkle_root: Option<String>`, and `index: Option<i32>` to `ProvenTxPartial`
-/// in `src/storage/find_args.rs`, wire those 3 fields directly into the struct
-/// literal below:
-/// ```ignore
-/// merkle_path: Some(merkle_path),
-/// merkle_root: Some(verified.merkle_root.clone()),
-/// index: Some(verified.index as i32),
-/// ```
+/// Build the `ProvenTxPartial` update for a reproved transaction, persisting
+/// all 5 proof fields (`height`, `index`, `block_hash`, `merkle_root`,
+/// `merkle_path`) so reorgs never leave orphaned proofs paired with new block metadata.
 pub fn build_reproved_proven_tx_partial(
     proven_tx_id: i64,
     new_header: &BlockHeader,
     merkle_path: Vec<u8>,
     verified: &VerifiedMerkleProof,
 ) -> ProvenTxPartial {
-    let _ = (&merkle_path, verified.index, &verified.merkle_root);
-    // INTEGRATION_HOOK: ProvenTxPartial.{merkle_path,merkle_root,index}
     ProvenTxPartial {
         proven_tx_id: Some(proven_tx_id),
         height: Some(verified.block_height as i32),
+        index: Some(verified.index as i64),
         block_hash: Some(new_header.hash.clone()),
+        merkle_root: Some(verified.merkle_root.clone()),
+        merkle_path: Some(merkle_path),
         ..Default::default()
     }
 }
@@ -249,7 +241,7 @@ impl TaskReorg {
 
         // Pick the newest parseable checkpoint (highest id).
         let mut sorted = events;
-        sorted.sort_by(|a, b| b.id.cmp(&a.id));
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.id));
 
         for ev in sorted {
             if let Some(ref details) = ev.details {
@@ -660,7 +652,8 @@ impl WalletMonitorTask for TaskReorg {
 
         // Run periodic recent-height sweep when a ChainTracker is available.
         let sweep_due = self.recent_depth > 0
-            && (self.last_sweep_msecs == 0 || now > self.last_sweep_msecs + self.recent_sweep_msecs);
+            && (self.last_sweep_msecs == 0
+                || now > self.last_sweep_msecs + self.recent_sweep_msecs);
         if sweep_due {
             self.last_sweep_msecs = now;
             if let Some(ref ct) = chain_tracker {

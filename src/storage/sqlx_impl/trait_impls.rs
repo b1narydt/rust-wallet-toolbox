@@ -788,9 +788,8 @@ mod sqlite_impl {
             }
 
             if params.purge_spent {
-                let cutoff = fmt_sqlite(
-                    now - chrono::Duration::milliseconds(params.purge_spent_age as i64),
-                );
+                let cutoff =
+                    fmt_sqlite(now - chrono::Duration::milliseconds(params.purge_spent_age as i64));
 
                 // Spendable outputs may depend on older wallet transactions for
                 // their BEEF proofs. Keep every transaction in those proof chains.

@@ -119,19 +119,11 @@ impl ChaintracksStorageQuery for StorageIngestAdapter {
         h1: &LiveBlockHeader,
         h2: &LiveBlockHeader,
     ) -> WalletResult<Option<LiveBlockHeader>> {
-        self.storage
-            .read()
-            .await
-            .find_common_ancestor(h1, h2)
-            .await
+        self.storage.read().await.find_common_ancestor(h1, h2).await
     }
 
     async fn find_reorg_depth(&self, new_header: &LiveBlockHeader) -> WalletResult<u32> {
-        self.storage
-            .read()
-            .await
-            .find_reorg_depth(new_header)
-            .await
+        self.storage.read().await.find_reorg_depth(new_header).await
     }
 }
 
@@ -324,133 +316,134 @@ impl Chaintracks {
         let block_hash = compute_block_hash(&base_header.to_bytes());
 
         // Resolve parent height & optional live header_id (with recursive backfill if needed).
-        let (height, previous_header_id) =
-            if base_header.previous_hash == ZERO_HASH || base_header.previous_hash.is_empty() {
-                (0u32, None)
-            } else {
-                // First check live storage, then bulk storage.
-                let found_parent = {
-                    let stor = storage.read().await;
-                    if let Some(live_parent) = stor
-                        .find_live_header_for_block_hash(&base_header.previous_hash)
-                        .await?
-                    {
-                        Some((live_parent.height + 1, live_parent.header_id))
-                    } else if let Some(bulk_parent) = stor
-                        .find_header_for_block_hash(&base_header.previous_hash)
-                        .await?
-                    {
-                        Some((bulk_parent.height + 1, None))
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(resolved) = found_parent {
-                    resolved
+        let (height, previous_header_id) = if base_header.previous_hash == ZERO_HASH
+            || base_header.previous_hash.is_empty()
+        {
+            (0u32, None)
+        } else {
+            // First check live storage, then bulk storage.
+            let found_parent = {
+                let stor = storage.read().await;
+                if let Some(live_parent) = stor
+                    .find_live_header_for_block_hash(&base_header.previous_hash)
+                    .await?
+                {
+                    Some((live_parent.height + 1, live_parent.header_id))
+                } else if let Some(bulk_parent) = stor
+                    .find_header_for_block_hash(&base_header.previous_hash)
+                    .await?
+                {
+                    Some((bulk_parent.height + 1, None))
                 } else {
-                    // Attempt recursive missing-parent backfill via registered live ingestors
-                    // bounded by `options.add_live_recursion_limit`.
-                    let mut chain_to_insert: Vec<BlockHeader> = Vec::new();
-                    let mut needed_hash = base_header.previous_hash.clone();
-                    let mut anchor_height: Option<u32> = None;
+                    None
+                }
+            };
 
-                    let ingestors = live_ingestors.read().await.clone();
-                    for _depth in 0..options.add_live_recursion_limit {
-                        let mut fetched: Option<BlockHeader> = None;
-                        for ing in &ingestors {
-                            match ing.get_header_by_hash(&needed_hash).await {
-                                Ok(Some(hdr)) => {
-                                    fetched = Some(hdr);
-                                    break;
-                                }
-                                _ => continue,
+            if let Some(resolved) = found_parent {
+                resolved
+            } else {
+                // Attempt recursive missing-parent backfill via registered live ingestors
+                // bounded by `options.add_live_recursion_limit`.
+                let mut chain_to_insert: Vec<BlockHeader> = Vec::new();
+                let mut needed_hash = base_header.previous_hash.clone();
+                let mut anchor_height: Option<u32> = None;
+
+                let ingestors = live_ingestors.read().await.clone();
+                for _depth in 0..options.add_live_recursion_limit {
+                    let mut fetched: Option<BlockHeader> = None;
+                    for ing in &ingestors {
+                        match ing.get_header_by_hash(&needed_hash).await {
+                            Ok(Some(hdr)) => {
+                                fetched = Some(hdr);
+                                break;
                             }
+                            _ => continue,
                         }
+                    }
 
-                        let hdr = match fetched {
-                            Some(h) => h,
-                            None => break,
-                        };
+                    let hdr = match fetched {
+                        Some(h) => h,
+                        None => break,
+                    };
 
-                        if options.validate_pow && !validate_block_header_pow(&hdr) {
-                            tracing::warn!(
+                    if options.validate_pow && !validate_block_header_pow(&hdr) {
+                        tracing::warn!(
                                 "Backfilled ancestor {} failed Proof-of-Work validation; aborting backfill",
                                 hdr.hash
                             );
-                            chain_to_insert.clear();
-                            break;
-                        }
-
-                        let parent_hash = hdr.previous_hash.clone();
-                        chain_to_insert.push(hdr);
-
-                        if parent_hash == ZERO_HASH || parent_hash.is_empty() {
-                            anchor_height = Some(0);
-                            break;
-                        }
-
-                        let stor = storage.read().await;
-                        if let Some(existing_parent) =
-                            stor.find_header_for_block_hash(&parent_hash).await?
-                        {
-                            anchor_height = Some(existing_parent.height + 1);
-                            break;
-                        }
-                        needed_hash = parent_hash;
+                        chain_to_insert.clear();
+                        break;
                     }
 
-                    if let Some(mut cur_height) = anchor_height {
-                        // Insert ancestors oldest-first
-                        chain_to_insert.reverse();
-                        let stor = storage.read().await;
-                        for anc in chain_to_insert {
-                            let prev_id = stor
-                                .find_live_header_for_block_hash(&anc.previous_hash)
-                                .await?
-                                .and_then(|p| p.header_id);
-                            let live_anc = LiveBlockHeader {
-                                version: anc.version,
-                                previous_hash: anc.previous_hash.clone(),
-                                merkle_root: anc.merkle_root.clone(),
-                                time: anc.time,
-                                bits: anc.bits,
-                                nonce: anc.nonce,
-                                height: cur_height,
-                                hash: anc.hash.clone(),
-                                chain_work: String::new(),
-                                is_chain_tip: false,
-                                is_active: false,
-                                header_id: None,
-                                previous_header_id: prev_id,
-                            };
-                            stor.insert_header(live_anc).await?;
-                            cur_height += 1;
-                        }
-                        // Now look up the direct parent again
-                        if let Some(parent) = stor
-                            .find_live_header_for_block_hash(&base_header.previous_hash)
+                    let parent_hash = hdr.previous_hash.clone();
+                    chain_to_insert.push(hdr);
+
+                    if parent_hash == ZERO_HASH || parent_hash.is_empty() {
+                        anchor_height = Some(0);
+                        break;
+                    }
+
+                    let stor = storage.read().await;
+                    if let Some(existing_parent) =
+                        stor.find_header_for_block_hash(&parent_hash).await?
+                    {
+                        anchor_height = Some(existing_parent.height + 1);
+                        break;
+                    }
+                    needed_hash = parent_hash;
+                }
+
+                if let Some(mut cur_height) = anchor_height {
+                    // Insert ancestors oldest-first
+                    chain_to_insert.reverse();
+                    let stor = storage.read().await;
+                    for anc in chain_to_insert {
+                        let prev_id = stor
+                            .find_live_header_for_block_hash(&anc.previous_hash)
                             .await?
-                        {
-                            (parent.height + 1, parent.header_id)
-                        } else {
-                            tracing::warn!(
+                            .and_then(|p| p.header_id);
+                        let live_anc = LiveBlockHeader {
+                            version: anc.version,
+                            previous_hash: anc.previous_hash.clone(),
+                            merkle_root: anc.merkle_root.clone(),
+                            time: anc.time,
+                            bits: anc.bits,
+                            nonce: anc.nonce,
+                            height: cur_height,
+                            hash: anc.hash.clone(),
+                            chain_work: String::new(),
+                            is_chain_tip: false,
+                            is_active: false,
+                            header_id: None,
+                            previous_header_id: prev_id,
+                        };
+                        stor.insert_header(live_anc).await?;
+                        cur_height += 1;
+                    }
+                    // Now look up the direct parent again
+                    if let Some(parent) = stor
+                        .find_live_header_for_block_hash(&base_header.previous_hash)
+                        .await?
+                    {
+                        (parent.height + 1, parent.header_id)
+                    } else {
+                        tracing::warn!(
                                 "Parent header {} still unavailable after backfill for {}; skipping orphan",
                                 &base_header.previous_hash[..16.min(base_header.previous_hash.len())],
                                 &block_hash[..16.min(block_hash.len())]
                             );
-                            return Ok(());
-                        }
-                    } else {
-                        tracing::warn!(
+                        return Ok(());
+                    }
+                } else {
+                    tracing::warn!(
                             "Parent header {} not found for header {}; skipping orphan instead of inserting at height 0",
                             &base_header.previous_hash[..16.min(base_header.previous_hash.len())],
                             &block_hash[..16.min(block_hash.len())]
                         );
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
-            };
+            }
+        };
 
         let live_header = LiveBlockHeader {
             version: base_header.version,
@@ -652,7 +645,10 @@ impl Chaintracks {
                         let mut initial_live = live_headers_cache.write().await;
                         for live in &lives {
                             if let Err(e) = live.start_listening(&mut initial_live).await {
-                                tracing::warn!("Background sync: live ingestor failed to start: {}", e);
+                                tracing::warn!(
+                                    "Background sync: live ingestor failed to start: {}",
+                                    e
+                                );
                             }
                         }
                         live_started = true;
@@ -669,7 +665,8 @@ impl Chaintracks {
                         .ok()
                         .flatten()
                         .is_some();
-                    let has_ingestors = !bulks.is_empty() || !live_ingestors.read().await.is_empty();
+                    let has_ingestors =
+                        !bulks.is_empty() || !live_ingestors.read().await.is_empty();
                     if all_bulk_ok && (has_tip || (!options.require_ingestors && !has_ingestors)) {
                         bulk_synced = true;
                         if has_tip {
@@ -755,10 +752,10 @@ impl Chaintracks {
 
     /// Validate that required ingestors are configured.
     pub async fn validate_ingestor_config(&self) -> WalletResult<()> {
-        let bulk_count = (*self.bulk_ingestor_count.read().await)
-            .max(self.bulk_ingestors.read().await.len());
-        let live_count = (*self.live_ingestor_count.read().await)
-            .max(self.live_ingestors.read().await.len());
+        let bulk_count =
+            (*self.bulk_ingestor_count.read().await).max(self.bulk_ingestors.read().await.len());
+        let live_count =
+            (*self.live_ingestor_count.read().await).max(self.live_ingestors.read().await.len());
 
         if bulk_count == 0 {
             tracing::warn!("No bulk ingestors configured - bulk sync will not be available");
@@ -792,10 +789,10 @@ impl ChaintracksClient for Chaintracks {
         let storage = self.storage.read().await;
         let tip = storage.find_chain_tip_header().await?;
         let live_range = storage.find_live_height_range().await?;
-        let bulk_n = (*self.bulk_ingestor_count.read().await)
-            .max(self.bulk_ingestors.read().await.len());
-        let live_n = (*self.live_ingestor_count.read().await)
-            .max(self.live_ingestors.read().await.len());
+        let bulk_n =
+            (*self.bulk_ingestor_count.read().await).max(self.bulk_ingestors.read().await.len());
+        let live_n =
+            (*self.live_ingestor_count.read().await).max(self.live_ingestors.read().await.len());
 
         Ok(ChaintracksInfo {
             chain: Some(self.options.chain.clone()),
@@ -939,7 +936,7 @@ impl ChaintracksManagement for Chaintracks {
         *self.synchronized.write().await = false;
 
         // Stop background sync and shutdown registered ingestors
-        self.is_syncing.store(false, Ordering::SeqCst);
+        self.stop_background_sync().await?;
         let handle = self.sync_handle.write().await.take();
         if let Some(h) = handle {
             h.abort();
@@ -986,7 +983,10 @@ impl ChaintracksManagement for Chaintracks {
             let header = match storage.find_header_for_height(height).await? {
                 Some(h) => h,
                 None => {
-                    tracing::warn!(height = height, "Chain validation failed: missing height gap");
+                    tracing::warn!(
+                        height = height,
+                        "Chain validation failed: missing height gap"
+                    );
                     return Ok(false);
                 }
             };

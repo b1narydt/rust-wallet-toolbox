@@ -401,7 +401,9 @@ impl WalletMonitorTask for TaskUnFail {
 
         loop {
             if self.run_budget_msecs > 0 && started_at.elapsed() >= budget {
-                log.push_str("time budget reached; deferring remaining unfail checks to next run\n");
+                log.push_str(
+                    "time budget reached; deferring remaining unfail checks to next run\n",
+                );
                 break;
             }
 

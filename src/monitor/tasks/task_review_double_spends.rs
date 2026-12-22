@@ -136,7 +136,7 @@ impl TaskReviewDoubleSpends {
             .await?;
 
         let mut sorted = events;
-        sorted.sort_by(|a, b| b.id.cmp(&a.id));
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.id));
 
         for event in &sorted {
             if let Some(ref details) = event.details {

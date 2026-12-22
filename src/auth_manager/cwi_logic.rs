@@ -197,10 +197,11 @@ pub fn derive_password_key(
                     let parallelism = kdf.parallelism.unwrap_or(ARGON2ID_DEFAULT_PARALLELISM);
                     let hash_length =
                         kdf.hash_length.unwrap_or(ARGON2ID_DEFAULT_HASH_LENGTH) as usize;
-                    let params = Params::new(memory, kdf.iterations, parallelism, Some(hash_length))
-                        .map_err(|e| {
-                            WalletError::Internal(format!("Invalid Argon2id params: {e}"))
-                        })?;
+                    let params =
+                        Params::new(memory, kdf.iterations, parallelism, Some(hash_length))
+                            .map_err(|e| {
+                                WalletError::Internal(format!("Invalid Argon2id params: {e}"))
+                            })?;
                     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
                     let mut out = vec![0u8; hash_length];
                     argon2
@@ -330,7 +331,12 @@ pub fn wrap_key_with_privileged_key(
         public_key: None,
     };
     proto
-        .encrypt_sync(plaintext, &protocol, ADMIN_KEY_WRAPPING_KEY_ID, &counterparty)
+        .encrypt_sync(
+            plaintext,
+            &protocol,
+            ADMIN_KEY_WRAPPING_KEY_ID,
+            &counterparty,
+        )
         .map_err(|e| WalletError::Internal(format!("BRC-2 privileged key wrap failed: {e}")))
 }
 
@@ -353,7 +359,12 @@ pub fn unwrap_key_with_privileged_key(
         public_key: None,
     };
     proto
-        .decrypt_sync(ciphertext, &protocol, ADMIN_KEY_WRAPPING_KEY_ID, &counterparty)
+        .decrypt_sync(
+            ciphertext,
+            &protocol,
+            ADMIN_KEY_WRAPPING_KEY_ID,
+            &counterparty,
+        )
         .map_err(|e| WalletError::Internal(format!("BRC-2 privileged key unwrap failed: {e}")))
 }
 

@@ -84,7 +84,10 @@ pub fn throw_if_any_unsuccessful_create_actions(r: &CreateActionResult) -> Resul
 
     if !failures.is_empty() {
         let toolbox_err = ToolboxWalletError::ReviewActions {
-            message: format!("createAction had unsuccessful results: {}", failures.join(", ")),
+            message: format!(
+                "createAction had unsuccessful results: {}",
+                failures.join(", ")
+            ),
             review_action_results: vec![],
             send_with_results: r.send_with_results.clone().unwrap_or_default(),
             txid: r.txid.clone(),
@@ -114,7 +117,10 @@ pub fn throw_if_any_unsuccessful_sign_actions(r: &SignActionResult) -> Result<()
 
     if !failures.is_empty() {
         let toolbox_err = ToolboxWalletError::ReviewActions {
-            message: format!("signAction had unsuccessful results: {}", failures.join(", ")),
+            message: format!(
+                "signAction had unsuccessful results: {}",
+                failures.join(", ")
+            ),
             review_action_results: vec![],
             send_with_results: r.send_with_results.clone().unwrap_or_default(),
             txid: r.txid.clone(),

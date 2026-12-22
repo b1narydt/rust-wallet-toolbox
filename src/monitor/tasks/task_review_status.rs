@@ -285,8 +285,10 @@ impl TaskReviewStatus {
                                         tx.transaction_id, restored
                                     ));
                                 }
-                            } else if let Err(e) =
-                                self.storage.restore_consumed_inputs(tx.transaction_id).await
+                            } else if let Err(e) = self
+                                .storage
+                                .restore_consumed_inputs(tx.transaction_id)
+                                .await
                             {
                                 log.push_str(&format!(
                                     "    warn restore_consumed_inputs(id={}): {}\n",

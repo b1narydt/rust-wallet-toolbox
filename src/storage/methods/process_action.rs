@@ -46,7 +46,8 @@ pub async fn storage_process_action<S: StorageReaderWriter + ?Sized>(
     if !args.is_new_tx {
         // A sendWith-only call releases durable noSend requests without
         // creating a new transaction.
-        r.send_with_results = Some(schedule_send_with(storage, user_id, &args.send_with, trx).await?);
+        r.send_with_results =
+            Some(schedule_send_with(storage, user_id, &args.send_with, trx).await?);
         return Ok(r);
     }
 

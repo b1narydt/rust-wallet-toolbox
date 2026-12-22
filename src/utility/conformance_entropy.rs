@@ -7,11 +7,11 @@
 //! the txid. Recording and offline replay must draw the *same* entropy stream
 //! or byte-for-byte reproduction is impossible.
 //!
-//! When a seed is set, [`fill_random`] yields `SHA-256(seed_hash || counter)`
+//! When a seed is set, `fill_random` yields `SHA-256(seed_hash || counter)`
 //! blocks — a fixed construction with no dependency on `rand`'s (version-
 //! dependent) generator internals, so a vector recorded today replays
 //! identically forever. When no seed is set (the default, and the only state
-//! production code ever runs in), [`fill_random`] is the thread RNG.
+//! production code ever runs in), `fill_random` is the thread RNG.
 //!
 //! The seed is process-global and the stream is consumed in call order, so a
 //! seeded section must run one wallet operation at a time.
