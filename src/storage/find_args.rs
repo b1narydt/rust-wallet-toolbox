@@ -282,6 +282,10 @@ pub struct OutputTagPartial {
 pub struct FindOutputTagsArgs {
     /// Column equality filters.
     pub partial: OutputTagPartial,
+    /// Filter by output tag IDs using `outputTagId IN (...)`.
+    pub output_tag_ids: Option<Vec<i64>>,
+    /// Filter by tag names using `tag IN (...)`. An empty vector matches nothing.
+    pub tags: Option<Vec<String>>,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
@@ -314,6 +318,8 @@ pub struct OutputTagMapPartial {
 pub struct FindOutputTagMapsArgs {
     /// Column equality filters.
     pub partial: OutputTagMapPartial,
+    /// Filter by output IDs using `outputId IN (...)`.
+    pub output_ids: Option<Vec<i64>>,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
@@ -417,6 +423,9 @@ pub struct FindOutputsArgs {
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
     pub paged: Option<Paged>,
+    /// When `true` and `paged` is set, order results by `outputId DESC` (used for negative offset).
+    #[serde(skip)]
+    pub descending: bool,
     /// Lock candidate rows for an atomic claim within the supplied transaction.
     /// This is local SQL execution state and is never sent to remote storage.
     #[serde(skip)]
@@ -466,10 +475,15 @@ pub struct ProvenTxPartial {
 pub struct FindProvenTxsArgs {
     /// Column equality filters.
     pub partial: ProvenTxPartial,
+    /// Filter by transaction IDs using `txid IN (...)`. An empty vector matches nothing.
+    pub txids: Option<Vec<String>>,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
     pub paged: Option<Paged>,
+    /// If true, omit the `raw_tx` blob column (returning an empty `Vec<u8>`) to avoid
+    /// transferring large raw transaction payloads when only metadata or proofs are needed.
+    pub no_raw_tx: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -627,8 +641,8 @@ pub struct TransactionPartial {
     pub raw_tx: Option<Vec<u8>>,
     /// Update the transaction version number (update target only).
     pub version: Option<i32>,
-    /// Update the transaction locktime value (update target only).
-    pub lock_time: Option<i32>,
+    /// Update the transaction locktime value (update target only, full u32 range).
+    pub lock_time: Option<i64>,
     /// Update the net satoshi value (update target only).
     pub satoshis: Option<i64>,
     /// Update the human-readable description (update target only).
@@ -648,6 +662,8 @@ pub struct TransactionPartial {
 pub struct FindTransactionsArgs {
     /// Column equality filters.
     pub partial: TransactionPartial,
+    /// Filter by transaction IDs using `txid IN (...)`. An empty vector matches nothing.
+    pub txids: Option<Vec<String>>,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).

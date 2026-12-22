@@ -13,6 +13,49 @@ use bsv::wallet::types::OutpointString;
 /// Convenience type alias for Results using `WalletError`.
 pub type WalletResult<T> = Result<T, WalletError>;
 
+/// Detailed payload for [`WalletError::ReviewActions`] (`WERR_REVIEW_ACTIONS`, code 5).
+#[derive(Debug, Clone)]
+pub struct ReviewActionsError {
+    /// Human-readable message describing the review requirement.
+    pub message: String,
+    /// Results from the undelayed broadcast review.
+    pub review_action_results: Vec<ReviewActionResult>,
+    /// Results from batch sending.
+    pub send_with_results: Vec<SendWithResult>,
+    /// The transaction ID, if available.
+    pub txid: Option<String>,
+    /// The raw transaction bytes, if available.
+    pub tx: Option<Vec<u8>>,
+    /// Outpoints of change outputs for noSend transactions.
+    pub no_send_change: Vec<OutpointString>,
+}
+
+/// Detailed payload for [`WalletError::InvalidMerkleRoot`] (`WERR_INVALID_MERKLE_ROOT`, code 8).
+#[derive(Debug, Clone)]
+pub struct InvalidMerkleRootError {
+    /// Human-readable message describing the invalid merkle root.
+    pub message: String,
+    /// The hash of the block with the invalid merkle root.
+    pub block_hash: String,
+    /// The height of the block with the invalid merkle root.
+    pub block_height: u32,
+    /// The invalid merkle root value.
+    pub merkle_root: String,
+    /// The transaction ID involved, if available.
+    pub txid: Option<String>,
+}
+
+/// Detailed payload for [`WalletError::OutputNotFound`] (`WERR_OUTPUT_NOT_FOUND`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputNotFoundError {
+    /// Human-readable description of why the output could not be found.
+    pub message: String,
+    /// Outpoint string (`txid.vout`) that was requested.
+    pub outpoint: String,
+    /// Basket name requested, if applicable.
+    pub basket: Option<String>,
+}
+
 /// Unified error type for all wallet operations.
 ///
 /// Each variant maps to a WERR error code from the TypeScript wallet-toolbox.
@@ -85,36 +128,20 @@ pub enum WalletError {
     },
 
     /// Undelayed broadcast results require review (code=5).
-    #[error("WERR_REVIEW_ACTIONS: {message}")]
-    ReviewActions {
-        /// Human-readable message describing the review requirement.
-        message: String,
-        /// Results from the undelayed broadcast review.
-        review_action_results: Vec<ReviewActionResult>,
-        /// Results from batch sending.
-        send_with_results: Vec<SendWithResult>,
-        /// The transaction ID, if available.
-        txid: Option<String>,
-        /// The raw transaction bytes, if available.
-        tx: Option<Vec<u8>>,
-        /// Outpoints of change outputs for noSend transactions.
-        no_send_change: Vec<OutpointString>,
-    },
+    #[error("WERR_REVIEW_ACTIONS: {}", .0.message)]
+    ReviewActions(Box<ReviewActionsError>),
 
     /// Invalid merkle root detected during chain validation (code=8).
-    #[error("WERR_INVALID_MERKLE_ROOT: {message}")]
-    InvalidMerkleRoot {
-        /// Human-readable message describing the invalid merkle root.
-        message: String,
-        /// The hash of the block with the invalid merkle root.
-        block_hash: String,
-        /// The height of the block with the invalid merkle root.
-        block_height: u32,
-        /// The invalid merkle root value.
-        merkle_root: String,
-        /// The transaction ID involved, if available.
-        txid: Option<String>,
-    },
+    #[error("WERR_INVALID_MERKLE_ROOT: {}", .0.message)]
+    InvalidMerkleRoot(Box<InvalidMerkleRootError>),
+
+    /// Requested output was not found for the caller / basket (`WERR_OUTPUT_NOT_FOUND`).
+    #[error("WERR_OUTPUT_NOT_FOUND: {}", .0.message)]
+    OutputNotFound(Box<OutputNotFoundError>),
+
+    /// UTXO status verification across chain services was inconclusive (`WERR_UTXO_REVIEW_INCONCLUSIVE`).
+    #[error("WERR_UTXO_REVIEW_INCONCLUSIVE: {0}")]
+    UtxoReviewInconclusive(String),
 
     /// A database error from sqlx.
     #[error("WERR_INTERNAL: {0}")]
@@ -129,8 +156,21 @@ pub enum WalletError {
     SerdeJson(#[from] serde_json::Error),
 }
 
+// Guard against stack-bloat regressions in `WalletResult<T>` across async state machines
+// and downstream crates (keeps `WalletError` well under Clippy's 128-byte threshold).
+const _: () = assert!(std::mem::size_of::<WalletError>() <= 64);
+
 impl WalletError {
+    /// Returns `true` when this error represents a missing/not-found resource
+    /// (e.g. `relinquishOutput` targeting a nonexistent, already-relinquished,
+    /// wrong-basket, or foreign-owned output).
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::OutputNotFound(_))
+    }
+
     /// Returns the WERR string code for wire serialization.
+    #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Self::Internal(_) | Self::Sqlx(_) | Self::Io(_) | Self::SerdeJson(_) => "WERR_INTERNAL",
@@ -145,14 +185,17 @@ impl WalletError {
             Self::BroadcastUnavailable => "WERR_BROADCAST_UNAVAILABLE",
             Self::NetworkChain(_) => "WERR_NETWORK_CHAIN",
             Self::InvalidPublicKey { .. } => "WERR_INVALID_PUBLIC_KEY",
-            Self::ReviewActions { .. } => "WERR_REVIEW_ACTIONS",
-            Self::InvalidMerkleRoot { .. } => "WERR_INVALID_MERKLE_ROOT",
+            Self::ReviewActions(_) => "WERR_REVIEW_ACTIONS",
+            Self::InvalidMerkleRoot(_) => "WERR_INVALID_MERKLE_ROOT",
+            Self::OutputNotFound(_) => "WERR_OUTPUT_NOT_FOUND",
+            Self::UtxoReviewInconclusive(_) => "WERR_UTXO_REVIEW_INCONCLUSIVE",
         }
     }
 
     /// Converts this error into a `WalletErrorObject` suitable for JSON wire format.
     ///
     /// This matches the TypeScript `WalletError.toJson()` output format.
+    #[must_use]
     pub fn to_wallet_error_object(&self) -> WalletErrorObject {
         let mut obj = WalletErrorObject {
             is_error: true,
@@ -171,6 +214,8 @@ impl WalletError {
             block_height: None,
             merkle_root: None,
             key: None,
+            outpoint: None,
+            basket: None,
         };
 
         match self {
@@ -193,33 +238,24 @@ impl WalletError {
             Self::InvalidPublicKey { key, .. } => {
                 obj.key = Some(key.clone());
             }
-            Self::ReviewActions {
-                review_action_results,
-                send_with_results,
-                txid,
-                tx,
-                no_send_change,
-                ..
-            } => {
+            Self::ReviewActions(err) => {
                 obj.code = Some(5);
-                obj.review_action_results = Some(review_action_results.clone());
-                obj.send_with_results = Some(send_with_results.clone());
-                obj.txid = txid.clone();
-                obj.tx = tx.clone();
-                obj.no_send_change = Some(no_send_change.clone());
+                obj.review_action_results = Some(err.review_action_results.clone());
+                obj.send_with_results = Some(err.send_with_results.clone());
+                obj.txid = err.txid.clone();
+                obj.tx = err.tx.clone();
+                obj.no_send_change = Some(err.no_send_change.clone());
             }
-            Self::InvalidMerkleRoot {
-                block_hash,
-                block_height,
-                merkle_root,
-                txid,
-                ..
-            } => {
+            Self::InvalidMerkleRoot(err) => {
                 obj.code = Some(8);
-                obj.block_hash = Some(block_hash.clone());
-                obj.block_height = Some(*block_height);
-                obj.merkle_root = Some(merkle_root.clone());
-                obj.txid = txid.clone();
+                obj.block_hash = Some(err.block_hash.clone());
+                obj.block_height = Some(err.block_height);
+                obj.merkle_root = Some(err.merkle_root.clone());
+                obj.txid = err.txid.clone();
+            }
+            Self::OutputNotFound(err) => {
+                obj.outpoint = Some(err.outpoint.clone());
+                obj.basket = err.basket.clone();
             }
             _ => {}
         }
@@ -298,27 +334,37 @@ pub fn wallet_error_from_object(obj: WalletErrorObject) -> WalletError {
             message: strip_werr_prefix(&obj.message, "WERR_INVALID_PUBLIC_KEY").to_string(),
             key: obj.key.or(obj.parameter).unwrap_or_default(),
         },
-        "WERR_REVIEW_ACTIONS" => WalletError::ReviewActions {
+        "WERR_REVIEW_ACTIONS" => WalletError::ReviewActions(Box::new(ReviewActionsError {
             message: strip_werr_prefix(&obj.message, "WERR_REVIEW_ACTIONS").to_string(),
             review_action_results: obj.review_action_results.unwrap_or_default(),
             send_with_results: obj.send_with_results.unwrap_or_default(),
             txid: obj.txid,
             tx: obj.tx,
             no_send_change: obj.no_send_change.unwrap_or_default(),
-        },
-        "WERR_INVALID_MERKLE_ROOT" => WalletError::InvalidMerkleRoot {
-            message: strip_werr_prefix(&obj.message, "WERR_INVALID_MERKLE_ROOT").to_string(),
-            block_hash: obj.block_hash.unwrap_or_default(),
-            block_height: obj.block_height.unwrap_or(0),
-            merkle_root: obj.merkle_root.unwrap_or_default(),
-            txid: obj.txid,
-        },
+        })),
+        "WERR_INVALID_MERKLE_ROOT" => {
+            WalletError::InvalidMerkleRoot(Box::new(InvalidMerkleRootError {
+                message: strip_werr_prefix(&obj.message, "WERR_INVALID_MERKLE_ROOT").to_string(),
+                block_hash: obj.block_hash.unwrap_or_default(),
+                block_height: obj.block_height.unwrap_or(0),
+                merkle_root: obj.merkle_root.unwrap_or_default(),
+                txid: obj.txid,
+            }))
+        }
+        "WERR_OUTPUT_NOT_FOUND" => WalletError::OutputNotFound(Box::new(OutputNotFoundError {
+            message: strip_werr_prefix(&obj.message, "WERR_OUTPUT_NOT_FOUND").to_string(),
+            outpoint: obj.outpoint.unwrap_or_default(),
+            basket: obj.basket,
+        })),
+        "WERR_UTXO_REVIEW_INCONCLUSIVE" => WalletError::UtxoReviewInconclusive(
+            strip_werr_prefix(&obj.message, "WERR_UTXO_REVIEW_INCONCLUSIVE").to_string(),
+        ),
         _ => WalletError::Internal(strip_werr_prefix(&obj.message, "WERR_INTERNAL").to_string()),
     }
 }
 
 /// JSON wire format for wallet errors, matching the TypeScript `WalletError.toJson()` output.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletErrorObject {
     /// Always `true` to indicate an error response.
@@ -366,6 +412,12 @@ pub struct WalletErrorObject {
     /// The invalid key value for WERR_INVALID_PUBLIC_KEY.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Outpoint string (`txid.vout`) for WERR_OUTPUT_NOT_FOUND.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outpoint: Option<String>,
+    /// Basket name for WERR_OUTPUT_NOT_FOUND.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basket: Option<String>,
 }
 
 #[cfg(test)]
@@ -376,8 +428,17 @@ mod tests {
     };
 
     #[test]
+    fn test_wallet_error_stack_size_within_budget() {
+        assert!(
+            std::mem::size_of::<WalletError>() <= 64,
+            "WalletError size regressed to {} bytes (budget <= 64)",
+            std::mem::size_of::<WalletError>()
+        );
+    }
+
+    #[test]
     fn test_review_actions_error_roundtrip() {
-        let err = WalletError::ReviewActions {
+        let err = WalletError::ReviewActions(Box::new(ReviewActionsError {
             message: "Undelayed results require review.".to_string(),
             review_action_results: vec![ReviewActionResult {
                 txid: "aabb".to_string(),
@@ -392,7 +453,7 @@ mod tests {
             txid: Some("aabb".to_string()),
             tx: None,
             no_send_change: vec![],
-        };
+        }));
         assert_eq!(err.code(), "WERR_REVIEW_ACTIONS");
         let obj = err.to_wallet_error_object();
         assert_eq!(obj.code, Some(5));
@@ -403,13 +464,13 @@ mod tests {
 
     #[test]
     fn test_invalid_merkle_root_error_roundtrip() {
-        let err = WalletError::InvalidMerkleRoot {
+        let err = WalletError::InvalidMerkleRoot(Box::new(InvalidMerkleRootError {
             message: "Invalid merkleRoot abc for block def at height 100".to_string(),
             block_hash: "def".to_string(),
             block_height: 100,
             merkle_root: "abc".to_string(),
             txid: Some("1234".to_string()),
-        };
+        }));
         assert_eq!(err.code(), "WERR_INVALID_MERKLE_ROOT");
         let obj = err.to_wallet_error_object();
         assert_eq!(obj.code, Some(8));

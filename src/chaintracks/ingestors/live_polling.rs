@@ -85,7 +85,8 @@ impl LivePollingOptions {
 /// Simple and reliable, suitable for most use cases.
 pub struct LivePollingIngestor {
     options: LivePollingOptions,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    api_key_header: Option<reqwest::header::HeaderValue>,
     storage: Arc<RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>>,
 
     /// Whether the ingestor is currently running
@@ -96,38 +97,54 @@ pub struct LivePollingIngestor {
 
     /// Last seen headers (for detecting new ones)
     last_headers: Arc<RwLock<Vec<WocGetHeadersHeader>>>,
+
+    /// Cancellation token interrupting the polling sleep immediately on stop
+    cancel: Arc<tokio::sync::Mutex<tokio_util::sync::CancellationToken>>,
+
+    /// Tracked background polling task handle for clean shutdown
+    task_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Drop for LivePollingIngestor {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Ok(token) = self.cancel.try_lock() {
+            token.cancel();
+        }
+        if let Ok(mut guard) = self.task_handle.try_lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl LivePollingIngestor {
     /// Create a new polling live ingestor
     pub fn new(options: LivePollingOptions) -> WalletResult<Self> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(options.timeout_secs))
-            .user_agent(&options.user_agent);
-
-        if let Some(ref key) = options.api_key {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(
-                "woc-api-key",
+        let api_key_header = match options.api_key {
+            Some(ref key) => Some(
                 reqwest::header::HeaderValue::from_str(key)
                     .map_err(|_| WalletError::Internal("Invalid API key".to_string()))?,
-            );
-            builder = builder.default_headers(headers);
-        }
+            ),
+            None => None,
+        };
 
-        let client = builder
-            .build()
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let client = crate::utility::http::shared_streaming_http_client()?;
         let (sender, _) = broadcast::channel(100);
 
         Ok(LivePollingIngestor {
             options,
             client,
+            api_key_header,
             storage: Arc::new(RwLock::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             sender,
             last_headers: Arc::new(RwLock::new(Vec::new())),
+            cancel: Arc::new(tokio::sync::Mutex::new(
+                tokio_util::sync::CancellationToken::new(),
+            )),
+            task_handle: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -139,6 +156,18 @@ impl LivePollingIngestor {
     /// Create a default testnet ingestor
     pub fn testnet() -> WalletResult<Self> {
         Self::new(LivePollingOptions::testnet())
+    }
+
+    fn get_request(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(self.options.timeout_secs))
+            .header(reqwest::header::USER_AGENT, &self.options.user_agent);
+        if let Some(ref key) = self.api_key_header {
+            req = req.header("woc-api-key", key.clone());
+        }
+        req
     }
 
     /// Get base API URL for the configured chain
@@ -157,8 +186,7 @@ impl LivePollingIngestor {
         debug!("Polling for recent headers: {}", url);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -170,11 +198,8 @@ impl LivePollingIngestor {
             )));
         }
 
-        let headers: Vec<WocGetHeadersHeader> = response
-            .json()
+        crate::utility::http::read_json_capped(response, crate::utility::http::MAX_JSON_BODY_BYTES)
             .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
-        Ok(headers)
     }
 
     /// Fetch a specific header by hash
@@ -183,8 +208,7 @@ impl LivePollingIngestor {
         debug!("Fetching header by hash: {}", hash);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -200,22 +224,31 @@ impl LivePollingIngestor {
             )));
         }
 
-        let woc_header: WocGetHeadersHeader = response
-            .json()
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let woc_header: WocGetHeadersHeader = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await?;
         Ok(Some(woc_header_to_block_header(&woc_header)))
     }
 
     /// Run the polling loop
-    async fn polling_loop(self: Arc<Self>, live_headers: Arc<RwLock<Vec<BlockHeader>>>) {
+    async fn polling_loop(
+        self: Arc<Self>,
+        live_headers: Arc<RwLock<Vec<BlockHeader>>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
         info!(
             "Starting polling loop with interval {} seconds",
             self.options.poll_interval_secs
         );
 
-        while self.running.load(Ordering::SeqCst) {
-            match self.poll_once(&live_headers).await {
+        while self.running.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            let poll_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = self.poll_once(&live_headers) => res,
+            };
+            match poll_res {
                 Ok(count) => {
                     if count > 0 {
                         debug!("Poll found {} new headers", count);
@@ -226,16 +259,15 @@ impl LivePollingIngestor {
                 }
             }
 
-            // Wait before next poll, checking stop condition periodically
+            // Wait before next poll, waking immediately on cancellation
             let wait_secs = self.options.poll_interval_secs;
-            for _ in 0..wait_secs {
-                if !self.running.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(tokio::time::Duration::from_secs(wait_secs)) => {}
             }
         }
 
+        self.running.store(false, Ordering::SeqCst);
         info!("Polling loop stopped");
     }
 
@@ -286,10 +318,15 @@ impl LivePollingIngestor {
                     }
                 }
 
-                // Add to live headers (newest first)
+                // Add to bounded live headers window (oldest-first, matching Chaintracks
+                // and LiveWebSocketIngestor so tail slicing preserves the newest headers).
                 {
                     let mut live = live_headers.write().await;
-                    live.insert(0, header);
+                    live.push(header);
+                    if live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                        let excess = live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                        live.drain(..excess);
+                    }
                 }
 
                 // Broadcast to subscribers
@@ -330,35 +367,54 @@ impl LiveIngestor for LivePollingIngestor {
             return Ok(());
         }
 
+        let cancel = tokio_util::sync::CancellationToken::new();
+        {
+            let mut guard = self.cancel.lock().await;
+            *guard = cancel.clone();
+        }
         self.running.store(true, Ordering::SeqCst);
 
-        // Wrap the existing headers in Arc<RwLock<>> for the polling loop
-        let headers_arc = Arc::new(RwLock::new(live_headers.clone()));
+        // Wrap only the bounded tail of existing headers (oldest-first) for the polling loop
+        let start = live_headers
+            .len()
+            .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
+        let headers_arc = Arc::new(RwLock::new(live_headers[start..].to_vec()));
 
-        // Clone self into Arc for the spawned task
+        // Clone self into Arc for the spawned task (with a fresh empty task_handle
+        // so the spawned task never owns or drops its own JoinHandle).
         let self_arc = Arc::new(LivePollingIngestor {
             options: self.options.clone(),
-            client: self.client.clone(),
+            client: self.client,
+            api_key_header: self.api_key_header.clone(),
             storage: self.storage.clone(),
             running: self.running.clone(),
             sender: self.sender.clone(),
             last_headers: self.last_headers.clone(),
+            cancel: self.cancel.clone(),
+            task_handle: Arc::new(tokio::sync::Mutex::new(None)),
         });
 
         let headers_clone = headers_arc.clone();
 
-        // Spawn the polling loop
-        tokio::spawn(async move {
-            self_arc.polling_loop(headers_clone).await;
+        // Spawn and track the polling loop
+        let handle = tokio::spawn(async move {
+            self_arc.polling_loop(headers_clone, cancel).await;
         });
+        if let Some(prev) = self.task_handle.lock().await.replace(handle) {
+            prev.abort();
+        }
 
         // Wait for initial poll
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-        // Copy any new headers back
+        // Copy bounded recent tail back (oldest-first)
         let updated = headers_arc.read().await;
+        let tail_start = updated
+            .len()
+            .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
         live_headers.clear();
-        live_headers.extend(updated.iter().cloned());
+        live_headers.extend(updated[tail_start..].iter().cloned());
+        crate::utility::maybe_shrink_vec(live_headers);
 
         Ok(())
     }
@@ -366,6 +422,21 @@ impl LiveIngestor for LivePollingIngestor {
     async fn stop_listening(&self) -> WalletResult<()> {
         info!("Stopping polling ingestor");
         self.running.store(false, Ordering::SeqCst);
+        {
+            let token = self.cancel.lock().await;
+            token.cancel();
+        }
+        let handle = self.task_handle.lock().await.take();
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                warn!("Polling ingestor task did not exit within 2s; aborting");
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
         Ok(())
     }
 
@@ -375,7 +446,9 @@ impl LiveIngestor for LivePollingIngestor {
     }
 
     async fn shutdown(&self) -> WalletResult<()> {
-        self.stop_listening().await
+        let res = self.stop_listening().await;
+        *self.storage.write().await = None;
+        res
     }
 }
 

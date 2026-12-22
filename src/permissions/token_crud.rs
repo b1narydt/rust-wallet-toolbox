@@ -1187,10 +1187,32 @@ pub async fn revoke_permission_token(
             ))
         })?;
 
+        let target_txid_lower = txid.to_ascii_lowercase();
+        let target_vin = tx
+            .inputs
+            .iter()
+            .position(|inp| {
+                inp.source_output_index == output_index
+                    && inp
+                        .source_txid
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&target_txid_lower))
+            })
+            .ok_or_else(|| {
+                bsv::wallet::error::WalletError::Internal(format!(
+                    "Signable revocation transaction missing expected input {target_outpoint}"
+                ))
+            })?;
+        let target_vin_u32 = u32::try_from(target_vin).map_err(|_| {
+            bsv::wallet::error::WalletError::Internal(
+                "Revocation input index exceeds u32".to_string(),
+            )
+        })?;
+
         let source_locking_script = LockingScript::from_binary(&locking_script_bytes);
         let scope = PushDrop::<dyn WalletInterface + Send + Sync>::default_sighash_type() as u32;
         let preimage = tx
-            .sighash_preimage(0, scope, satoshis, &source_locking_script)
+            .sighash_preimage(target_vin, scope, satoshis, &source_locking_script)
             .map_err(|e| {
                 bsv::wallet::error::WalletError::Internal(format!(
                     "Failed to compute sighash preimage for revocation spend: {e}"
@@ -1210,7 +1232,7 @@ pub async fn revoke_permission_token(
 
         let mut spends = HashMap::new();
         spends.insert(
-            0u32,
+            target_vin_u32,
             SignActionSpend {
                 unlocking_script: unlocking_script.to_binary(),
                 sequence_number: None,

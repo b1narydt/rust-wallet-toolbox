@@ -51,13 +51,18 @@ pub async fn create_sqlite_pools(config: &StorageConfig) -> WalletResult<(Sqlite
         // be the one enforcing this.
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(30))
-        .create_if_missing(true);
+        .create_if_missing(true)
+        .pragma("cache_size", "-4096")
+        .pragma("journal_size_limit", "8388608")
+        .pragma("temp_store", "MEMORY")
+        .statement_cache_capacity(config.statement_cache_capacity);
 
     // Writer pool: exactly 1 connection for serialized writes
     let writer_pool = SqlitePoolOptions::new()
         .max_connections(1)
         .min_connections(config.min_connections.min(1))
         .idle_timeout(config.idle_timeout)
+        .max_lifetime(config.max_lifetime)
         .acquire_timeout(config.write_acquire_timeout)
         .connect_with(base_opts.clone())
         .await?;
@@ -67,6 +72,7 @@ pub async fn create_sqlite_pools(config: &StorageConfig) -> WalletResult<(Sqlite
         .max_connections(config.sqlite_read_connections)
         .min_connections(config.min_connections)
         .idle_timeout(config.idle_timeout)
+        .max_lifetime(config.max_lifetime)
         .acquire_timeout(config.connect_timeout)
         .connect_with(base_opts.read_only(true))
         .await?;

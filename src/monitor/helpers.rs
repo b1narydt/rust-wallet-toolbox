@@ -769,6 +769,30 @@ pub async fn attempt_to_post_reqs_to_network(
             service_error_count
         ));
 
+        // #34 F6: Re-read current status before writing back so a proof that
+        // landed concurrently (Completed) during network broadcast is never
+        // clobbered back to Unmined/Sending/Failed.
+        let already_completed = storage
+            .find_proven_tx_reqs(&crate::storage::find_args::FindProvenTxReqsArgs {
+                partial: ProvenTxReqPartial {
+                    proven_tx_req_id: Some(req.proven_tx_req_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .is_some_and(|fresh| fresh.status == ProvenTxReqStatus::Completed);
+
+        if already_completed {
+            result.log.push_str(&format!(
+                "  req {} txid {}: already Completed concurrently; skipping status writeback ({:?})\n",
+                req.proven_tx_req_id, req.txid, new_req_status
+            ));
+            continue;
+        }
+
         let update = ProvenTxReqPartial {
             status: Some(new_req_status.clone()),
             // F1 (parity audit 2026-07-24): a service-error retry MUST count, or

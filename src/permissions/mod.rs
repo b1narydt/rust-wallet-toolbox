@@ -62,6 +62,13 @@ use types::{
     GroupedPermissions, PermissionRequest, PermissionResponse, PermissionToken, PermissionType,
 };
 
+/// Maximum idle per-originator spending locks retained in memory.
+const MAX_SPENDING_LOCKS: usize = 1024;
+/// Maximum pending actions tracked concurrently.
+const MAX_PENDING_ACTIONS: usize = 1024;
+/// Maximum lifetime of an uncompleted pending action before eviction.
+const PENDING_ACTION_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// State bound to a pending (signable or noSend) action reference so
 /// `sign_action` and `abort_action` can enforce originator binding and
 /// output-integrity verification (P0-06).
@@ -73,6 +80,47 @@ struct PendingAction {
     requested_outputs: Vec<(Option<Vec<u8>>, u64)>,
     /// Any P-modules involved in this action for `on_response` hooks.
     p_module_hooks: Vec<(String, PermissionRequest)>,
+    /// Creation timestamp for bounded TTL eviction.
+    created_at: std::time::Instant,
+    /// Guards against concurrent duplicate `sign_action` calls passing
+    /// validation simultaneously (P2-NEW-3).
+    in_flight: bool,
+}
+
+/// RAII guard that resets `PendingAction::in_flight` if a `sign_action` call
+/// errors, panics, or is cancelled before completion.
+struct PendingSignInFlightGuard {
+    pending_actions: Arc<AsyncMutex<HashMap<Vec<u8>, PendingAction>>>,
+    reference: Vec<u8>,
+    armed: bool,
+}
+
+impl PendingSignInFlightGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSignInFlightGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.pending_actions.try_lock() {
+            if let Some(entry) = map.get_mut(&self.reference) {
+                entry.in_flight = false;
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending_actions = Arc::clone(&self.pending_actions);
+            let reference = std::mem::take(&mut self.reference);
+            handle.spawn(async move {
+                let mut map = pending_actions.lock().await;
+                if let Some(entry) = map.get_mut(&reference) {
+                    entry.in_flight = false;
+                }
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +149,7 @@ pub struct WalletPermissionsManager {
     /// creation to prevent concurrent race conditions past monthly limits (P0-05).
     spending_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Pending signable actions bound by reference -> originator + template (P0-06).
-    pending_actions: AsyncMutex<HashMap<Vec<u8>, PendingAction>>,
+    pending_actions: Arc<AsyncMutex<HashMap<Vec<u8>, PendingAction>>>,
 }
 
 impl WalletPermissionsManager {
@@ -109,6 +157,7 @@ impl WalletPermissionsManager {
     ///
     /// The `admin_originator` domain (strictly normalized per BRC-73) will
     /// bypass all permission checks for all methods.
+    #[must_use]
     pub fn new(
         inner: Arc<dyn WalletInterface + Send + Sync>,
         admin_originator: String,
@@ -123,7 +172,7 @@ impl WalletPermissionsManager {
             callbacks: None,
             cache: cache::PermissionCache::new(),
             spending_locks: AsyncMutex::new(HashMap::new()),
-            pending_actions: AsyncMutex::new(HashMap::new()),
+            pending_actions: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -145,6 +194,7 @@ impl WalletPermissionsManager {
     }
 
     /// Check if a P-Module is registered for the given scheme ID.
+    #[must_use]
     pub fn has_permission_module(&self, scheme_id: &str) -> bool {
         self.permission_modules.contains_key(scheme_id)
     }
@@ -157,9 +207,14 @@ impl WalletPermissionsManager {
         self.permission_modules.get(scheme_id).cloned()
     }
 
-    /// Acquire the per-originator serialization lock for DSAP spending actions.
+    /// Acquire the per-originator serialization lock for DSAP spending actions,
+    /// pruning unreferenced idle locks when the map exceeds [`MAX_SPENDING_LOCKS`].
     async fn spending_lock_for(&self, canonical_originator: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.spending_locks.lock().await;
+        if locks.len() >= MAX_SPENDING_LOCKS && !locks.contains_key(canonical_originator) {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            crate::utility::maybe_shrink_map(&mut locks);
+        }
         locks
             .entry(canonical_originator.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -628,7 +683,9 @@ impl WalletInterface for WalletPermissionsManager {
         &self,
         originator: Option<&str>,
     ) -> Result<GetVersionResult, bsv::wallet::error::WalletError> {
-        self.inner.get_version(originator).await
+        let mut result = self.inner.get_version(originator).await?;
+        result.version = p_module::with_brc263_flags(&result.version, &self.permission_modules);
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
@@ -975,14 +1032,33 @@ impl WalletInterface for WalletPermissionsManager {
 
             // Two-step flow (caller asked for sign_and_process=false, has unsigned
             // inputs, or is admin): bind reference -> originator for sign/abort.
-            self.pending_actions.lock().await.insert(
-                signable.reference.clone(),
-                PendingAction {
-                    originator: canonical_orig.clone(),
-                    requested_outputs,
-                    p_module_hooks: p_hooks.clone(),
-                },
-            );
+            {
+                let now = std::time::Instant::now();
+                let mut map = self.pending_actions.lock().await;
+                if map.len() >= MAX_PENDING_ACTIONS && !map.contains_key(&signable.reference) {
+                    map.retain(|_, p| now.duration_since(p.created_at) < PENDING_ACTION_TTL);
+                    crate::utility::maybe_shrink_map(&mut map);
+                    if map.len() >= MAX_PENDING_ACTIONS {
+                        if let Some(oldest_ref) = map
+                            .iter()
+                            .min_by_key(|(_, p)| p.created_at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest_ref);
+                        }
+                    }
+                }
+                map.insert(
+                    signable.reference.clone(),
+                    PendingAction {
+                        originator: canonical_orig.clone(),
+                        requested_outputs,
+                        p_module_hooks: p_hooks.clone(),
+                        created_at: now,
+                        in_flight: false,
+                    },
+                );
+            }
         }
 
         self.apply_p_module_responses(&p_hooks, result, &canonical_orig)
@@ -999,34 +1075,89 @@ impl WalletInterface for WalletPermissionsManager {
         let canonical_orig = require_canonical_originator(originator)?;
         let is_admin = self.is_admin(Some(&canonical_orig));
 
-        let pending = if is_admin {
-            self.pending_actions.lock().await.remove(&args.reference)
-        } else {
+        // Validate originator, reject concurrent duplicate sign_action calls,
+        // and mark in_flight while keeping the entry intact so retryable
+        // inner errors leave the pending action available for retry or abort.
+        let (pending, mut in_flight_guard) = {
             let mut map = self.pending_actions.lock().await;
-            let entry = map.get(&args.reference).ok_or_else(|| {
-                bsv::wallet::error::WalletError::NotImplemented(
-                    "Unauthorized sign_action: unknown pending action reference".to_string(),
+            if is_admin {
+                if let Some(entry) = map.get_mut(&args.reference) {
+                    if entry.in_flight {
+                        return Err(bsv::wallet::error::WalletError::Protocol {
+                            code: 4,
+                            message: "Pending sign_action is already in flight".to_string(),
+                        });
+                    }
+                    entry.in_flight = true;
+                    (
+                        Some(entry.clone()),
+                        Some(PendingSignInFlightGuard {
+                            pending_actions: Arc::clone(&self.pending_actions),
+                            reference: args.reference.clone(),
+                            armed: true,
+                        }),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                let entry = map.get_mut(&args.reference).ok_or_else(|| {
+                    bsv::wallet::error::WalletError::Protocol {
+                        code: 4,
+                        message: "Unauthorized sign_action: unknown pending action reference"
+                            .to_string(),
+                    }
+                })?;
+                if entry.originator != canonical_orig {
+                    return Err(bsv::wallet::error::WalletError::Protocol {
+                        code: 4,
+                        message: format!(
+                            "Unauthorized sign_action: reference belongs to a different originator (caller: {canonical_orig})"
+                        ),
+                    });
+                }
+                if entry.in_flight {
+                    return Err(bsv::wallet::error::WalletError::Protocol {
+                        code: 4,
+                        message: "Pending sign_action is already in flight".to_string(),
+                    });
+                }
+                entry.in_flight = true;
+                (
+                    Some(entry.clone()),
+                    Some(PendingSignInFlightGuard {
+                        pending_actions: Arc::clone(&self.pending_actions),
+                        reference: args.reference.clone(),
+                        armed: true,
+                    }),
                 )
-            })?;
-            if entry.originator != canonical_orig {
-                return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
-                    "Unauthorized sign_action: reference belongs to a different originator (caller: {canonical_orig})"
-                )));
             }
-            map.remove(&args.reference)
         };
 
         let reference = args.reference.clone();
         let result = match self.inner.sign_action(args, Some(&canonical_orig)).await {
             Ok(res) => res,
-            Err(e) => {
-                let _ = self
-                    .inner
-                    .abort_action(AbortActionArgs { reference }, Some(&canonical_orig))
-                    .await;
-                return Err(e);
+            Err(err) => {
+                if let Some(mut guard) = in_flight_guard.take() {
+                    let mut map = self.pending_actions.lock().await;
+                    if let Some(entry) = map.get_mut(&reference) {
+                        entry.in_flight = false;
+                    }
+                    guard.disarm();
+                }
+                return Err(err);
             }
         };
+
+        // Signing succeeded — remove the tracked pending action now and disarm guard.
+        {
+            let mut map = self.pending_actions.lock().await;
+            map.remove(&reference);
+            crate::utility::maybe_shrink_map(&mut map);
+        }
+        if let Some(mut guard) = in_flight_guard.take() {
+            guard.disarm();
+        }
 
         if let Some(ref p) = pending {
             if let Some(ref tx_bytes) = result.tx {
@@ -1050,20 +1181,28 @@ impl WalletInterface for WalletPermissionsManager {
         let is_admin = self.is_admin(Some(&canonical_orig));
 
         if is_admin {
-            self.pending_actions.lock().await.remove(&args.reference);
+            let mut map = self.pending_actions.lock().await;
+            map.remove(&args.reference);
+            crate::utility::maybe_shrink_map(&mut map);
         } else {
             let mut map = self.pending_actions.lock().await;
             let entry = map.get(&args.reference).ok_or_else(|| {
-                bsv::wallet::error::WalletError::NotImplemented(
-                    "Unauthorized abort_action: unknown pending action reference".to_string(),
-                )
+                bsv::wallet::error::WalletError::Protocol {
+                    code: 4,
+                    message: "Unauthorized abort_action: unknown pending action reference"
+                        .to_string(),
+                }
             })?;
             if entry.originator != canonical_orig {
-                return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
-                    "Unauthorized abort_action: reference belongs to a different originator (caller: {canonical_orig})"
-                )));
+                return Err(bsv::wallet::error::WalletError::Protocol {
+                    code: 4,
+                    message: format!(
+                        "Unauthorized abort_action: reference belongs to a different originator (caller: {canonical_orig})"
+                    ),
+                });
             }
             map.remove(&args.reference);
+            crate::utility::maybe_shrink_map(&mut map);
         }
 
         self.inner.abort_action(args, Some(&canonical_orig)).await

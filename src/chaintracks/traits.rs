@@ -181,6 +181,38 @@ pub trait ChaintracksStorageIngest: ChaintracksStorageQuery {
     /// Inserts a live block header, returning metadata about the result.
     async fn insert_header(&self, header: LiveBlockHeader) -> WalletResult<InsertHeaderResult>;
 
+    /// Inserts a batch of confirmed historical headers directly into archived
+    /// bulk storage, bypassing the live header window.
+    ///
+    /// Implementations should override this to persist the batch in a single
+    /// transaction or packed representation. The default falls back to inserting
+    /// each header through [`Self::insert_header`].
+    async fn insert_bulk_headers_batch(&self, headers: &[BlockHeader]) -> WalletResult<u32> {
+        let mut inserted = 0u32;
+        for header in headers {
+            let live = LiveBlockHeader {
+                version: header.version,
+                previous_hash: header.previous_hash.clone(),
+                merkle_root: header.merkle_root.clone(),
+                time: header.time,
+                bits: header.bits,
+                nonce: header.nonce,
+                height: header.height,
+                hash: header.hash.clone(),
+                chain_work: String::new(),
+                is_chain_tip: false,
+                is_active: false,
+                header_id: None,
+                previous_header_id: None,
+            };
+            let res = self.insert_header(live).await?;
+            if res.added {
+                inserted += 1;
+            }
+        }
+        Ok(inserted)
+    }
+
     /// Removes live block headers that are older than the active tip height allows.
     async fn prune_live_block_headers(&self, active_tip_height: u32) -> WalletResult<u32>;
 

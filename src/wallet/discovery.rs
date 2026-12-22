@@ -66,10 +66,12 @@ impl OverlayCache {
         }
     }
 
-    /// Clear all cached trust settings and overlay query results (F-21).
+    /// Clear all cached trust settings and overlay query results (F-21, F-12).
     pub async fn clear(&self) {
         *self.trust_settings_cache.lock().await = None;
-        self.query_cache.lock().await.clear();
+        let mut cache = self.query_cache.lock().await;
+        cache.clear();
+        cache.shrink_to(0);
     }
 }
 

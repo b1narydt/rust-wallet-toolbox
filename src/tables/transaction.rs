@@ -50,9 +50,9 @@ pub struct Transaction {
     /// Transaction version number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
-    /// Transaction locktime value.
+    /// Transaction locktime value (full u32 range stored as i64).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lock_time: Option<i32>,
+    pub lock_time: Option<i64>,
     /// Transaction ID hex string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub txid: Option<String>,

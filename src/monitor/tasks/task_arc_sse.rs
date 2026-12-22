@@ -585,6 +585,10 @@ impl WalletMonitorTask for TaskArcSse {
 
         Ok(log)
     }
+
+    async fn async_teardown(&mut self) {
+        self.stop_sse_connection().await;
+    }
 }
 
 async fn cancel_and_await_sse_loop(

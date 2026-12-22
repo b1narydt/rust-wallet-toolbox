@@ -50,9 +50,12 @@ pub async fn fetch_bsv_exchange_rate(client: &reqwest::Client) -> WalletResult<f
         )));
     }
 
-    let data: WocExchangeRateResponse = response.json().await.map_err(|e| {
-        WalletError::Internal(format!("Failed to parse BSV exchange rate response: {e}"))
-    })?;
+    let data: WocExchangeRateResponse =
+        crate::utility::http::read_json_capped(response, crate::utility::http::MAX_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to parse BSV exchange rate response: {e}"))
+            })?;
 
     if !data.rate.is_finite() || data.rate <= 0.0 {
         return Err(WalletError::Internal(format!(
@@ -114,9 +117,12 @@ async fn fetch_from_exchangeratesapi(
         )));
     }
 
-    let data: ExchangeRatesIoResponse = response.json().await.map_err(|e| {
-        WalletError::Internal(format!("Failed to parse fiat exchange rate response: {e}"))
-    })?;
+    let data: ExchangeRatesIoResponse =
+        crate::utility::http::read_json_capped(response, crate::utility::http::MAX_JSON_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to parse fiat exchange rate response: {e}"))
+            })?;
 
     if !data.success {
         return Err(WalletError::BadRequest(

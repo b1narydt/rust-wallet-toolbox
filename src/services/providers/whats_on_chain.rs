@@ -452,7 +452,12 @@ impl GetMerklePathProvider for WhatsOnChain {
         }
 
         // WoC may return a single proof or an array of proofs
-        let text = match resp.text().await {
+        let text = match crate::utility::http::read_text_capped(
+            resp,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        {
             Ok(t) => t,
             Err(e) => {
                 return GetMerklePathResult {
@@ -577,7 +582,12 @@ impl GetRawTxProvider for WhatsOnChain {
             };
         }
 
-        let hex_str = match resp.text().await {
+        let hex_str = match crate::utility::http::read_text_capped(
+            resp,
+            crate::utility::http::MAX_RAW_TX_BODY_BYTES.saturating_mul(2),
+        )
+        .await
+        {
             Ok(t) => t.trim().to_string(),
             Err(e) => {
                 return GetRawTxResult {
@@ -769,7 +779,12 @@ impl PostBeefProvider for WhatsOnChain {
             let tr = match post_result {
                 Ok(resp) => {
                     let status_code = resp.status();
-                    let body_text = resp.text().await.unwrap_or_default();
+                    let body_text = crate::utility::http::read_text_capped(
+                        resp,
+                        crate::utility::http::MAX_JSON_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default();
 
                     if status_code.is_success() {
                         PostTxResultForTxid {
@@ -905,7 +920,12 @@ impl GetUtxoStatusProvider for WhatsOnChain {
                 continue;
             }
 
-            let data: WocUtxoStatusResponse = match resp.json().await {
+            let data: WocUtxoStatusResponse = match crate::utility::http::read_json_capped(
+                resp,
+                crate::utility::http::MAX_JSON_BODY_BYTES,
+            )
+            .await
+            {
                 Ok(d) => d,
                 Err(e) => {
                     if retry > 2 {
@@ -1017,7 +1037,12 @@ impl GetStatusForTxidsProvider for WhatsOnChain {
                 return r;
             }
 
-            let data: Vec<WocTxsStatusEntry> = match resp.json().await {
+            let data: Vec<WocTxsStatusEntry> = match crate::utility::http::read_json_capped(
+                resp,
+                crate::utility::http::MAX_JSON_BODY_BYTES,
+            )
+            .await
+            {
                 Ok(d) => d,
                 Err(e) => {
                     r.error = Some(format!("Failed to parse response: {e}"));
@@ -1193,7 +1218,12 @@ impl WhatsOnChain {
                 return r;
             }
 
-            let data: WocScriptHashHistoryResponse = match resp.json().await {
+            let data: WocScriptHashHistoryResponse = match crate::utility::http::read_json_capped(
+                resp,
+                crate::utility::http::MAX_JSON_BODY_BYTES,
+            )
+            .await
+            {
                 Ok(d) => d,
                 Err(e) => {
                     if retry > 2 {
@@ -1248,10 +1278,10 @@ impl WhatsOnChain {
             });
         }
 
-        let woc: WocBlockHeader = resp
-            .json()
-            .await
-            .map_err(|e| WalletError::Internal(format!("Failed to parse block header: {e}")))?;
+        let woc: WocBlockHeader =
+            crate::utility::http::read_json_capped(resp, crate::utility::http::MAX_JSON_BODY_BYTES)
+                .await
+                .map_err(|e| WalletError::Internal(format!("Failed to parse block header: {e}")))?;
 
         let previous_hash = woc.previousblockhash.unwrap_or_else(|| {
             "0000000000000000000000000000000000000000000000000000000000000000".to_string()
@@ -1287,10 +1317,12 @@ impl WhatsOnChain {
             currency: String,
         }
 
-        let woc_rate: WocExchangeRate = resp
-            .json()
-            .await
-            .map_err(|e| WalletError::Internal(format!("Failed to parse exchange rate: {e}")))?;
+        let woc_rate: WocExchangeRate =
+            crate::utility::http::read_json_capped(resp, crate::utility::http::MAX_JSON_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    WalletError::Internal(format!("Failed to parse exchange rate: {e}"))
+                })?;
 
         if woc_rate.currency != "USD" {
             return Err(WalletError::Internal(

@@ -13,8 +13,8 @@ use crate::error::{WalletError, WalletResult};
 use crate::status::{ProvenTxReqStatus, TransactionStatus};
 use crate::storage::action_types::{StorageProcessActionArgs, StorageProcessActionResult};
 use crate::storage::find_args::{
-    FindOutputsArgs, FindProvenTxReqsArgs, FindTransactionsArgs, OutputPartial, ProvenTxReqPartial,
-    TransactionPartial,
+    FindOutputsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs, FindTransactionsArgs, OutputPartial,
+    ProvenTxPartial, ProvenTxReqPartial, TransactionPartial,
 };
 use crate::storage::traits::reader_writer::StorageReaderWriter;
 use crate::storage::{verify_one, TrxToken};
@@ -298,9 +298,28 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
                 )
                 .await?;
             let Some(req) = reqs.into_iter().next() else {
+                // #46: Only after confirming the caller owns a transaction for `txid`,
+                // check whether it is already mined/proven in `proven_txs` (e.g. req archived).
+                let proven = storage
+                    .find_proven_txs(
+                        &FindProvenTxsArgs {
+                            partial: ProvenTxPartial {
+                                txid: Some(txid.clone()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        active_trx,
+                    )
+                    .await?;
+                let status = if !proven.is_empty() {
+                    ActionResultStatus::Unproven
+                } else {
+                    ActionResultStatus::Failed
+                };
                 results.push(SendWithResult {
                     txid: txid.clone(),
-                    status: ActionResultStatus::Failed,
+                    status,
                 });
                 continue;
             };
@@ -348,7 +367,23 @@ async fn schedule_send_with<S: StorageReaderWriter + ?Sized>(
             } else if already_sent {
                 ActionResultStatus::Unproven
             } else {
-                ActionResultStatus::Failed
+                let proven = storage
+                    .find_proven_txs(
+                        &FindProvenTxsArgs {
+                            partial: ProvenTxPartial {
+                                txid: Some(txid.clone()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        active_trx,
+                    )
+                    .await?;
+                if !proven.is_empty() {
+                    ActionResultStatus::Unproven
+                } else {
+                    ActionResultStatus::Failed
+                }
             };
             results.push(SendWithResult {
                 txid: txid.clone(),

@@ -4,7 +4,7 @@
 //! to implement the full createAction/signAction/internalizeAction/abortAction
 //! lifecycle.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,11 +43,231 @@ const PENDING_SIGN_ACTION_TTL: Duration = Duration::from_secs(3600);
 /// from storage via `recover_pending_sign_action`).
 const MAX_PENDING_SIGN_ACTIONS: usize = 256;
 
-/// Cached pending sign action with insertion timestamp for bounded eviction.
+/// Maximum cumulative estimated byte footprint of cached pending sign actions
+/// (32 MiB). Prevents large transactions or BEEF payloads from exhausting RAM;
+/// evicted or oversized entries are transparently recovered from storage on
+/// `sign_action`.
+const MAX_PENDING_SIGN_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum number of lightweight option-metadata sidecar entries retained when
+/// full `PendingSignAction` payloads are evicted or exceed `MAX_PENDING_SIGN_BYTES`.
+const MAX_EVICTED_OPTIONS: usize = 2048;
+
+/// Lightweight execution options persisted for a pending signAction so cache
+/// eviction or process restart never silently loses `is_delayed`, `sendWith`,
+/// `known_txids`, or `return_txid_only` (P1-1).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PersistedPendingSignOptions {
+    is_delayed: bool,
+    is_send_with: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    send_with: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    known_txids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_txid_only: Option<bool>,
+}
+
+impl PersistedPendingSignOptions {
+    fn from_args(args: &ValidCreateActionArgs) -> Self {
+        Self {
+            is_delayed: args.is_delayed,
+            is_send_with: args.is_send_with,
+            send_with: args.options.send_with.clone(),
+            known_txids: args.options.known_txids.clone(),
+            return_txid_only: args.options.return_txid_only.0,
+        }
+    }
+}
+
+fn pending_options_event_name(identity_key: &str, reference: &str) -> String {
+    format!("PendingSignActionOptions:{identity_key}:{reference}")
+}
+
+/// Cached pending sign action with insertion timestamp and byte estimate for
+/// bounded eviction.
 #[derive(Debug, Clone)]
 struct PendingSignActionEntry {
     action: PendingSignAction,
     created_at: Instant,
+    estimated_bytes: usize,
+}
+
+fn estimate_pending_action_bytes(action: &PendingSignAction) -> usize {
+    action.tx.len()
+        + action.dcr.input_beef.as_ref().map_or(0, Vec::len)
+        + action.args.input_beef.as_ref().map_or(0, Vec::len)
+        + action.pdi.len() * 256
+        + 1024
+}
+
+/// Bounded in-memory cache of delayed-signing actions enforcing TTL, entry
+/// count, and total byte-budget ceilings with hysteretic capacity shrinking.
+#[derive(Debug, Default)]
+struct PendingSignActionCache {
+    entries: HashMap<String, PendingSignActionEntry>,
+    /// Bounded lightweight options fallback for entries evicted due to RAM/count
+    /// caps (durable storage in `monitor_events` handles full restarts).
+    /// Each entry stores `(options, created_at, generation)` for O(1) FIFO eviction.
+    evicted_options: HashMap<String, (PersistedPendingSignOptions, Instant, u64)>,
+    evicted_order: VecDeque<(String, u64)>,
+    evicted_next_gen: u64,
+    total_bytes: usize,
+}
+
+impl PendingSignActionCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn compact_evicted_order(&mut self) {
+        if self.evicted_order.len() > self.evicted_options.len().saturating_mul(2) + 64 {
+            let opts = &self.evicted_options;
+            self.evicted_order
+                .retain(|(k, g)| opts.get(k).is_some_and(|(_, _, cur_g)| cur_g == g));
+            self.evicted_order
+                .shrink_to(self.evicted_options.len() + 64);
+        }
+    }
+
+    fn record_evicted_options(
+        &mut self,
+        reference: String,
+        opts: PersistedPendingSignOptions,
+        now: Instant,
+    ) {
+        if self.evicted_options.len() >= MAX_EVICTED_OPTIONS
+            && !self.evicted_options.contains_key(&reference)
+        {
+            while let Some((oldest_key, oldest_gen)) = self.evicted_order.pop_front() {
+                if self
+                    .evicted_options
+                    .get(&oldest_key)
+                    .is_some_and(|(_, _, g)| *g == oldest_gen)
+                {
+                    self.evicted_options.remove(&oldest_key);
+                    break;
+                }
+            }
+        }
+        let gen = self.evicted_next_gen;
+        self.evicted_next_gen = self.evicted_next_gen.wrapping_add(1);
+        self.evicted_order.push_back((reference.clone(), gen));
+        self.evicted_options.insert(reference, (opts, now, gen));
+        self.compact_evicted_order();
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, entry| {
+            let keep = now.duration_since(entry.created_at) < PENDING_SIGN_ACTION_TTL;
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(entry.estimated_bytes);
+            }
+            keep
+        });
+        self.evicted_options
+            .retain(|_, (_, ts, _)| now.duration_since(*ts) < PENDING_SIGN_ACTION_TTL);
+        self.compact_evicted_order();
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        crate::utility::maybe_shrink_map(&mut self.entries);
+        crate::utility::maybe_shrink_map(&mut self.evicted_options);
+    }
+
+    fn insert(&mut self, mut action: PendingSignAction) {
+        // `signer_sign_action` only reads `pending.dcr.input_beef`; drop any
+        // duplicate copy carried on `args.input_beef` to halve memory footprint.
+        action.args.input_beef = None;
+
+        let now = Instant::now();
+        self.evict_expired(now);
+
+        if let Some(prev) = self.entries.remove(&action.reference) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
+        }
+
+        let estimated_bytes = estimate_pending_action_bytes(&action);
+        if estimated_bytes > MAX_PENDING_SIGN_BYTES {
+            // Single entry exceeds cache budget; skip caching the heavy payload
+            // while retaining lightweight execution options for recovery.
+            let opts = PersistedPendingSignOptions::from_args(&action.args);
+            self.record_evicted_options(action.reference, opts, now);
+            crate::utility::maybe_shrink_map(&mut self.entries);
+            return;
+        }
+
+        while self.entries.len() >= MAX_PENDING_SIGN_ACTIONS
+            || self.total_bytes.saturating_add(estimated_bytes) > MAX_PENDING_SIGN_BYTES
+        {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    if let Some(removed) = self.entries.remove(&k) {
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+                        let opts = PersistedPendingSignOptions::from_args(&removed.action.args);
+                        self.record_evicted_options(k, opts, removed.created_at);
+                    }
+                }
+                None => break,
+            }
+        }
+
+        let reference = action.reference.clone();
+        self.evicted_options.remove(&reference);
+        self.entries.insert(
+            reference,
+            PendingSignActionEntry {
+                action,
+                created_at: now,
+                estimated_bytes,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
+        crate::utility::maybe_shrink_map(&mut self.entries);
+    }
+
+    fn get_cloned(&mut self, reference: &str) -> Option<PendingSignAction> {
+        self.evict_expired(Instant::now());
+        self.entries.get(reference).map(|e| e.action.clone())
+    }
+
+    fn get_evicted_options(&mut self, reference: &str) -> Option<PersistedPendingSignOptions> {
+        self.evict_expired(Instant::now());
+        self.evicted_options
+            .get(reference)
+            .map(|(opts, _, _)| opts.clone())
+    }
+
+    fn remove(&mut self, reference: &str) {
+        if let Some(removed) = self.entries.remove(reference) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+            crate::utility::maybe_shrink_map(&mut self.entries);
+        }
+        if self.evicted_options.remove(reference).is_some() {
+            crate::utility::maybe_shrink_map(&mut self.evicted_options);
+            self.compact_evicted_order();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to(0);
+        self.evicted_options.clear();
+        self.evicted_options.shrink_to(0);
+        self.evicted_order.clear();
+        self.evicted_order.shrink_to_fit();
+        self.evicted_next_gen = 0;
+        self.total_bytes = 0;
+    }
 }
 
 /// Production implementation of the WalletSigner trait.
@@ -79,7 +299,7 @@ pub struct DefaultWalletSigner {
     signing_provider: Option<Arc<dyn SigningProvider>>,
     /// Bounded in-memory store for pending sign actions (delayed signing).
     /// Uses tokio::sync::Mutex for async access.
-    pending_sign_actions: tokio::sync::Mutex<HashMap<String, PendingSignActionEntry>>,
+    pending_sign_actions: tokio::sync::Mutex<PendingSignActionCache>,
 }
 
 impl DefaultWalletSigner {
@@ -103,7 +323,7 @@ impl DefaultWalletSigner {
             chain,
             identity_key,
             signing_provider,
-            pending_sign_actions: tokio::sync::Mutex::new(HashMap::new()),
+            pending_sign_actions: tokio::sync::Mutex::new(PendingSignActionCache::new()),
         }
     }
 
@@ -115,24 +335,6 @@ impl DefaultWalletSigner {
     /// Return the current number of cached in-memory pending sign actions.
     pub async fn pending_sign_action_count(&self) -> usize {
         self.pending_sign_actions.lock().await.len()
-    }
-
-    /// Evict expired entries and enforce `MAX_PENDING_SIGN_ACTIONS`.
-    fn evict_stale_pending(map: &mut HashMap<String, PendingSignActionEntry>) {
-        let now = Instant::now();
-        map.retain(|_, entry| now.duration_since(entry.created_at) < PENDING_SIGN_ACTION_TTL);
-        while map.len() >= MAX_PENDING_SIGN_ACTIONS {
-            let oldest_key = map
-                .iter()
-                .min_by_key(|(_, entry)| entry.created_at)
-                .map(|(k, _)| k.clone());
-            match oldest_key {
-                Some(k) => {
-                    map.remove(&k);
-                }
-                None => break,
-            }
-        }
     }
 
     /// The custody backend for this signer: the injected provider if there is
@@ -314,8 +516,61 @@ impl DefaultWalletSigner {
             no_send_change_output_vouts: None,
         };
 
-        // --- Step 9: Build a recovered ValidCreateActionArgs ---
+        // --- Step 9: Recover persisted execution options (in-memory eviction fallback or monitor_events) ---
+        let persisted_opts = {
+            let from_cache = self
+                .pending_sign_actions
+                .lock()
+                .await
+                .get_evicted_options(reference);
+            if let Some(opts) = from_cache {
+                opts
+            } else {
+                use crate::storage::find_args::{
+                    FindMonitorEventsArgs, MonitorEventPartial, Paged,
+                };
+                let event_name = pending_options_event_name(&auth, reference);
+                let mut events = self
+                    .storage
+                    .find_monitor_events(&FindMonitorEventsArgs {
+                        partial: MonitorEventPartial {
+                            event: Some(event_name),
+                            ..Default::default()
+                        },
+                        since: None,
+                        paged: Some(Paged {
+                            limit: 5,
+                            offset: 0,
+                        }),
+                    })
+                    .await?;
+                events.sort_by_key(|e| std::cmp::Reverse(e.id));
+                match events.into_iter().find_map(|ev| {
+                    ev.details
+                        .as_deref()
+                        .and_then(|d| serde_json::from_str::<PersistedPendingSignOptions>(d).ok())
+                }) {
+                    Some(opts) => opts,
+                    None => {
+                        tracing::warn!(
+                            reference = %reference,
+                            "No persisted PendingSignActionOptions found for recovered pending signAction; falling back to defaults"
+                        );
+                        PersistedPendingSignOptions::default()
+                    }
+                }
+            }
+        };
+
+        // --- Step 10: Build a recovered ValidCreateActionArgs ---
         use bsv::wallet::interfaces::CreateActionOptions;
+        use bsv::wallet::types::BooleanDefaultFalse;
+        let recovered_options = CreateActionOptions {
+            send_with: persisted_opts.send_with,
+            known_txids: persisted_opts.known_txids,
+            return_txid_only: BooleanDefaultFalse(persisted_opts.return_txid_only),
+            ..CreateActionOptions::default()
+        };
         let args_stub = ValidCreateActionArgs {
             description: tx_record.description,
             inputs: recovered_caller_inputs,
@@ -323,13 +578,13 @@ impl DefaultWalletSigner {
             lock_time: dcr.lock_time,
             version: dcr.version,
             labels: vec![],
-            options: CreateActionOptions::default(),
+            options: recovered_options,
             input_beef: None,
             is_new_tx: true,
             is_sign_action: true,
             is_no_send: tx_record.status == TransactionStatus::Nosend,
-            is_delayed: false,
-            is_send_with: false,
+            is_delayed: persisted_opts.is_delayed,
+            is_send_with: persisted_opts.is_send_with,
         };
 
         Ok(PendingSignAction {
@@ -350,27 +605,38 @@ impl WalletSigner for DefaultWalletSigner {
         args: ValidCreateActionArgs,
         ctx: &SigningContext,
     ) -> WalletResult<SignerCreateActionResult> {
+        let auth = self.auth();
         let (result, pending) = crate::signer::methods::create_action::signer_create_action(
             self.storage.as_ref(),
             self.services.as_ref(),
             &self.backend(),
-            &self.auth(),
+            &auth,
             &args,
             ctx,
         )
         .await?;
 
-        // If delayed signing, store the pending sign action with bounded eviction.
+        // If delayed signing, persist lightweight execution options durably
+        // (survives cache eviction and restarts) and cache the pending action.
         if let Some(p) = pending {
-            let mut map = self.pending_sign_actions.lock().await;
-            Self::evict_stale_pending(&mut map);
-            map.insert(
-                p.reference.clone(),
-                PendingSignActionEntry {
-                    action: p,
-                    created_at: Instant::now(),
-                },
-            );
+            let opts = PersistedPendingSignOptions::from_args(&p.args);
+            if let Ok(details) = serde_json::to_string(&opts) {
+                let now = chrono::Utc::now().naive_utc();
+                let event = crate::tables::MonitorEvent {
+                    created_at: now,
+                    updated_at: now,
+                    id: 0,
+                    event: pending_options_event_name(&auth, &p.reference),
+                    details: Some(details),
+                };
+                if let Err(e) = self.storage.insert_monitor_event(&event).await {
+                    tracing::debug!(
+                        reference = %p.reference,
+                        "Best-effort persist of pending signAction options skipped: {e}"
+                    );
+                }
+            }
+            self.pending_sign_actions.lock().await.insert(p);
         }
 
         Ok(result)
@@ -381,14 +647,15 @@ impl WalletSigner for DefaultWalletSigner {
         args: ValidSignActionArgs,
         ctx: &SigningContext,
     ) -> WalletResult<SignerSignActionResult> {
+        let auth = self.auth();
         // Clone (do NOT remove) from in-memory state so a failed sign_action
         // attempt (e.g., invalid spends or transient failure) does not destroy
         // the pending state before the caller can retry or abort.
-        let pending = {
-            let mut map = self.pending_sign_actions.lock().await;
-            Self::evict_stale_pending(&mut map);
-            map.get(&args.reference).map(|e| e.action.clone())
-        };
+        let pending = self
+            .pending_sign_actions
+            .lock()
+            .await
+            .get_cloned(&args.reference);
 
         let pending = match pending {
             Some(p) => p,
@@ -399,18 +666,25 @@ impl WalletSigner for DefaultWalletSigner {
             self.storage.as_ref(),
             self.services.as_ref(),
             &self.backend(),
-            &self.auth(),
+            &auth,
             &args,
             &pending,
             ctx,
         )
         .await?;
 
-        // Only remove from pending cache after signing & storage commit succeed.
-        {
-            let mut map = self.pending_sign_actions.lock().await;
-            map.remove(&args.reference);
-        }
+        // Only remove from pending cache and persisted options after signing & storage commit succeed.
+        self.pending_sign_actions
+            .lock()
+            .await
+            .remove(&args.reference);
+        let _ = self
+            .storage
+            .delete_monitor_events_before_id(
+                &pending_options_event_name(&auth, &args.reference),
+                i64::MAX,
+            )
+            .await;
 
         Ok(result)
     }
@@ -434,21 +708,126 @@ impl WalletSigner for DefaultWalletSigner {
     }
 
     async fn abort_action(&self, args: ValidAbortActionArgs) -> WalletResult<AbortActionResult> {
-        // Remove from in-memory pending map if present
-        {
-            let mut map = self.pending_sign_actions.lock().await;
-            map.remove(&args.reference);
-        }
-
-        crate::signer::methods::abort_action::signer_abort_action(
+        let auth = self.auth();
+        let result = crate::signer::methods::abort_action::signer_abort_action(
             self.storage.as_ref(),
-            &self.auth(),
+            &auth,
             &args,
         )
-        .await
+        .await?;
+
+        // Only remove from pending cache and persisted options after storage abort succeeds (P2-NEW-1).
+        self.pending_sign_actions
+            .lock()
+            .await
+            .remove(&args.reference);
+        let _ = self
+            .storage
+            .delete_monitor_events_before_id(
+                &pending_options_event_name(&auth, &args.reference),
+                i64::MAX,
+            )
+            .await;
+
+        Ok(result)
     }
 
     async fn clear_pending_sign_actions(&self) {
         self.pending_sign_actions.lock().await.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bsv::wallet::interfaces::CreateActionOptions;
+
+    fn make_pending(
+        reference: &str,
+        tx_bytes: usize,
+        dcr_beef_bytes: usize,
+        args_beef_bytes: usize,
+    ) -> PendingSignAction {
+        PendingSignAction {
+            reference: reference.to_string(),
+            dcr: StorageCreateActionResult {
+                reference: reference.to_string(),
+                version: 1,
+                lock_time: 0,
+                inputs: vec![],
+                outputs: vec![],
+                derivation_prefix: String::new(),
+                input_beef: (dcr_beef_bytes > 0).then(|| vec![0xAA; dcr_beef_bytes]),
+                no_send_change_output_vouts: None,
+            },
+            args: ValidCreateActionArgs {
+                description: "test".to_string(),
+                inputs: vec![],
+                outputs: vec![],
+                lock_time: 0,
+                version: 1,
+                labels: vec![],
+                options: CreateActionOptions::default(),
+                input_beef: (args_beef_bytes > 0).then(|| vec![0xBB; args_beef_bytes]),
+                is_new_tx: true,
+                is_sign_action: true,
+                is_no_send: false,
+                is_delayed: true,
+                is_send_with: false,
+            },
+            tx: vec![0x01; tx_bytes],
+            amount: 0,
+            pdi: vec![],
+        }
+    }
+
+    #[test]
+    fn pending_cache_strips_redundant_args_input_beef_and_enforces_byte_budget() {
+        let mut cache = PendingSignActionCache::new();
+
+        // Insert a 10 MiB action that carries a duplicate 10 MiB args.input_beef.
+        cache.insert(make_pending(
+            "ref-0",
+            1024,
+            10 * 1024 * 1024,
+            10 * 1024 * 1024,
+        ));
+        let fetched = cache.get_cloned("ref-0").expect("present");
+        assert!(
+            fetched.args.input_beef.is_none(),
+            "redundant args.input_beef must be stripped on cache insert"
+        );
+        assert_eq!(
+            fetched.dcr.input_beef.as_ref().map(Vec::len),
+            Some(10 * 1024 * 1024)
+        );
+        assert!(cache.total_bytes < 11 * 1024 * 1024);
+
+        // Insert 5 more 10 MiB entries -> total_bytes must never exceed MAX_PENDING_SIGN_BYTES (32 MiB).
+        for i in 1..=5 {
+            cache.insert(make_pending(&format!("ref-{i}"), 1024, 10 * 1024 * 1024, 0));
+            assert!(
+                cache.total_bytes <= MAX_PENDING_SIGN_BYTES,
+                "byte cap exceeded after insert {i}: {}",
+                cache.total_bytes
+            );
+            assert!(cache.len() <= 3);
+        }
+
+        // Single oversized entry (>32 MiB) is skipped without evicting cache into broken state.
+        cache.insert(make_pending(
+            "oversized",
+            1024,
+            MAX_PENDING_SIGN_BYTES + 1,
+            0,
+        ));
+        assert!(cache.get_cloned("oversized").is_none());
+        assert!(cache.total_bytes <= MAX_PENDING_SIGN_BYTES);
+
+        // Clear shrinks capacity to 0 and zeroes total_bytes.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+        assert_eq!(cache.entries.capacity(), 0);
     }
 }

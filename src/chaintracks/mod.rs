@@ -5,6 +5,7 @@ mod storage;
 mod traits;
 mod types;
 
+pub(crate) use chaintracks::MAX_LIVE_HEADER_CACHE;
 pub use chaintracks::*;
 pub use ingestors::*;
 pub use storage::*;

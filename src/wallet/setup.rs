@@ -220,6 +220,7 @@ async fn open_storage_provider(
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "WalletBuilder does nothing until `.build().await` is called"]
 pub struct WalletBuilder {
     chain: Option<Chain>,
     root_key: Option<PrivateKey>,
@@ -653,7 +654,7 @@ impl WalletBuilder {
                 if let Some(token) = self.arcade_callback_token {
                     builder = builder.callback_token(token);
                 }
-                let mut monitor = builder.build()?;
+                let monitor = builder.build()?;
                 monitor.start_tasks()?;
                 tracing::info!("wallet monitor started (default; opt out with without_monitor())");
                 Some(Arc::new(monitor))

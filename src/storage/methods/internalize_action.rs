@@ -243,6 +243,12 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
     })?;
 
     let num_outputs = tx.outputs.len();
+    if num_outputs == 0 && !args.outputs.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "outputIndex".to_string(),
+            must_be: "a valid output index (transaction has no outputs)".to_string(),
+        });
+    }
 
     // Validate output indices before any storage mutation. One output may be
     // internalized exactly once; duplicate requests must be a caller error,
@@ -250,7 +256,7 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
     let mut output_indexes = HashSet::with_capacity(args.outputs.len());
     for out_spec in &args.outputs {
         let oi = output_index_of(out_spec);
-        if oi >= num_outputs as u32 {
+        if oi as usize >= num_outputs {
             return Err(WalletError::InvalidParameter {
                 parameter: "outputIndex".to_string(),
                 must_be: format!("a valid output index in range 0 to {}", num_outputs - 1),
@@ -574,7 +580,7 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                 satoshis,
                 description: args.description.clone(),
                 version: Some(tx.version as i32),
-                lock_time: Some(tx.lock_time as i32),
+                lock_time: Some(i64::from(tx.lock_time)),
                 txid: Some(txid.clone()),
                 input_beef: beef_bytes,
                 raw_tx: Some(raw_tx_bytes),

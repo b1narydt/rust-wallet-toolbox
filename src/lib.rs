@@ -3,17 +3,36 @@
 // on struct fields, variants, and methods. The crate-level attribute would
 // otherwise override the command-line `-A` (rustc lint precedence).
 #![allow(missing_docs)]
-// `WalletError::ReviewActions` and `::InvalidMerkleRoot` carry rich contextual
-// data required by the TypeScript-parity wire format (matching WERR_* payloads).
-// Boxing the variant would force an API-breaking change to a stable public
-// error type used pervasively as `Result<_, WalletError>`. The size is
-// intentional for API stability and wire-format parity.
-#![allow(clippy::result_large_err)]
+#![forbid(unsafe_code)]
 //! BSV Wallet Toolbox - Production-ready BSV wallet implementation in Rust.
 //!
 //! This crate provides a complete, production-ready BSV wallet with persistent
 //! storage, automatic transaction broadcasting, proof collection, and chain
 //! monitoring. It translates the TypeScript wallet-toolbox into idiomatic Rust.
+//!
+//! # Security
+//!
+//! - Pure safe Rust enforced at compile time (`#![forbid(unsafe_code)]`).
+//! - Sensitive key material and decrypted backup buffers are zeroized on drop (`zeroize`),
+//!   and secret-bearing configuration structs redact credentials in `Debug` output.
+//! - Outbound HTTP clients enforce connect/request timeouts, disable automatic redirects
+//!   (`reqwest::redirect::Policy::none()`), and cap response bodies to prevent SSRF and OOM.
+//! - Authenticated storage operations enforce strict `user_id` tenant scoping across all
+//!   queries, including recursive BEEF hydration.
+//! - Constant-time equality (`subtle::ConstantTimeEq`) is used for MAC, UMP hash, and
+//!   transfer digest comparisons.
+//! - Deterministic conformance entropy is strictly compile-time gated behind the
+//!   `conformance-testing` feature (never compiled into production builds).
+//!
+//! # Performance
+//!
+//! - [`WalletError`] is kept at `<= 64` bytes (enforced by a compile-time layout assertion)
+//!   by boxing cold error payloads ([`error::ReviewActionsError`],
+//!   [`error::InvalidMerkleRootError`]).
+//! - [`storage::manager::WalletStorageManager`] uses an async `RwLock` so concurrent readers
+//!   utilize SQLite WAL and PostgreSQL/MySQL connection pools without serializing on a mutex.
+//! - CPU/memory-intensive Argon2id KDF derivations are offloaded via
+//!   `tokio::task::spawn_blocking` so Tokio async workers remain responsive.
 //!
 //! # Modules
 //!

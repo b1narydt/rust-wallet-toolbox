@@ -7,11 +7,9 @@
 #[cfg(feature = "sqlite")]
 mod sqlite_impl {
     use std::collections::HashSet;
-    use std::io::Cursor;
     use std::sync::atomic::Ordering;
 
     use async_trait::async_trait;
-    use bsv::transaction::beef::Beef;
     use sqlx::Sqlite;
 
     use crate::error::{WalletError, WalletResult};
@@ -104,14 +102,27 @@ mod sqlite_impl {
             &self,
             event_name: &str,
             before_id: i64,
-            _trx: Option<&TrxToken>,
+            trx: Option<&TrxToken>,
         ) -> WalletResult<u64> {
             let sql = "DELETE FROM monitor_events WHERE event = ? AND id < ?";
-            let result = sqlx::query(sql)
-                .bind(event_name)
-                .bind(before_id)
-                .execute(&self.write_pool)
-                .await?;
+            let result = if let Some(trx_token) = trx {
+                let inner = Self::extract_sqlite_trx(trx_token)?;
+                let mut guard = inner.lock().await;
+                let tx = guard.as_mut().ok_or_else(|| {
+                    WalletError::Internal("Transaction already consumed".to_string())
+                })?;
+                sqlx::query(sql)
+                    .bind(event_name)
+                    .bind(before_id)
+                    .execute(&mut **tx)
+                    .await?
+            } else {
+                sqlx::query(sql)
+                    .bind(event_name)
+                    .bind(before_id)
+                    .execute(&self.write_pool)
+                    .await?
+            };
             Ok(result.rows_affected())
         }
 
@@ -512,7 +523,24 @@ mod sqlite_impl {
                     .await?;
 
                 let (proven_tx_id, is_new) = if let Some(ep) = existing.into_iter().next() {
-                    (ep.proven_tx_id, false)
+                    if ep.merkle_path.is_empty() && !proven_tx.merkle_path.is_empty() {
+                        self.update_proven_tx_impl(
+                            ep.proven_tx_id,
+                            &ProvenTxPartial {
+                                height: Some(proven_tx.height),
+                                index: Some(proven_tx.index as i64),
+                                block_hash: Some(proven_tx.block_hash.clone()),
+                                merkle_root: Some(proven_tx.merkle_root.clone()),
+                                merkle_path: Some(proven_tx.merkle_path.clone()),
+                                ..Default::default()
+                            },
+                            trx_ref,
+                        )
+                        .await?;
+                        (ep.proven_tx_id, true)
+                    } else {
+                        (ep.proven_tx_id, false)
+                    }
                 } else {
                     (self.insert_proven_tx_impl(proven_tx, trx_ref).await?, true)
                 };
@@ -710,8 +738,19 @@ mod sqlite_impl {
 
                 let mut deleted_failed_txs = 0u64;
                 if !failed_tx_ids.is_empty() {
-                    let mut db_tx = self.write_pool.begin().await?;
+                    let mut db_tx = self.write_pool.begin_with("BEGIN IMMEDIATE").await?;
                     for (tx_id,) in failed_tx_ids {
+                        let still_failed: Option<(i64,)> = sqlx::query_as(
+                            "SELECT transactionId FROM transactions \
+                             WHERE transactionId = ? AND status = 'failed' AND updated_at < ?",
+                        )
+                        .bind(tx_id)
+                        .bind(&cutoff)
+                        .fetch_optional(&mut *db_tx)
+                        .await?;
+                        if still_failed.is_none() {
+                            continue;
+                        }
                         sqlx::query(
                             "UPDATE outputs SET spendable = 1, spentBy = NULL \
                              WHERE spentBy = ?",
@@ -739,12 +778,13 @@ mod sqlite_impl {
                             .bind(tx_id)
                             .execute(&mut *db_tx)
                             .await?;
-                        deleted_failed_txs +=
-                            sqlx::query("DELETE FROM transactions WHERE transactionId = ?")
-                                .bind(tx_id)
-                                .execute(&mut *db_tx)
-                                .await?
-                                .rows_affected();
+                        deleted_failed_txs += sqlx::query(
+                            "DELETE FROM transactions WHERE transactionId = ? AND status = 'failed'",
+                        )
+                        .bind(tx_id)
+                        .execute(&mut *db_tx)
+                        .await?
+                        .rows_affected();
                     }
                     db_tx.commit().await?;
                 }
@@ -812,10 +852,17 @@ mod sqlite_impl {
                     None,
                 )
                 .await?;
+                // Deduplicate (user_id, txid) so transactions with multiple spendable
+                // outputs are hydrated only once instead of N times.
+                let mut seen_user_txids: HashSet<(i64, String)> = HashSet::new();
                 for output in spendable_outputs {
                     let Some(txid) = output.txid else { continue };
-                    let Some(bytes) = crate::storage::beef::get_valid_beef_for_storage_reader(
+                    if !seen_user_txids.insert((output.user_id, txid.clone())) {
+                        continue;
+                    }
+                    let Some(beef) = crate::storage::beef::get_beef_for_storage_reader_for_user(
                         self,
+                        output.user_id,
                         &txid,
                         crate::storage::beef::TrustSelf::No,
                         &HashSet::new(),
@@ -824,11 +871,6 @@ mod sqlite_impl {
                     else {
                         continue;
                     };
-                    let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
-                        WalletError::Internal(format!(
-                            "purge_data: failed to parse proof BEEF for {txid}: {e}"
-                        ))
-                    })?;
                     proof_txids.extend(beef.txs.into_iter().map(|tx| tx.txid));
                 }
 
@@ -856,8 +898,23 @@ mod sqlite_impl {
                     .collect();
 
                 let mut deleted_transactions = 0u64;
-                let mut db_tx = self.write_pool.begin().await?;
+                let mut db_tx = self.write_pool.begin_with("BEGIN IMMEDIATE").await?;
                 for transaction_id in transaction_ids {
+                    let still_purgeable: Option<(i64,)> = sqlx::query_as(
+                        "SELECT t.transactionId FROM transactions t \
+                         WHERE t.transactionId = ? AND t.status = 'completed' AND t.updated_at < ? \
+                           AND NOT EXISTS (\
+                             SELECT 1 FROM outputs o \
+                             WHERE o.transactionId = t.transactionId AND o.spendable = 1\
+                           )",
+                    )
+                    .bind(transaction_id)
+                    .bind(&cutoff)
+                    .fetch_optional(&mut *db_tx)
+                    .await?;
+                    if still_purgeable.is_none() {
+                        continue;
+                    }
                     sqlx::query(
                         "UPDATE outputs SET spentBy = NULL \
                          WHERE spendable = 0 AND spentBy = ?",
@@ -921,14 +978,25 @@ mod sqlite_impl {
                 let cutoff = fmt_sqlite(
                     now - chrono::Duration::milliseconds(params.purge_monitor_events_age as i64),
                 );
-                let sql = "DELETE FROM monitor_events WHERE created_at < ?";
-                let result = sqlx::query(sql)
+                let result = sqlx::query("DELETE FROM monitor_events WHERE created_at < ?")
                     .bind(&cutoff)
                     .execute(&self.write_pool)
                     .await?;
+                // Also sweep abandoned PendingSignActionOptions checkpoints on a tighter 24h TTL.
+                let pending_ttl_ms = params.purge_monitor_events_age.min(86_400_000);
+                let pending_cutoff =
+                    fmt_sqlite(now - chrono::Duration::milliseconds(pending_ttl_ms as i64));
+                let pending_res = sqlx::query(
+                    "DELETE FROM monitor_events \
+                     WHERE event LIKE 'PendingSignActionOptions:%' AND created_at < ?",
+                )
+                .bind(&pending_cutoff)
+                .execute(&self.write_pool)
+                .await?;
                 summary.push(format!(
-                    "purged {} old monitor events",
-                    result.rows_affected()
+                    "purged {} old monitor events ({} expired pending sign options)",
+                    result.rows_affected(),
+                    pending_res.rows_affected()
                 ));
             }
 
@@ -1352,7 +1420,7 @@ macro_rules! impl_storage_rw_and_provider {
                     &self,
                     event_name: &str,
                     before_id: i64,
-                    _trx: Option<&TrxToken>,
+                    trx: Option<&TrxToken>,
                 ) -> WalletResult<u64> {
                     // Placeholders are dialect-specific: `?` for MySQL, `$N` for
                     // PostgreSQL. A hardcoded `?` here is a syntax error on
@@ -1364,11 +1432,24 @@ macro_rules! impl_storage_rw_and_provider {
                         $dialect.quote_column("id"),
                         crate::storage::sqlx_impl::dialect::placeholder($dialect, 2),
                     );
-                    let result = sqlx::query(&sql)
-                        .bind(event_name)
-                        .bind(before_id)
-                        .execute(&self.write_pool)
-                        .await?;
+                    let result = if let Some(trx_token) = trx {
+                        let inner = $extract_trx(trx_token)?;
+                        let mut guard = inner.lock().await;
+                        let tx = guard.as_mut().ok_or_else(|| {
+                            WalletError::Internal("Transaction already consumed".to_string())
+                        })?;
+                        sqlx::query(&sql)
+                            .bind(event_name)
+                            .bind(before_id)
+                            .execute(&mut **tx)
+                            .await?
+                    } else {
+                        sqlx::query(&sql)
+                            .bind(event_name)
+                            .bind(before_id)
+                            .execute(&self.write_pool)
+                            .await?
+                    };
                     Ok(result.rows_affected())
                 }
                 async fn insert_output_basket(
@@ -1693,7 +1774,24 @@ macro_rules! impl_storage_rw_and_provider {
                             .await?;
 
                         let (proven_tx_id, is_new) = if let Some(ep) = existing.into_iter().next() {
-                            (ep.proven_tx_id, false)
+                            if ep.merkle_path.is_empty() && !proven_tx.merkle_path.is_empty() {
+                                self.update_proven_tx_impl(
+                                    ep.proven_tx_id,
+                                    &ProvenTxPartial {
+                                        height: Some(proven_tx.height),
+                                        index: Some(proven_tx.index as i64),
+                                        block_hash: Some(proven_tx.block_hash.clone()),
+                                        merkle_root: Some(proven_tx.merkle_root.clone()),
+                                        merkle_path: Some(proven_tx.merkle_path.clone()),
+                                        ..Default::default()
+                                    },
+                                    trx_ref,
+                                )
+                                .await?;
+                                (ep.proven_tx_id, true)
+                            } else {
+                                (ep.proven_tx_id, false)
+                            }
                         } else {
                             (self.insert_proven_tx_impl(proven_tx, trx_ref).await?, true)
                         };
@@ -1835,9 +1933,6 @@ macro_rules! impl_storage_rw_and_provider {
                     _trx: Option<&TrxToken>,
                 ) -> WalletResult<String> {
                     use std::collections::HashSet;
-                    use std::io::Cursor;
-
-                    use bsv::transaction::beef::Beef;
 
                     use crate::storage::sqlx_impl::dialect::placeholder;
 
@@ -1845,6 +1940,7 @@ macro_rules! impl_storage_rw_and_provider {
                     let qc = |c: &str| d.quote_column(c);
                     let p1 = placeholder(d, 1);
                     let p2 = placeholder(d, 2);
+                    let p3 = placeholder(d, 3);
                     let mut summary = Vec::new();
                     let now = chrono::Utc::now().naive_utc();
 
@@ -1875,6 +1971,13 @@ macro_rules! impl_storage_rw_and_provider {
                         let mut deleted_failed_txs = 0u64;
                         if !failed_tx_ids.is_empty() {
                             let mut db_tx = self.write_pool.begin().await?;
+                            let check_failed_sql = format!(
+                                "SELECT {} FROM transactions WHERE {} = {p1} AND {} = 'failed' AND {} < {p2} FOR UPDATE",
+                                qc("transactionId"),
+                                qc("transactionId"),
+                                qc("status"),
+                                qc("updated_at")
+                            );
                             let restore_sql = format!(
                                 "UPDATE outputs SET {} = {p1}, {} = NULL WHERE {} = {p2}",
                                 qc("spendable"),
@@ -1900,10 +2003,19 @@ macro_rules! impl_storage_rw_and_provider {
                                 qc("transactionId")
                             );
                             let del_tx_sql = format!(
-                                "DELETE FROM transactions WHERE {} = {p1}",
-                                qc("transactionId")
+                                "DELETE FROM transactions WHERE {} = {p1} AND {} = 'failed'",
+                                qc("transactionId"),
+                                qc("status")
                             );
                             for (tx_id,) in failed_tx_ids {
+                                let still_failed: Option<(i64,)> = sqlx::query_as(&check_failed_sql)
+                                    .bind(tx_id)
+                                    .bind(cutoff)
+                                    .fetch_optional(&mut *db_tx)
+                                    .await?;
+                                if still_failed.is_none() {
+                                    continue;
+                                }
                                 sqlx::query(&restore_sql)
                                     .bind(true)
                                     .bind(tx_id)
@@ -2003,10 +2115,17 @@ macro_rules! impl_storage_rw_and_provider {
                             None,
                         )
                         .await?;
+                        // Deduplicate (user_id, txid) so transactions with multiple spendable
+                        // outputs are hydrated only once instead of N times.
+                        let mut seen_user_txids: HashSet<(i64, String)> = HashSet::new();
                         for output in spendable_outputs {
                             let Some(txid) = output.txid else { continue };
-                            let Some(bytes) = crate::storage::beef::get_valid_beef_for_storage_reader(
+                            if !seen_user_txids.insert((output.user_id, txid.clone())) {
+                                continue;
+                            }
+                            let Some(beef) = crate::storage::beef::get_beef_for_storage_reader_for_user(
                                 self,
+                                output.user_id,
                                 &txid,
                                 crate::storage::beef::TrustSelf::No,
                                 &HashSet::new(),
@@ -2015,11 +2134,6 @@ macro_rules! impl_storage_rw_and_provider {
                             else {
                                 continue;
                             };
-                            let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
-                                WalletError::Internal(format!(
-                                    "purge_data: failed to parse proof BEEF for {txid}: {e}"
-                                ))
-                            })?;
                             proof_txids.extend(beef.txs.into_iter().map(|tx| tx.txid));
                         }
 
@@ -2049,6 +2163,16 @@ macro_rules! impl_storage_rw_and_provider {
 
                         let mut deleted_transactions = 0u64;
                         let mut db_tx = self.write_pool.begin().await?;
+                        let check_spent_sql = format!(
+                            "SELECT t.{tx_id} FROM transactions t \
+                             WHERE t.{tx_id} = {p1} AND t.{status} = 'completed' AND t.{upd} < {p2} \
+                               AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.{tx_id} = t.{tx_id} AND o.{spendable} = {p3}) \
+                             FOR UPDATE",
+                            tx_id = qc("transactionId"),
+                            status = qc("status"),
+                            upd = qc("updated_at"),
+                            spendable = qc("spendable"),
+                        );
                         let clear_spent_sql = format!(
                             "UPDATE outputs SET {} = NULL WHERE {} = {p1} AND {} = {p2}",
                             qc("spentBy"),
@@ -2078,6 +2202,15 @@ macro_rules! impl_storage_rw_and_provider {
                             qc("transactionId")
                         );
                         for transaction_id in transaction_ids {
+                            let still_purgeable: Option<(i64,)> = sqlx::query_as(&check_spent_sql)
+                                .bind(transaction_id)
+                                .bind(cutoff)
+                                .bind(true)
+                                .fetch_optional(&mut *db_tx)
+                                .await?;
+                            if still_purgeable.is_none() {
+                                continue;
+                            }
                             sqlx::query(&clear_spent_sql)
                                 .bind(false)
                                 .bind(transaction_id)
@@ -2147,9 +2280,23 @@ macro_rules! impl_storage_rw_and_provider {
                             .bind(cutoff)
                             .execute(&self.write_pool)
                             .await?;
+                        // Also sweep abandoned PendingSignActionOptions checkpoints on a tighter 24h TTL.
+                        let pending_ttl_ms = params.purge_monitor_events_age.min(86_400_000);
+                        let pending_cutoff =
+                            now - chrono::Duration::milliseconds(pending_ttl_ms as i64);
+                        let pending_sql = format!(
+                            "DELETE FROM monitor_events WHERE {} LIKE 'PendingSignActionOptions:%' AND {} < {p1}",
+                            qc("event"),
+                            qc("created_at")
+                        );
+                        let pending_res = sqlx::query(&pending_sql)
+                            .bind(pending_cutoff)
+                            .execute(&self.write_pool)
+                            .await?;
                         summary.push(format!(
-                            "purged {} old monitor events",
-                            result.rows_affected()
+                            "purged {} old monitor events ({} expired pending sign options)",
+                            result.rows_affected(),
+                            pending_res.rows_affected()
                         ));
                     }
 

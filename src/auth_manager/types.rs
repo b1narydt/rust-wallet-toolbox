@@ -31,10 +31,10 @@ pub enum AuthState {
 ///
 /// This struct is serialized to JSON bytes and passed as the `state_snapshot`
 /// parameter to reconstruct manager state without re-authenticating.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateSnapshot {
-    /// Hex-encoded presentation key, if available.
+    /// Hex-encoded presentation key, if available (omitted by `get_state_snapshot`).
     pub presentation_key: Option<String>,
     /// Current auth state.
     pub auth_state: AuthState,
@@ -44,8 +44,31 @@ pub struct StateSnapshot {
     pub is_new_user: Option<bool>,
 }
 
+impl std::fmt::Debug for StateSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateSnapshot")
+            .field(
+                "presentation_key",
+                &self.presentation_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auth_state", &self.auth_state)
+            .field("profile", &self.profile)
+            .field("is_new_user", &self.is_new_user)
+            .finish()
+    }
+}
+
+impl Drop for StateSnapshot {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(ref mut pk) = self.presentation_key {
+            pk.zeroize();
+        }
+    }
+}
+
 /// User profile information derived from authentication.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     /// Server-assigned user ID.
@@ -56,6 +79,24 @@ pub struct Profile {
     pub presentation_key: String,
     /// Authentication methods linked to this user.
     pub linked_methods: Vec<LinkedMethod>,
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("user_id", &self.user_id)
+            .field("identity_key", &self.identity_key)
+            .field("presentation_key", &"[REDACTED]")
+            .field("linked_methods", &self.linked_methods)
+            .finish()
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.presentation_key.zeroize();
+    }
 }
 
 /// Type alias for the async closure that constructs a wallet from key material.
@@ -118,7 +159,7 @@ mod tests {
         assert_eq!(back.presentation_key.as_deref(), Some("abcd1234"));
         assert_eq!(back.is_new_user, Some(false));
         assert!(back.profile.is_some());
-        let prof = back.profile.unwrap();
+        let prof = back.profile.as_ref().unwrap();
         assert_eq!(prof.user_id, "user-1");
         assert_eq!(prof.identity_key, "deadbeef");
     }

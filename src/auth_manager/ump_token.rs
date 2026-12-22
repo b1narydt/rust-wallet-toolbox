@@ -655,6 +655,19 @@ pub fn build_new_user_ump_token(
     password: &[u8],
     kdf: &PasswordKdf,
 ) -> Result<UMPToken, WalletError> {
+    let (token, _password_key) =
+        build_new_user_ump_token_with_key(presentation_key, password, kdf)?;
+    Ok(token)
+}
+
+/// Mint a new-user UMP token and also return the `Zeroizing` password-stretched
+/// key so `complete_auth` can derive the root primary & privileged keys without
+/// running Argon2id multiple times.
+pub(crate) fn build_new_user_ump_token_with_key(
+    presentation_key: &[u8],
+    password: &[u8],
+    kdf: &PasswordKdf,
+) -> Result<(UMPToken, zeroize::Zeroizing<Vec<u8>>), WalletError> {
     if presentation_key.len() != 32 {
         return Err(WalletError::Internal(format!(
             "Presentation key must be 32 bytes for UMP token derivation, got {}",
@@ -663,33 +676,47 @@ pub fn build_new_user_ump_token(
     }
     validate_password_kdf(kdf)?;
 
-    let recovery_key = random_bytes(32);
+    let recovery_key = zeroize::Zeroizing::new(random_bytes(32));
     let password_salt = random_bytes(32);
-    let password_key = derive_password_key(&password_salt, password, Some(kdf))?;
+    let password_key =
+        zeroize::Zeroizing::new(derive_password_key(&password_salt, password, Some(kdf))?);
     if password_key.len() != 32 {
         return Err(WalletError::Internal(format!(
             "Derived password key must be 32 bytes for XOR, got {}",
             password_key.len()
         )));
     }
-    let root_primary_key = PrivateKey::from_random()
-        .map_err(|e| WalletError::Internal(format!("Failed to generate root primary key: {e}")))?
-        .to_bytes();
-    let root_privileged_key = PrivateKey::from_random()
-        .map_err(|e| WalletError::Internal(format!("Failed to generate root privileged key: {e}")))?
-        .to_bytes();
+    let root_primary_key = zeroize::Zeroizing::new(
+        PrivateKey::from_random()
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to generate root primary key: {e}"))
+            })?
+            .to_bytes(),
+    );
+    let root_privileged_key = zeroize::Zeroizing::new(
+        PrivateKey::from_random()
+            .map_err(|e| {
+                WalletError::Internal(format!("Failed to generate root privileged key: {e}"))
+            })?
+            .to_bytes(),
+    );
 
-    let presentation_password = sym_key(&xor_keys(presentation_key, &password_key))?;
-    let presentation_recovery = sym_key(&xor_keys(presentation_key, &recovery_key))?;
-    let recovery_password = sym_key(&xor_keys(&recovery_key, &password_key))?;
-    let primary_password = sym_key(&xor_keys(&root_primary_key, &password_key))?;
+    let xor_pp = zeroize::Zeroizing::new(xor_keys(presentation_key, &password_key));
+    let xor_pr = zeroize::Zeroizing::new(xor_keys(presentation_key, &recovery_key));
+    let xor_rp = zeroize::Zeroizing::new(xor_keys(&recovery_key, &password_key));
+    let xor_prim_p = zeroize::Zeroizing::new(xor_keys(&root_primary_key, &password_key));
+
+    let presentation_password = sym_key(&xor_pp)?;
+    let presentation_recovery = sym_key(&xor_pr)?;
+    let recovery_password = sym_key(&xor_rp)?;
+    let primary_password = sym_key(&xor_prim_p)?;
 
     let enc = |sym: &SymmetricKey, pt: &[u8]| -> Result<Vec<u8>, WalletError> {
         sym.encrypt(pt)
             .map_err(|e| WalletError::Internal(format!("UMP token field encryption failed: {e}")))
     };
 
-    Ok(UMPToken {
+    let token = UMPToken {
         password_salt,
         password_presentation_primary: enc(&presentation_password, &root_primary_key)?,
         password_recovery_primary: enc(&recovery_password, &root_primary_key)?,
@@ -708,7 +735,9 @@ pub fn build_new_user_ump_token(
         ump_version: Some(UMP_VERSION_V3),
         password_kdf: Some(kdf.clone()),
         current_outpoint: None,
-    })
+    };
+
+    Ok((token, password_key))
 }
 
 /// Construct a `SymmetricKey` from raw bytes, mapping errors into `WalletError`.

@@ -488,6 +488,7 @@ pub trait StorageReader: Send + Sync {
             paged: None,
             status: args.status.clone(),
             no_raw_tx: args.no_raw_tx,
+            txids: args.txids.clone(),
         };
         let mut all = self.find_transactions(&unpaged, trx).await?;
         all.retain(|tx| matching_ids.contains(&tx.transaction_id));
@@ -523,6 +524,7 @@ pub trait StorageReader: Send + Sync {
             paged: None,
             status: args.status.clone(),
             no_raw_tx: true,
+            txids: args.txids.clone(),
         };
         let rows = self
             .find_transactions_by_labels(&unpaged, label_ids, query_mode_all, trx)

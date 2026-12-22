@@ -106,12 +106,10 @@ pub async fn signer_sign_action(
     // --- Step 3: Build BEEF, verify unlock scripts, then serialize ---
     let beef = super::create_action::build_beef(&tx, &pending.dcr.input_beef)?;
     crate::signer::verify_unlock_scripts::verify_unlock_scripts(&txid, &beef)?;
-    let beef_bytes = crate::wallet::beef_helpers::serialize_result_beef(
-        &beef,
-        &txid,
-        pending.args.options.known_txids.as_deref().unwrap_or(&[]),
-    )
-    .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let effective_known_txids = pending.args.options.known_txids.clone().unwrap_or_default();
+    let beef_bytes =
+        crate::wallet::beef_helpers::serialize_result_beef(&beef, &txid, &effective_known_txids)
+            .map_err(|e| WalletError::Internal(e.to_string()))?;
 
     // --- Step 4: Process action in storage ---
     let process_args = StorageProcessActionArgs {
@@ -165,12 +163,10 @@ pub async fn signer_sign_action(
         .await?;
         (swr, Some(ndr))
     } else {
-        let swr = super::create_action::reconcile_proven_send_with_results(
-            storage,
+        (
             process_result.send_with_results.unwrap_or_default(),
+            process_result.not_delayed_results,
         )
-        .await?;
-        (swr, process_result.not_delayed_results)
     };
 
     // F-02: Propagate WERR_REVIEW_ACTIONS on any undelayed failure.
@@ -202,6 +198,7 @@ pub async fn signer_sign_action(
         },
         send_with_results,
         not_delayed_results,
+        effective_known_txids,
     };
 
     Ok(result)

@@ -14,6 +14,17 @@
 //! to the inner `W`. This lets callers use `StorageClient<WalletArc<ProtoWallet>>`
 //! without needing `ProtoWallet: Clone`.
 //!
+//! # Avoiding Reference Cycles
+//!
+//! When constructing a [`StorageClient`](crate::storage::remoting::StorageClient)
+//! that will be registered inside a `WalletStorageManager` owned by a `Wallet`,
+//! prefer wrapping a lightweight [`ProtoWallet`](bsv::wallet::proto_wallet::ProtoWallet)
+//! (`StorageClient<WalletArc<ProtoWallet>>`) rather than `WalletArc<Wallet>`.
+//! Passing `WalletArc<Wallet>` back into the wallet's own storage client creates
+//! a `Wallet -> WalletStorageManager -> StorageClient -> AuthFetch -> WalletArc<Wallet>`
+//! reference cycle; if you must do so, call `Wallet::destroy()` (which invokes
+//! `StorageClient::destroy()` and drops `AuthFetch`) before dropping the wallet.
+//!
 //! # Example
 //!
 //! ```rust,ignore
@@ -24,7 +35,7 @@
 //! let key = PrivateKey::from_random().unwrap();
 //! let proto = ProtoWallet::new(key);
 //! let wallet = WalletArc::new(proto);
-//! let client = StorageClient::new(wallet, "https://staging-storage.babbage.systems");
+//! let client = StorageClient::try_new(wallet, "https://staging-storage.babbage.systems").unwrap();
 //! ```
 
 use std::sync::Arc;

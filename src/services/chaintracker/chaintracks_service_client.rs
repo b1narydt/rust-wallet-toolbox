@@ -89,7 +89,12 @@ impl ChaintracksServiceClient {
         for retry in 0..MAX_RETRIES {
             match self.client.get(&url).send().await {
                 Ok(response) => {
-                    let text = response.text().await.map_err(|e| {
+                    let text = crate::utility::http::read_text_capped(
+                        response,
+                        crate::utility::http::MAX_JSON_BODY_BYTES,
+                    )
+                    .await
+                    .map_err(|e| {
                         WalletError::Internal(format!(
                             "Failed to read response body from {url}: {e}"
                         ))

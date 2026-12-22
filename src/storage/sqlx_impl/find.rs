@@ -459,6 +459,10 @@ mod sqlite_impl {
             wb.add_eq("outputId");
             binds.push(SqliteBindValue::Int64(*v));
         }
+        if let Some(ids) = &args.output_ids {
+            wb.add_in("outputId", ids.len());
+            binds.extend(ids.iter().copied().map(SqliteBindValue::Int64));
+        }
         if let Some(v) = &args.partial.is_deleted {
             wb.add_eq("isDeleted");
             binds.push(SqliteBindValue::Bool(*v));
@@ -489,6 +493,10 @@ mod sqlite_impl {
             wb.add_eq("outputTagId");
             binds.push(SqliteBindValue::Int64(*v));
         }
+        if let Some(ids) = &args.output_tag_ids {
+            wb.add_in("outputTagId", ids.len());
+            binds.extend(ids.iter().copied().map(SqliteBindValue::Int64));
+        }
         if let Some(v) = &args.partial.user_id {
             wb.add_eq("userId");
             binds.push(SqliteBindValue::Int64(*v));
@@ -496,6 +504,10 @@ mod sqlite_impl {
         if let Some(v) = &args.partial.tag {
             wb.add_eq("tag");
             binds.push(SqliteBindValue::String(v.clone()));
+        }
+        if let Some(tags) = &args.tags {
+            wb.add_in("tag", tags.len());
+            binds.extend(tags.iter().cloned().map(SqliteBindValue::String));
         }
         if let Some(v) = &args.partial.is_deleted {
             wb.add_eq("isDeleted");
@@ -676,7 +688,12 @@ mod sqlite_impl {
             "*".to_string()
         };
         let ordered_page = args.paged.as_ref().map_or_else(String::new, |paged| {
-            WhereBuilder::build_ordered_page(Dialect::Sqlite, &["outputId"], paged)
+            WhereBuilder::build_ordered_page_dir(
+                Dialect::Sqlite,
+                &["outputId"],
+                paged,
+                args.descending,
+            )
         });
         // Preserve the base per-transaction output order without adding it to counts.
         let batch_order = if args.paged.is_none() && args.transaction_ids.is_some() {
@@ -822,7 +839,12 @@ mod sqlite_impl {
             wb.add_eq("provenTxId");
             binds.push(SqliteBindValue::Int64(*v));
         }
-        if let Some(v) = &args.partial.txid {
+        if let Some(txids) = &args.txids {
+            wb.add_in("txid", txids.len());
+            for txid in txids {
+                binds.push(SqliteBindValue::String(txid.clone()));
+            }
+        } else if let Some(v) = &args.partial.txid {
             wb.add_eq("txid");
             binds.push(SqliteBindValue::String(v.clone()));
         }
@@ -1022,6 +1044,10 @@ mod sqlite_impl {
         if let Some(v) = &args.partial.txid {
             wb.add_eq("txid");
             binds.push(SqliteBindValue::String(v.clone()));
+        }
+        if let Some(txids) = &args.txids {
+            wb.add_in("txid", txids.len());
+            binds.extend(txids.iter().cloned().map(SqliteBindValue::String));
         }
         if let Some((label_ids, query_mode_all)) = label_filter {
             let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());
@@ -1295,10 +1321,11 @@ mod sqlite_impl {
             let (where_clause, binds) = build_monitor_events_where(args);
             let mut sql = format!("SELECT * FROM monitor_events{where_clause}");
             if let Some(paged) = &args.paged {
-                sql.push_str(&WhereBuilder::build_ordered_page(
+                sql.push_str(&WhereBuilder::build_ordered_page_dir(
                     Dialect::Sqlite,
                     &["id"],
                     paged,
+                    true,
                 ));
             }
             query_rows(self, &sql, binds, trx).await
@@ -1421,7 +1448,12 @@ mod sqlite_impl {
             trx: Option<&TrxToken>,
         ) -> WalletResult<Vec<ProvenTx>> {
             let (where_clause, binds) = build_proven_txs_where(args);
-            let mut sql = format!("SELECT * FROM proven_txs{where_clause}");
+            let cols = if args.no_raw_tx {
+                "created_at, updated_at, provenTxId, txid, height, `index`, merklePath, X'' AS rawTx, blockHash, merkleRoot"
+            } else {
+                "*"
+            };
+            let mut sql = format!("SELECT {cols} FROM proven_txs{where_clause}");
             if let Some(paged) = &args.paged {
                 sql.push_str(&WhereBuilder::build_ordered_page(
                     Dialect::Sqlite,
@@ -1525,7 +1557,12 @@ mod sqlite_impl {
             trx: Option<&TrxToken>,
         ) -> WalletResult<Vec<Transaction>> {
             let (where_clause, binds) = build_transactions_where(args);
-            let mut sql = format!("SELECT * FROM transactions{where_clause}");
+            let cols = if args.no_raw_tx {
+                "created_at, updated_at, transactionId, userId, provenTxId, status, reference, isOutgoing, satoshis, description, version, lockTime, txid, NULL AS inputBEEF, NULL AS rawTx"
+            } else {
+                "*"
+            };
+            let mut sql = format!("SELECT {cols} FROM transactions{where_clause}");
             if let Some(paged) = &args.paged {
                 sql.push_str(&WhereBuilder::build_ordered_page(
                     Dialect::Sqlite,
@@ -1554,7 +1591,12 @@ mod sqlite_impl {
         ) -> WalletResult<Vec<Transaction>> {
             let (where_clause, binds) =
                 build_transactions_where_with_labels(args, Some((label_ids, query_mode_all)));
-            let mut sql = format!("SELECT * FROM transactions{where_clause}");
+            let cols = if args.no_raw_tx {
+                "created_at, updated_at, transactionId, userId, provenTxId, status, reference, isOutgoing, satoshis, description, version, lockTime, txid, NULL AS inputBEEF, NULL AS rawTx"
+            } else {
+                "*"
+            };
+            let mut sql = format!("SELECT {cols} FROM transactions{where_clause}");
             if let Some(paged) = &args.paged {
                 sql.push_str(&WhereBuilder::build_ordered_page(
                     Dialect::Sqlite,
@@ -2160,6 +2202,10 @@ macro_rules! impl_storage_reader_find {
                     w.add_eq("outputId");
                     binds.push(BindVal::Int64(*v));
                 }
+                if let Some(ids) = &args.output_ids {
+                    w.add_in("outputId", ids.len());
+                    binds.extend(ids.iter().copied().map(BindVal::Int64));
+                }
                 if let Some(v) = &args.partial.is_deleted {
                     w.add_eq("isDeleted");
                     binds.push(BindVal::Bool(*v));
@@ -2188,6 +2234,10 @@ macro_rules! impl_storage_reader_find {
                     w.add_eq("outputTagId");
                     binds.push(BindVal::Int64(*v));
                 }
+                if let Some(ids) = &args.output_tag_ids {
+                    w.add_in("outputTagId", ids.len());
+                    binds.extend(ids.iter().copied().map(BindVal::Int64));
+                }
                 if let Some(v) = &args.partial.user_id {
                     w.add_eq("userId");
                     binds.push(BindVal::Int64(*v));
@@ -2195,6 +2245,10 @@ macro_rules! impl_storage_reader_find {
                 if let Some(v) = &args.partial.tag {
                     w.add_eq("tag");
                     binds.push(BindVal::String(v.clone()));
+                }
+                if let Some(tags) = &args.tags {
+                    w.add_in("tag", tags.len());
+                    binds.extend(tags.iter().cloned().map(BindVal::String));
                 }
                 if let Some(v) = &args.partial.is_deleted {
                     w.add_eq("isDeleted");
@@ -2372,7 +2426,12 @@ macro_rules! impl_storage_reader_find {
                     "*".to_string()
                 };
                 let ordered_page = args.paged.as_ref().map_or_else(String::new, |paged| {
-                    WhereBuilder::build_ordered_page($dialect, &["outputId"], paged)
+                    WhereBuilder::build_ordered_page_dir(
+                        $dialect,
+                        &["outputId"],
+                        paged,
+                        args.descending,
+                    )
                 });
                 // Preserve the base per-transaction output order without adding it to counts.
                 let batch_order = if args.paged.is_none() && args.transaction_ids.is_some() {
@@ -2524,7 +2583,12 @@ macro_rules! impl_storage_reader_find {
                     w.add_eq("provenTxId");
                     binds.push(BindVal::Int64(*v));
                 }
-                if let Some(v) = &args.partial.txid {
+                if let Some(txids) = &args.txids {
+                    w.add_in("txid", txids.len());
+                    for txid in txids {
+                        binds.push(BindVal::String(txid.clone()));
+                    }
+                } else if let Some(v) = &args.partial.txid {
                     w.add_eq("txid");
                     binds.push(BindVal::String(v.clone()));
                 }
@@ -2716,6 +2780,10 @@ macro_rules! impl_storage_reader_find {
                 if let Some(v) = &args.partial.txid {
                     w.add_eq("txid");
                     binds.push(BindVal::String(v.clone()));
+                }
+                if let Some(txids) = &args.txids {
+                    w.add_in("txid", txids.len());
+                    binds.extend(txids.iter().cloned().map(BindVal::String));
                 }
                 if let Some((label_ids, query_mode_all)) = label_filter {
                     let mut unique: Vec<i64> = Vec::with_capacity(label_ids.len());
@@ -2954,7 +3022,12 @@ macro_rules! impl_storage_reader_find {
                     let (w, b) = build_monitor_events_where(args);
                     let mut sql = format!("SELECT {} FROM monitor_events{}", "*", w);
                     if let Some(paged) = &args.paged {
-                        sql.push_str(&WhereBuilder::build_ordered_page($dialect, &["id"], paged));
+                        sql.push_str(&WhereBuilder::build_ordered_page_dir(
+                            $dialect,
+                            &["id"],
+                            paged,
+                            true,
+                        ));
                     }
                     query_rows(self, &sql, b, trx).await
                 }
@@ -3066,7 +3139,15 @@ macro_rules! impl_storage_reader_find {
                     trx: Option<&TrxToken>,
                 ) -> WalletResult<Vec<ProvenTx>> {
                     let (w, b) = build_proven_txs_where(args);
-                    let mut sql = format!("SELECT {} FROM proven_txs{}", "*", w);
+                    let cols = if args.no_raw_tx {
+                        match $dialect {
+                            Dialect::Postgres => r#""created_at", "updated_at", "provenTxId", "txid", "height", "index", "merklePath", ''::bytea AS "rawTx", "blockHash", "merkleRoot""#,
+                            _ => "created_at, updated_at, provenTxId, txid, height, `index`, merklePath, X'' AS rawTx, blockHash, merkleRoot",
+                        }
+                    } else {
+                        "*"
+                    };
+                    let mut sql = format!("SELECT {cols} FROM proven_txs{w}");
                     if let Some(paged) = &args.paged {
                         sql.push_str(&WhereBuilder::build_ordered_page(
                             $dialect,
@@ -3162,7 +3243,15 @@ macro_rules! impl_storage_reader_find {
                     trx: Option<&TrxToken>,
                 ) -> WalletResult<Vec<Transaction>> {
                     let (w, b) = build_transactions_where(args);
-                    let mut sql = format!("SELECT {} FROM transactions{}", "*", w);
+                    let cols = if args.no_raw_tx {
+                        match $dialect {
+                            Dialect::Postgres => r#""created_at", "updated_at", "transactionId", "userId", "provenTxId", "status", "reference", "isOutgoing", "satoshis", "description", "version", "lockTime", "txid", CAST(NULL AS BYTEA) AS "inputBEEF", CAST(NULL AS BYTEA) AS "rawTx""#,
+                            _ => "created_at, updated_at, transactionId, userId, provenTxId, status, reference, isOutgoing, satoshis, description, version, lockTime, txid, NULL AS inputBEEF, NULL AS rawTx",
+                        }
+                    } else {
+                        "*"
+                    };
+                    let mut sql = format!("SELECT {cols} FROM transactions{w}");
                     if let Some(paged) = &args.paged {
                         sql.push_str(&WhereBuilder::build_ordered_page(
                             $dialect,
@@ -3191,7 +3280,15 @@ macro_rules! impl_storage_reader_find {
                         args,
                         Some((label_ids, query_mode_all)),
                     );
-                    let mut sql = format!("SELECT {} FROM transactions{}", "*", w);
+                    let cols = if args.no_raw_tx {
+                        match $dialect {
+                            Dialect::Postgres => r#""created_at", "updated_at", "transactionId", "userId", "provenTxId", "status", "reference", "isOutgoing", "satoshis", "description", "version", "lockTime", "txid", CAST(NULL AS BYTEA) AS "inputBEEF", CAST(NULL AS BYTEA) AS "rawTx""#,
+                            _ => "created_at, updated_at, transactionId, userId, provenTxId, status, reference, isOutgoing, satoshis, description, version, lockTime, txid, NULL AS inputBEEF, NULL AS rawTx",
+                        }
+                    } else {
+                        "*"
+                    };
+                    let mut sql = format!("SELECT {cols} FROM transactions{w}");
                     if let Some(paged) = &args.paged {
                         sql.push_str(&WhereBuilder::build_ordered_page(
                             $dialect,

@@ -1529,7 +1529,7 @@ async fn p0_3_monitor_chaintracks_reorg_subscription_and_task_reorg_dual_query_a
     let b2 = mine_valid_pow_header(b1.hash.clone(), "04".repeat(32), 1021, 2);
 
     let services = Arc::new(ConfigurableMockServices::new(10));
-    let mut monitor = Monitor::builder()
+    let monitor = Monitor::builder()
         .chain(Chain::Test)
         .storage(storage.clone())
         .services(services.clone())

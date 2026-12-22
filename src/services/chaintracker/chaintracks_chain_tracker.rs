@@ -166,6 +166,16 @@ impl ChaintracksChainTracker {
         }
     }
 
+    /// Delegate to the backend: get the currently synced chain tip header.
+    pub(crate) async fn get_chain_tip(&self) -> WalletResult<Option<BlockHeader>> {
+        match &self.backend {
+            ChaintracksBackend::Remote(client) => client.get_chain_tip().await,
+            ChaintracksBackend::Local(ct) => {
+                Ok(ct.find_chain_tip_header().await?.map(BlockHeader::from))
+            }
+        }
+    }
+
     /// Fetch the header at `height` from whichever backend is configured.
     ///
     /// Returns `None` if the header is not found; propagates other errors.

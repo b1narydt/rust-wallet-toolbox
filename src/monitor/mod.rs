@@ -215,10 +215,12 @@ pub struct Monitor {
     pub deactivated_headers: Arc<tokio::sync::Mutex<Vec<DeactivatedHeader>>>,
 
     /// Handle to the spawned polling loop task.
-    join_handle: Option<tokio::task::JoinHandle<()>>,
+    /// Interior-mutable so `stop_tasks(&self)`, `destroy(&self)`, and `Drop`
+    /// can cleanly stop and abort the task even behind `Arc<Monitor>`.
+    join_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     /// Whether async_setup needs to run on first iteration.
-    run_async_setup: bool,
+    run_async_setup: AtomicBool,
 }
 
 /// Run one task's `async_setup()` with PANIC ISOLATION (P1-3).
@@ -327,6 +329,35 @@ pub fn default_purge_params() -> PurgeParams {
     }
 }
 
+/// Maximum number of pending deactivated headers queued for `TaskReorg` (F-09).
+pub(crate) const MAX_DEACTIVATED_HEADERS: usize = 1024;
+
+/// Push a deactivated header into the shared reorg queue with deduplication by
+/// `(height, hash)` and strict bounding to [`MAX_DEACTIVATED_HEADERS`] (F-09).
+pub(crate) fn push_deactivated_header(queue: &mut Vec<DeactivatedHeader>, item: DeactivatedHeader) {
+    if let Some(existing) = queue
+        .iter_mut()
+        .find(|d| d.header.height == item.header.height && d.header.hash == item.header.hash)
+    {
+        if item.tries > existing.tries {
+            // Explicit retry backoff from TaskReorg supersedes prior timestamp.
+            existing.tries = item.tries;
+            existing.when_msecs = item.when_msecs;
+        } else if item.tries == existing.tries {
+            // Same-try re-observation (e.g., periodic recent-height sweep) must NEVER
+            // postpone aging of an already-queued deactivated header.
+            existing.when_msecs = existing.when_msecs.min(item.when_msecs);
+        }
+        // item.tries < existing.tries: stale re-observation while already backed off; ignore.
+        return;
+    }
+    queue.push(item);
+    if queue.len() > MAX_DEACTIVATED_HEADERS {
+        let excess = queue.len() - MAX_DEACTIVATED_HEADERS;
+        queue.drain(0..excess);
+    }
+}
+
 /// Subscribe `deactivated_headers` to reorg events from `chaintracks` if not already subscribed.
 async fn ensure_chaintracks_reorg_subscription(
     chaintracks: &Arc<dyn ChaintracksClient>,
@@ -338,6 +369,7 @@ async fn ensure_chaintracks_reorg_subscription(
         return Ok(());
     }
     let queue = deactivated_headers.clone();
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
     let sub_id = chaintracks
         .subscribe_reorgs(Box::new(move |event| {
             let now = now_msecs();
@@ -361,13 +393,19 @@ async fn ensure_chaintracks_reorg_subscription(
                 .collect();
             if !headers.is_empty() {
                 if let Ok(mut guard) = queue.try_lock() {
-                    guard.extend(headers);
-                } else {
+                    for h in headers {
+                        push_deactivated_header(&mut guard, h);
+                    }
+                } else if let Some(ref handle) = rt_handle {
                     let q = queue.clone();
-                    tokio::spawn(async move {
+                    handle.spawn(async move {
                         let mut guard = q.lock().await;
-                        guard.extend(headers);
+                        for h in headers {
+                            push_deactivated_header(&mut guard, h);
+                        }
                     });
+                } else {
+                    warn!("Chaintracks reorg callback dropped headers: queue contended and no Tokio runtime handle");
                 }
             }
         }))
@@ -400,7 +438,12 @@ impl Monitor {
     /// Validates that the monitor is not already running, then spawns the loop.
     /// Tasks are preserved behind an `Arc<Mutex<_>>` so calling `stop_tasks()`
     /// followed by `start_tasks()`, `run_once()`, or `run_task()` works cleanly (P1-2).
-    pub fn start_tasks(&mut self) -> WalletResult<()> {
+    pub fn start_tasks(&self) -> WalletResult<()> {
+        // Hold `join_handle` across the `running` transition and `tokio::spawn`
+        // so a concurrent `stop_tasks()` / `destroy()` can never observe `None`
+        // and return while the spawned task is still starting up.
+        let mut jh_guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
+
         if self
             .running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -411,7 +454,7 @@ impl Monitor {
             ));
         }
 
-        self.run_async_setup = true;
+        self.run_async_setup.store(true, Ordering::SeqCst);
 
         let running = self.running.clone();
         let stop_notify = self.stop_notify.clone();
@@ -424,9 +467,17 @@ impl Monitor {
         let reorg_subscription_id = self.reorg_subscription_id.clone();
 
         let handle = tokio::spawn(async move {
+            if !running.load(Ordering::SeqCst) {
+                return;
+            }
+
             // Ensure the monitor's storage manager is initialized before tasks run.
             if let Err(e) = storage.make_available().await {
                 warn!("Monitor storage make_available failed: {e}");
+            }
+
+            if !running.load(Ordering::SeqCst) {
+                return;
             }
 
             // Subscribe to Chaintracks reorg notifications if configured (P0-3).
@@ -440,6 +491,10 @@ impl Monitor {
                 {
                     warn!("Monitor chaintracks subscribe_reorgs failed: {e}");
                 }
+            }
+
+            if !running.load(Ordering::SeqCst) {
+                return;
             }
 
             // First iteration: run async_setup on all tasks with panic isolation (P1-3)
@@ -528,30 +583,62 @@ impl Monitor {
             info!("Monitor polling loop stopped");
         });
 
-        self.join_handle = Some(handle);
+        let prev = jh_guard.replace(handle);
+        drop(jh_guard);
+        if let Some(old) = prev {
+            old.abort();
+        }
         Ok(())
     }
 
-    /// Stop the polling loop immediately and wait for it to complete.
+    /// Stop the polling loop immediately, tear down task background handles,
+    /// and wait for completion.
     ///
     /// Tasks remain intact so `start_tasks()`, `run_once()`, or `run_task()`
-    /// can be called again cleanly after stopping (P1-2).
-    pub async fn stop_tasks(&mut self) {
-        self.running.store(false, Ordering::SeqCst);
-        self.stop_notify.notify_waiters();
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.await;
+    /// can be called again cleanly after stopping (P1-2, P1-14).
+    /// Takes `&self` so callers holding `Arc<Monitor>` (including `Wallet::destroy`)
+    /// can cleanly stop the background loop (F-01).
+    pub async fn stop_tasks(&self) {
+        let handle = {
+            let mut jh = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
+            self.running.store(false, Ordering::SeqCst);
+            self.stop_notify.notify_waiters();
+            jh.take()
+        };
+        if let Some(mut h) = handle {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
+        }
+        let mut guard = self.tasks.lock().await;
+        for task in guard.iter_mut() {
+            task.async_teardown().await;
         }
     }
 
-    /// Destroy the monitor: stops tasks and unsubscribes from Chaintracks reorgs.
-    pub async fn destroy(&mut self) {
+    /// Destroy the monitor: stops tasks, unsubscribes from Chaintracks reorgs,
+    /// and releases all task and queue references (F-01, F-12).
+    pub async fn destroy(&self) {
         self.stop_tasks().await;
         if let Some(ref ct) = self.chaintracks {
             let sub_id = self.reorg_subscription_id.lock().await.take();
             if let Some(id) = sub_id {
                 let _ = ct.unsubscribe(&id).await;
             }
+        }
+        {
+            let mut tasks = self.tasks.lock().await;
+            tasks.clear();
+            tasks.shrink_to(0);
+        }
+        {
+            let mut q = self.deactivated_headers.lock().await;
+            q.clear();
+            q.shrink_to(0);
         }
     }
 
@@ -561,7 +648,7 @@ impl Monitor {
     /// full panic isolation on `async_setup`, `trigger`, and `run_task` (P1-3).
     pub async fn run_once(&mut self) -> WalletResult<()> {
         let mut guard = self.tasks.lock().await;
-        if self.run_async_setup {
+        if self.run_async_setup.load(Ordering::SeqCst) {
             for task in guard.iter_mut() {
                 if let Err(e) = run_async_setup_isolated(task).await {
                     let details = format!("monitor task {} asyncSetup error: {}", task.name(), e);
@@ -569,7 +656,7 @@ impl Monitor {
                     let _ = log_event(&self.storage, "error0", &details).await;
                 }
             }
-            self.run_async_setup = false;
+            self.run_async_setup.store(false, Ordering::SeqCst);
         }
 
         let now = now_msecs();
@@ -664,12 +751,16 @@ impl Monitor {
     ) {
         if let Some(headers) = deactivated {
             let mut queue = self.deactivated_headers.lock().await;
+            let now = now_msecs();
             for header in headers {
-                queue.push(DeactivatedHeader {
-                    when_msecs: now_msecs(),
-                    tries: 0,
-                    header: header.clone(),
-                });
+                push_deactivated_header(
+                    &mut queue,
+                    DeactivatedHeader {
+                        when_msecs: now,
+                        tries: 0,
+                        header: header.clone(),
+                    },
+                );
             }
         }
     }
@@ -767,6 +858,7 @@ impl Monitor {
 /// # Ok(())
 /// # }
 /// ```
+#[must_use = "MonitorBuilder does nothing until `.build()` is called"]
 pub struct MonitorBuilder {
     chain: Option<Chain>,
     storage: Option<Arc<WalletStorageManager>>,
@@ -848,12 +940,13 @@ impl MonitorBuilder {
         self
     }
 
-    /// Use default tasks preset (single-user with sync) — 16 tasks.
+    /// Use default tasks preset (single-user with sync) — 14 scheduled tasks + 2 on-demand `other_tasks`.
     ///
-    /// Wires: TaskClock, TaskMonitorCallHistory, TaskNewHeader, TaskSendWaiting,
+    /// Scheduled: TaskClock, TaskMonitorCallHistory, TaskNewHeader, TaskSendWaiting,
     /// TaskCheckForProofs, TaskCheckNoSends, TaskFailAbandoned, TaskUnFail,
     /// TaskReviewStatus, TaskReviewDoubleSpends, TaskReviewProvenTxs,
-    /// TaskReviewUtxos, TaskReorg, TaskArcSse, TaskSyncWhenIdle, TaskPurge.
+    /// TaskReorg, TaskArcSse, TaskSyncWhenIdle.
+    /// On-demand (`other_tasks`, invocable via `run_task`): TaskReviewUtxos, TaskPurge.
     /// (TaskMineBlock exists but is wired by NO preset.)
     pub fn default_tasks(mut self) -> Self {
         self.default_tasks = true;
@@ -861,7 +954,7 @@ impl MonitorBuilder {
     }
 
     /// Use multi-user tasks preset (without sync) — the default preset minus
-    /// TaskArcSse and TaskSyncWhenIdle (14 tasks).
+    /// TaskArcSse and TaskSyncWhenIdle (12 scheduled tasks + 2 on-demand `other_tasks`).
     pub fn multi_user_tasks(mut self) -> Self {
         self.multi_user_tasks = true;
         self
@@ -942,8 +1035,9 @@ impl MonitorBuilder {
             _ => self.options.unproven_attempts_limit_test,
         };
 
-        // Build task list based on preset.
+        // Build task lists based on preset.
         let mut tasks: Vec<Box<dyn WalletMonitorTask>> = Vec::new();
+        let mut other_tasks: Vec<Box<dyn WalletMonitorTask>> = Vec::new();
 
         if self.default_tasks || self.multi_user_tasks {
             // -- Plan 03 tasks --
@@ -1016,9 +1110,6 @@ impl MonitorBuilder {
                     services.clone(),
                 ),
             ));
-            tasks.push(Box::new(tasks::task_review_utxos::TaskReviewUtxos::new(
-                make_storage(&storage),
-            )));
             tasks.push(Box::new(tasks::task_reorg::TaskReorg::new(
                 make_storage(&storage),
                 services.clone(),
@@ -1041,8 +1132,12 @@ impl MonitorBuilder {
                 tasks.push(Box::new(tasks::task_sync_when_idle::TaskSyncWhenIdle::new()));
             }
 
-            // TaskPurge: present in presets with long interval (TS comments it out in default)
-            tasks.push(Box::new(tasks::task_purge::TaskPurge::new(
+            // On-demand / non-default tasks (TS parity: ReviewUtxos and Purge are in
+            // `_otherTasks`, invocable via `run_task()` rather than scheduled automatically).
+            other_tasks.push(Box::new(tasks::task_review_utxos::TaskReviewUtxos::new(
+                make_storage(&storage),
+            )));
+            other_tasks.push(Box::new(tasks::task_purge::TaskPurge::new(
                 make_storage(&storage),
                 default_purge_params(),
             )));
@@ -1051,6 +1146,7 @@ impl MonitorBuilder {
         // Remove tasks by name
         for name in &self.removed_task_names {
             tasks.retain(|t| t.name() != name.as_str());
+            other_tasks.retain(|t| t.name() != name.as_str());
         }
 
         // Add extra tasks
@@ -1064,7 +1160,7 @@ impl MonitorBuilder {
             reorg_subscription_id: Arc::new(tokio::sync::Mutex::new(None)),
             chain,
             tasks: Arc::new(tokio::sync::Mutex::new(tasks)),
-            other_tasks: Vec::new(),
+            other_tasks,
             running: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
             check_now,
@@ -1073,9 +1169,24 @@ impl MonitorBuilder {
             last_new_header: None,
             last_new_header_when: None,
             deactivated_headers,
-            join_handle: None,
-            run_async_setup: true,
+            join_handle: std::sync::Mutex::new(None),
+            run_async_setup: AtomicBool::new(true),
         })
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        if let Some(handle) = self
+            .join_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
     }
 }
 

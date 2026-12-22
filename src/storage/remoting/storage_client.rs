@@ -24,7 +24,7 @@ use bsv::wallet::interfaces::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{wallet_error_from_object, WalletError, WalletErrorObject, WalletResult};
 use crate::services::traits::WalletServices;
@@ -87,10 +87,10 @@ pub fn normalize_storage_endpoint_url(url: &str) -> WalletResult<String> {
             must_be: "a non-empty HTTPS storage endpoint URL".to_string(),
         });
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains('\\') {
         return Err(WalletError::InvalidParameter {
             parameter: "endpointUrl".to_string(),
-            must_be: "a valid URL without control or whitespace characters".to_string(),
+            must_be: "a valid URL without control, whitespace, or backslash characters".to_string(),
         });
     }
     if trimmed.contains('?') || trimmed.contains('#') {
@@ -150,14 +150,16 @@ pub fn normalize_storage_endpoint_url(url: &str) -> WalletResult<String> {
     };
 
     let host_lower = host.to_ascii_lowercase();
-    let is_loopback =
-        host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]";
+    let is_loopback = host_lower == "localhost"
+        || (host_lower.ends_with(".localhost") && host_lower.len() > ".localhost".len())
+        || host_lower == "127.0.0.1"
+        || host_lower == "[::1]";
 
     if !is_https && !is_loopback {
         return Err(WalletError::InvalidParameter {
             parameter: "endpointUrl".to_string(),
             must_be: format!(
-                "https:// for non-loopback host '{host}' (plaintext http:// is only allowed for localhost/127.0.0.1/[::1])"
+                "https:// for non-loopback host '{host}' (plaintext http:// is only allowed for localhost/*.localhost/127.0.0.1/[::1])"
             ),
         });
     }
@@ -182,11 +184,21 @@ fn extract_wallet_error(val: &Value) -> Option<WalletError> {
     None
 }
 
+/// Maximum JSON-RPC response body accepted from a remote storage server (32 MiB).
+pub const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn parse_rpc_response(
     status: u16,
     body: &[u8],
     expected_id: u64,
 ) -> WalletResult<Option<Value>> {
+    if body.len() > MAX_RPC_RESPONSE_BYTES {
+        return Err(WalletError::Internal(format!(
+            "remote storage RPC response exceeded maximum size of {MAX_RPC_RESPONSE_BYTES} bytes ({} bytes)",
+            body.len()
+        )));
+    }
+
     if status >= 400 {
         if let Ok(json) = serde_json::from_slice::<Value>(body) {
             if let Some(error_val) = json.get("error").filter(|v| !v.is_null()) {
@@ -214,12 +226,15 @@ pub fn parse_rpc_response(
         return Err(wallet_error_from_object(err_obj));
     }
 
-    if let Some(id_val) = json.get("id").filter(|v| !v.is_null()) {
-        if id_val.as_u64() != Some(expected_id) {
-            return Err(WalletError::Internal(format!(
-                "JSON-RPC response id mismatch: expected {expected_id}, got {id_val}"
-            )));
-        }
+    let id_val = json.get("id").ok_or_else(|| {
+        WalletError::Internal(format!(
+            "JSON-RPC response missing required 'id' field (expected {expected_id})"
+        ))
+    })?;
+    if id_val.as_u64() != Some(expected_id) {
+        return Err(WalletError::Internal(format!(
+            "JSON-RPC response id mismatch: expected {expected_id}, got {id_val}"
+        )));
     }
 
     Ok(json.get("result").cloned())
@@ -282,6 +297,11 @@ pub struct UpdateProvenTxReqWithNewProvenTxResult {
 /// # Type Parameter
 ///
 /// `W` — a `WalletInterface` used for BRC-31 authentication during transport.
+/// Prefer `WalletArc<ProtoWallet>` over `WalletArc<Wallet>` when registering
+/// this client inside a `Wallet`'s own `WalletStorageManager` to avoid
+/// reference cycles. Calling [`WalletStorageProvider::destroy`] drops the
+/// internal `AuthFetch<W>` unconditionally, breaking any cycle even if the
+/// remote RPC fails.
 ///
 /// # Settings caching
 ///
@@ -289,10 +309,12 @@ pub struct UpdateProvenTxReqWithNewProvenTxResult {
 /// `is_available` is a cheap sync check (reads an `AtomicBool`).
 /// `get_settings` returns the cached value or errors if not yet fetched.
 pub struct StorageClient<W: WalletInterface + Clone + Send + Sync + 'static> {
-    /// BRC-31 authenticated HTTP client. Held behind tokio::sync::Mutex so
-    /// `fetch(&mut self)` can be called from async contexts without deadlocking
-    /// the Tokio executor (std::sync::Mutex must not be held across .await points).
-    auth_fetch: Mutex<AuthFetch<W>>,
+    /// BRC-31 authenticated HTTP client wrapped in `RwLock<Option<Arc<_>>>`.
+    /// Concurrent RPC calls clone the `Arc` under a brief read lock and drop
+    /// the guard BEFORE awaiting network I/O, so `destroy()` never stalls
+    /// behind an in-flight request timeout and deterministically breaks any
+    /// `Arc` cycle through `W` (P1-NEW-3).
+    auth_fetch: RwLock<Option<std::sync::Arc<AuthFetch<W>>>>,
     /// URL of the remote storage server RPC endpoint.
     endpoint_url: String,
     /// Client transport and validation options.
@@ -312,9 +334,14 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     /// Note: Endpoint HTTPS validation is enforced on every RPC call even if
     /// constructed via `new`; prefer [`Self::try_new`] or
     /// [`Self::try_new_with_options`] to validate the URL eagerly at construction.
+    #[deprecated(
+        since = "0.8.0",
+        note = "Use StorageClient::try_new or StorageClient::try_new_with_options for eager HTTPS endpoint validation"
+    )]
+    #[must_use]
     pub fn new(wallet: W, endpoint_url: impl Into<String>) -> Self {
         StorageClient {
-            auth_fetch: Mutex::new(AuthFetch::new(wallet)),
+            auth_fetch: RwLock::new(Some(std::sync::Arc::new(AuthFetch::new(wallet)))),
             endpoint_url: endpoint_url.into(),
             options: StorageClientOptions::default(),
             next_id: AtomicU64::new(1),
@@ -339,7 +366,7 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let raw = endpoint_url.into();
         let normalized = normalize_storage_endpoint_url(&raw)?;
         Ok(StorageClient {
-            auth_fetch: Mutex::new(AuthFetch::new(wallet)),
+            auth_fetch: RwLock::new(Some(std::sync::Arc::new(AuthFetch::new(wallet)))),
             endpoint_url: normalized,
             options,
             next_id: AtomicU64::new(1),
@@ -349,13 +376,20 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     }
 
     /// Attach custom [`StorageClientOptions`] to an existing `StorageClient`.
+    #[must_use]
     pub fn with_options(mut self, options: StorageClientOptions) -> Self {
         self.options = options;
         self
     }
 
-    /// Send a JSON-RPC 2.0 request and return the raw optional `"result"` value.
-    async fn rpc_call_raw(&self, method: &str, params: Vec<Value>) -> WalletResult<Option<Value>> {
+    /// Send a JSON-RPC 2.0 request using a specific `AuthFetch` instance and timeout.
+    async fn rpc_call_raw_with_client(
+        &self,
+        auth_fetch: &AuthFetch<W>,
+        method: &str,
+        params: Vec<Value>,
+        timeout: std::time::Duration,
+    ) -> WalletResult<Option<Value>> {
         let url = normalize_storage_endpoint_url(&self.endpoint_url)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
@@ -371,23 +405,32 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let mut headers = HashMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
 
-        let timeout = self.options.request_timeout;
-        let response = tokio::time::timeout(timeout, async {
-            let fetch = self.auth_fetch.lock().await;
-            fetch
-                .fetch(&url, "POST", Some(body_bytes), Some(headers))
-                .await
-                .map_err(|e| WalletError::Internal(format!("auth fetch: {e}")))
-        })
+        let response = tokio::time::timeout(
+            timeout,
+            auth_fetch.fetch(&url, "POST", Some(body_bytes), Some(headers)),
+        )
         .await
         .map_err(|_| {
             WalletError::Internal(format!(
                 "RPC call '{method}' to '{url}' timed out after {}ms",
                 timeout.as_millis()
             ))
-        })??;
+        })?
+        .map_err(|e| WalletError::Internal(format!("auth fetch: {e}")))?;
 
         parse_rpc_response(response.status, &response.body, id)
+    }
+
+    /// Send a JSON-RPC 2.0 request and return the raw optional `"result"` value.
+    async fn rpc_call_raw(&self, method: &str, params: Vec<Value>) -> WalletResult<Option<Value>> {
+        let auth_fetch = {
+            let auth_guard = self.auth_fetch.read().await;
+            auth_guard.as_ref().cloned().ok_or_else(|| {
+                WalletError::InvalidOperation("StorageClient has been destroyed".to_string())
+            })?
+        };
+        self.rpc_call_raw_with_client(&auth_fetch, method, params, self.options.request_timeout)
+            .await
     }
 
     /// Send a JSON-RPC 2.0 request expecting a typed `"result"` payload.
@@ -402,12 +445,6 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
             ))
         })?;
         serde_json::from_value::<T>(result).map_err(WalletError::SerdeJson)
-    }
-
-    /// Send a JSON-RPC 2.0 request whose response may omit or nullify `"result"`.
-    async fn rpc_call_void(&self, method: &str, params: Vec<Value>) -> WalletResult<()> {
-        let _ = self.rpc_call_raw(method, params).await?;
-        Ok(())
     }
 
     /// Update a proven transaction request with a newly proven transaction.
@@ -484,11 +521,13 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
     }
 
     async fn make_available(&self) -> WalletResult<Settings> {
-        let mut guard = self.settings.lock().await;
-
-        // Return cached value if already fetched.
-        if let Some(ref cached) = *guard {
-            return Ok(cached.clone());
+        // Fast-path check under lock, then drop the mutex BEFORE network I/O
+        // so concurrent `destroy()` or readers are never blocked for the full HTTP timeout.
+        {
+            let guard = self.settings.lock().await;
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
         }
 
         let settings: Settings = self.rpc_call("makeAvailable", vec![]).await?;
@@ -497,6 +536,19 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
             return Err(WalletError::Internal(
                 "remote storage makeAvailable returned empty storageIdentityKey".to_string(),
             ));
+        }
+
+        if !matches!(
+            settings.dbtype.as_str(),
+            "SQLite" | "MySQL" | "Postgres" | "IndexedDB"
+        ) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "dbtype".to_string(),
+                must_be: format!(
+                    "one of 'SQLite', 'MySQL', 'Postgres', or 'IndexedDB' (server returned '{}')",
+                    settings.dbtype
+                ),
+            });
         }
 
         if let Some(ref expected_chain) = self.options.expected_chain {
@@ -520,9 +572,12 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
             }
         }
 
-        *guard = Some(settings.clone());
-        // Release store — pairs with Acquire load in is_available().
-        self.settings_cached.store(true, Ordering::Release);
+        let mut guard = self.settings.lock().await;
+        if self.auth_fetch.read().await.is_some() {
+            *guard = Some(settings.clone());
+            // Release store — pairs with Acquire load in is_available().
+            self.settings_cached.store(true, Ordering::Release);
+        }
 
         Ok(settings)
     }
@@ -548,7 +603,23 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
     }
 
     async fn destroy(&self) -> WalletResult<()> {
-        self.rpc_call_void("destroy", vec![]).await
+        // Release local state and take `AuthFetch<W>` FIRST so that even if
+        // this future is cancelled or dropped mid-RPC, any `Arc` reference
+        // cycle through `W` is already deterministically broken.
+        *self.settings.lock().await = None;
+        self.settings_cached.store(false, Ordering::Release);
+        let auth_fetch = self.auth_fetch.write().await.take();
+
+        if let Some(client) = auth_fetch {
+            let teardown_timeout = self
+                .options
+                .request_timeout
+                .min(std::time::Duration::from_secs(5));
+            let _ = self
+                .rpc_call_raw_with_client(&client, "destroy", vec![], teardown_timeout)
+                .await?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -937,19 +1008,7 @@ mod tests {
                 is_error: true,
                 name: name.to_string(),
                 message: msg.to_string(),
-                code: None,
-                parameter: None,
-                total_satoshis_needed: None,
-                more_satoshis_needed: None,
-                review_action_results: None,
-                send_with_results: None,
-                txid: None,
-                tx: None,
-                no_send_change: None,
-                block_hash: None,
-                block_height: None,
-                merkle_root: None,
-                key: None,
+                ..Default::default()
             }
         }
 
@@ -958,19 +1017,8 @@ mod tests {
                 is_error: true,
                 name: name.to_string(),
                 message: msg.to_string(),
-                code: None,
                 parameter: Some(param.to_string()),
-                total_satoshis_needed: None,
-                more_satoshis_needed: None,
-                review_action_results: None,
-                send_with_results: None,
-                txid: None,
-                tx: None,
-                no_send_change: None,
-                block_hash: None,
-                block_height: None,
-                merkle_root: None,
-                key: None,
+                ..Default::default()
             }
         }
 
@@ -1022,24 +1070,41 @@ mod tests {
             is_error: true,
             name: "WERR_INSUFFICIENT_FUNDS".to_string(),
             message: "need more".to_string(),
-            code: None,
-            parameter: None,
             total_satoshis_needed: Some(1000),
             more_satoshis_needed: Some(500),
-            review_action_results: None,
-            send_with_results: None,
-            txid: None,
-            tx: None,
-            no_send_change: None,
-            block_hash: None,
-            block_height: None,
-            merkle_root: None,
-            key: None,
+            ..Default::default()
         });
         assert!(
             matches!(err, WalletError::InsufficientFunds { message, total_satoshis_needed, more_satoshis_needed }
                 if message == "need more" && total_satoshis_needed == 1000 && more_satoshis_needed == 500)
         );
+
+        // WERR_OUTPUT_NOT_FOUND
+        let err = wallet_error_from_object(WalletErrorObject {
+            is_error: true,
+            name: "WERR_OUTPUT_NOT_FOUND".to_string(),
+            message: "missing output".to_string(),
+            outpoint: Some("aa.0".to_string()),
+            basket: Some("tokens".to_string()),
+            ..Default::default()
+        });
+        assert!(matches!(
+            err,
+            WalletError::OutputNotFound(ref inner)
+                if inner.message == "missing output"
+                    && inner.outpoint == "aa.0"
+                    && inner.basket.as_deref() == Some("tokens")
+        ));
+
+        // WERR_UTXO_REVIEW_INCONCLUSIVE
+        let err = wallet_error_from_object(make_obj(
+            "WERR_UTXO_REVIEW_INCONCLUSIVE",
+            "provider unknown",
+        ));
+        assert!(matches!(
+            err,
+            WalletError::UtxoReviewInconclusive(ref m) if m == "provider unknown"
+        ));
 
         // WERR_BROADCAST_UNAVAILABLE
         let err = wallet_error_from_object(make_obj("WERR_BROADCAST_UNAVAILABLE", "down"));

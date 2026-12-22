@@ -521,7 +521,7 @@ pub enum NLockTimeInput {
 // ---------------------------------------------------------------------------
 
 /// Configuration for an ARC broadcast service endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArcConfig {
     /// API key for authentication.
@@ -543,6 +543,28 @@ pub struct ArcConfig {
     /// Use for `X-SkipScriptValidation`, `X-SkipTxValidation`, etc.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<std::collections::HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for ArcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArcConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("deployment_id", &self.deployment_id)
+            .field("callback_url", &self.callback_url)
+            .field(
+                "callback_token",
+                &self.callback_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("http_client", &self.http_client)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .as_ref()
+                    .map(|h| format!("[REDACTED; {} headers]", h.len())),
+            )
+            .finish()
+    }
 }
 
 /// Generate a default deployment ID matching TS SDK pattern: `rust-sdk-{16 random hex chars}`.
@@ -575,7 +597,8 @@ impl Default for ArcConfig {
 }
 
 /// Configuration for the wallet services layer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[must_use]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServicesConfig {
     /// Which BSV chain to use.
@@ -625,6 +648,50 @@ pub struct ServicesConfig {
     pub post_beef_soft_timeout_per_kb_ms: u64,
     /// Maximum timeout for postBeef in milliseconds.
     pub post_beef_soft_timeout_max_ms: u64,
+}
+
+impl std::fmt::Debug for ServicesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServicesConfig")
+            .field("chain", &self.chain)
+            .field("arcade_url", &self.arcade_url)
+            .field("arcade_config", &self.arcade_config)
+            .field("arc_url", &self.arc_url)
+            .field("arc_config", &self.arc_config)
+            .field("arc_gorilla_pool_url", &self.arc_gorilla_pool_url)
+            .field("arc_gorilla_pool_config", &self.arc_gorilla_pool_config)
+            .field(
+                "whats_on_chain_api_key",
+                &self.whats_on_chain_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "bitails_api_key",
+                &self.bitails_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("chaintracks_url", &self.chaintracks_url)
+            .field(
+                "chaintracks_fiat_exchange_rates_url",
+                &self.chaintracks_fiat_exchange_rates_url,
+            )
+            .field(
+                "exchangeratesapi_key",
+                &self.exchangeratesapi_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bsv_exchange_rate", &self.bsv_exchange_rate)
+            .field("bsv_update_msecs", &self.bsv_update_msecs)
+            .field("fiat_exchange_rates", &self.fiat_exchange_rates)
+            .field("fiat_update_msecs", &self.fiat_update_msecs)
+            .field("post_beef_soft_timeout_ms", &self.post_beef_soft_timeout_ms)
+            .field(
+                "post_beef_soft_timeout_per_kb_ms",
+                &self.post_beef_soft_timeout_per_kb_ms,
+            )
+            .field(
+                "post_beef_soft_timeout_max_ms",
+                &self.post_beef_soft_timeout_max_ms,
+            )
+            .finish()
+    }
 }
 
 impl From<Chain> for ServicesConfig {
