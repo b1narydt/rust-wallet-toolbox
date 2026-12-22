@@ -172,12 +172,19 @@ impl Wallet {
         // Initialize BeefParty
         let beef = BeefParty::new([user_party.clone()]);
 
-        // Wire services into signer
+        // Wire services into signer and verify chain alignment (F-11).
         let services_for_signer = args.services.clone().ok_or_else(|| {
             WalletError::InvalidOperation(
                 "WalletServices required for Wallet construction".to_string(),
             )
         })?;
+        if services_for_signer.chain() != args.chain {
+            return Err(WalletError::NetworkChain(format!(
+                "WalletServices chain ({}) does not match Wallet chain ({})",
+                services_for_signer.chain(),
+                args.chain
+            )));
+        }
 
         // Signer shares the same Arc<WalletStorageManager> as the wallet.
         // The signing provider is injected INTO this signer, so the pending
@@ -206,7 +213,9 @@ impl Wallet {
         // Captured before `args.chain` moves into the struct below.
         let resolver_network = match args.chain {
             Chain::Main => bsv::services::overlay_tools::Network::Mainnet,
-            Chain::Test => bsv::services::overlay_tools::Network::Testnet,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                bsv::services::overlay_tools::Network::Testnet
+            }
         };
 
         Ok(Wallet {
@@ -238,6 +247,20 @@ impl Wallet {
             random_vals: None,
             signer,
         })
+    }
+
+    /// Verify that the active storage provider's configured chain matches this
+    /// wallet's chain, failing closed with [`WalletError::NetworkChain`] on
+    /// mismatch (F-11 / TS PR #1812).
+    pub async fn verify_storage_chain(&self) -> Result<(), WalletError> {
+        let settings = self.storage.get_settings().await?;
+        if settings.chain != self.chain {
+            return Err(WalletError::NetworkChain(format!(
+                "Active storage chain ({}) does not match Wallet chain ({})",
+                settings.chain, self.chain
+            )));
+        }
+        Ok(())
     }
 
     /// Returns the AuthId for this wallet.
@@ -330,8 +353,15 @@ impl Wallet {
         Ok(result.public_key.to_der_hex())
     }
 
-    /// Destroy the wallet: destroys storage and privileged key manager if present.
+    /// Destroy the wallet: clears caches and pending sign actions, destroys
+    /// storage, and destroys the privileged key manager if present (F-21).
     pub async fn destroy(&self) -> Result<(), WalletError> {
+        self.overlay_cache.clear().await;
+        self.signer.clear_pending_sign_actions().await;
+        {
+            let mut beef = self.beef.lock().await;
+            *beef = BeefParty::new([self.user_party.clone()]);
+        }
         self.storage.destroy().await?;
         if let Some(ref pkm) = self.privileged_key_manager {
             pkm.destroy_key().await.map_err(|e| {
@@ -345,86 +375,136 @@ impl Wallet {
     // Convenience methods (Phase 7)
     // -----------------------------------------------------------------------
 
-    /// Returns the total spendable balance in satoshis.
-    ///
-    /// Routes through the specOp WalletBalance basket to sum all spendable
-    /// outputs. If `args` is provided with a non-specOp basket, the specOp
-    /// constant is pushed to tags to combine basket filtering with balance.
+    /// Returns the total spendable balance in satoshis without `u32` truncation (F-13).
     pub async fn balance(&self, args: Option<ListOutputsArgs>) -> Result<u64, WalletError> {
-        let args = match args {
-            Some(mut a) => {
-                if a.basket != SPEC_OP_WALLET_BALANCE {
-                    a.tags.push(SPEC_OP_WALLET_BALANCE.to_string());
-                }
-                a
-            }
-            None => ListOutputsArgs {
-                basket: SPEC_OP_WALLET_BALANCE.to_string(),
-                tags: vec![],
-                tag_query_mode: None,
-                include: None,
-                include_custom_instructions: Default::default(),
-                include_tags: Default::default(),
-                include_labels: Default::default(),
-                limit: None,
-                offset: None,
-                seek_permission: Default::default(),
-            },
-        };
-
-        let r = self
-            .list_outputs(args, None)
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
-        Ok(r.total_outputs as u64)
+        Ok(self.balance_and_utxos(args).await?.total)
     }
 
-    /// Returns the total spendable balance plus individual UTXO details.
+    /// Returns the total spendable balance (in `u64` satoshis) plus individual
+    /// UTXO details (F-13).
     ///
-    /// Similar to `balance()` but also collects per-output information.
+    /// - For the default spendable wallet balance (`None`, `"default"`, or
+    ///   `SPEC_OP_WALLET_BALANCE`), queries `SPEC_OP_WALLET_BALANCE` and sums
+    ///   `output.satoshis` in `u64` (never truncating at `u32::MAX` = 42.95 BSV),
+    ///   falling back to `total_outputs as u64` only when a remote server omits
+    ///   `outputs`.
+    /// - For custom baskets, paginates `list_outputs` in chunks of 1000 so
+    ///   neither output counts nor satoshi totals are silently truncated.
     pub async fn balance_and_utxos(
         &self,
         args: Option<ListOutputsArgs>,
     ) -> Result<WalletBalance, WalletError> {
-        let args = match args {
-            Some(mut a) => {
-                if a.basket != SPEC_OP_WALLET_BALANCE {
-                    a.tags.push(SPEC_OP_WALLET_BALANCE.to_string());
-                }
-                a
+        const PAGE_LIMIT: u32 = 1000;
+
+        let is_default_balance = match &args {
+            None => true,
+            Some(a) => {
+                a.basket.is_empty()
+                    || a.basket == "default"
+                    || a.basket == SPEC_OP_WALLET_BALANCE
+                    || a.tags.iter().any(|t| t == SPEC_OP_WALLET_BALANCE)
             }
-            None => ListOutputsArgs {
-                basket: SPEC_OP_WALLET_BALANCE.to_string(),
-                tags: vec![],
-                tag_query_mode: None,
-                include: None,
-                include_custom_instructions: Default::default(),
-                include_tags: Default::default(),
-                include_labels: Default::default(),
-                limit: None,
-                offset: None,
-                seek_permission: Default::default(),
-            },
         };
 
-        let r = self
-            .list_outputs(args, None)
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        if is_default_balance {
+            let query_args = match args {
+                Some(mut a) => {
+                    if a.basket.is_empty() || a.basket == "default" {
+                        a.basket = SPEC_OP_WALLET_BALANCE.to_string();
+                    } else if a.basket != SPEC_OP_WALLET_BALANCE
+                        && !a.tags.iter().any(|t| t == SPEC_OP_WALLET_BALANCE)
+                    {
+                        a.tags.push(SPEC_OP_WALLET_BALANCE.to_string());
+                    }
+                    a
+                }
+                None => ListOutputsArgs {
+                    basket: SPEC_OP_WALLET_BALANCE.to_string(),
+                    tags: vec![],
+                    tag_query_mode: None,
+                    include: None,
+                    include_custom_instructions: Default::default(),
+                    include_tags: Default::default(),
+                    include_labels: Default::default(),
+                    limit: None,
+                    offset: None,
+                    seek_permission: Default::default(),
+                },
+            };
 
-        let utxos: Vec<UtxoInfo> = r
-            .outputs
-            .iter()
-            .map(|o| UtxoInfo {
-                satoshis: o.satoshis,
-                outpoint: o.outpoint.clone(),
-            })
-            .collect();
+            let r = self
+                .list_outputs(query_args, None)
+                .await
+                .map_err(|e| WalletError::Internal(e.to_string()))?;
 
-        Ok(WalletBalance {
-            total: r.total_outputs as u64,
-            utxos,
-        })
+            let utxos: Vec<UtxoInfo> = r
+                .outputs
+                .iter()
+                .map(|o| UtxoInfo {
+                    satoshis: o.satoshis,
+                    outpoint: o.outpoint.clone(),
+                })
+                .collect();
+
+            // Sum in u64 from returned outputs so balances > u32::MAX (42.95 BSV)
+            // never truncate even though ListOutputsResult.total_outputs is u32.
+            let total: u64 = if !utxos.is_empty() {
+                utxos
+                    .iter()
+                    .fold(0u64, |acc, u| acc.saturating_add(u.satoshis))
+            } else {
+                r.total_outputs as u64
+            };
+
+            return Ok(WalletBalance { total, utxos });
+        }
+
+        // Custom basket: paginate list_outputs in chunks of 1000 and sum in u64.
+        let base = args.expect("checked is_some above");
+        let explicit_limit = base.limit;
+        let mut offset = base.offset.unwrap_or(0);
+        let mut utxos: Vec<UtxoInfo> = Vec::new();
+        let mut total: u64 = 0;
+
+        loop {
+            let page_limit = match explicit_limit {
+                Some(max_total) => {
+                    let remaining = (max_total as usize).saturating_sub(utxos.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    remaining.min(PAGE_LIMIT as usize) as u32
+                }
+                None => PAGE_LIMIT,
+            };
+
+            let mut page_args = base.clone();
+            page_args.limit = Some(page_limit);
+            page_args.offset = Some(offset);
+
+            let page = self
+                .list_outputs(page_args, None)
+                .await
+                .map_err(|e| WalletError::Internal(e.to_string()))?;
+
+            let page_len = page.outputs.len();
+            for o in page.outputs {
+                total = total.saturating_add(o.satoshis);
+                utxos.push(UtxoInfo {
+                    satoshis: o.satoshis,
+                    outpoint: o.outpoint,
+                });
+            }
+
+            if page_len < page_limit as usize
+                || (offset as usize + page_len) >= page.total_outputs as usize
+            {
+                break;
+            }
+            offset = offset.saturating_add(page_len as i64);
+        }
+
+        Ok(WalletBalance { total, utxos })
     }
 
     /// Transfer all wallet funds to another wallet using BRC-29 payment.
@@ -794,13 +874,407 @@ fn linkage_unsupported_under_delegation(method: &str) -> SdkWalletError {
 // ---------------------------------------------------------------------------
 
 fn to_sdk_error(e: WalletError) -> SdkWalletError {
-    match e {
+    match &e {
+        WalletError::InsufficientFunds { .. } => {
+            let payload = serde_json::to_string(&e.to_wallet_error_object())
+                .unwrap_or_else(|_| e.to_string());
+            SdkWalletError::InsufficientFunds(payload)
+        }
+        WalletError::ReviewActions { .. } => {
+            let payload = serde_json::to_string(&e.to_wallet_error_object())
+                .unwrap_or_else(|_| e.to_string());
+            SdkWalletError::ReviewActions(payload)
+        }
+        WalletError::InvalidMerkleRoot { .. } => SdkWalletError::Protocol {
+            code: 8,
+            message: e.to_string(),
+        },
         WalletError::InvalidParameter { parameter, must_be } => {
             SdkWalletError::InvalidParameter(format!("The {parameter} parameter must be {must_be}"))
         }
-        WalletError::NotImplemented(msg) => SdkWalletError::NotImplemented(msg),
-        WalletError::InvalidOperation(msg) => SdkWalletError::Internal(msg),
+        WalletError::MissingParameter(param) => {
+            SdkWalletError::InvalidParameter(format!("The {param} parameter is required"))
+        }
+        WalletError::InvalidPublicKey { message, .. } => {
+            SdkWalletError::InvalidParameter(format!("Invalid public key: {message}"))
+        }
+        WalletError::NotImplemented(msg) => SdkWalletError::NotImplemented(msg.clone()),
+        WalletError::InvalidOperation(msg) => SdkWalletError::Internal(msg.clone()),
         _ => SdkWalletError::Internal(e.to_string()),
+    }
+}
+
+/// Lightweight `Clone + 'static` crypto wallet proxy used to drive BRC-31
+/// `AuthFetch` from `&Wallet` (which is non-`Clone` due to `Mutex` fields).
+#[derive(Clone)]
+struct AuthFetchCryptoWallet {
+    proto: Arc<ProtoWallet>,
+    signing_provider: Option<Arc<dyn SigningProvider>>,
+}
+
+impl AuthFetchCryptoWallet {
+    fn from_wallet(wallet: &Wallet) -> Self {
+        Self {
+            proto: Arc::new(ProtoWallet::from_key_deriver(wallet.key_deriver.clone())),
+            signing_provider: wallet.signing_provider().cloned(),
+        }
+    }
+}
+
+#[async_trait]
+impl WalletInterface for AuthFetchCryptoWallet {
+    async fn get_public_key(
+        &self,
+        args: GetPublicKeyArgs,
+        originator: Option<&str>,
+    ) -> Result<GetPublicKeyResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            if args.identity_key {
+                return Ok(GetPublicKeyResult {
+                    public_key: provider.identity_public_key().clone(),
+                });
+            }
+            let protocol = args.protocol_id.unwrap_or(Protocol {
+                security_level: 0,
+                protocol: String::new(),
+            });
+            let key_id = args.key_id.unwrap_or_default();
+            let counterparty = effective_counterparty(
+                &args.counterparty.unwrap_or_default(),
+                CounterpartyType::Self_,
+            );
+            let public_key = provider
+                .derive_public_key(
+                    &protocol,
+                    &key_id,
+                    &counterparty,
+                    args.for_self.unwrap_or(false),
+                )
+                .await
+                .map_err(to_sdk_error)?;
+            return Ok(GetPublicKeyResult { public_key });
+        }
+        self.proto.get_public_key(args, originator).await
+    }
+
+    async fn encrypt(
+        &self,
+        args: EncryptArgs,
+        originator: Option<&str>,
+    ) -> Result<EncryptResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Self_);
+            let key = provider_symmetric_key(
+                provider.as_ref(),
+                &args.protocol_id,
+                &args.key_id,
+                &counterparty,
+            )
+            .await?;
+            let ciphertext = key
+                .encrypt(&args.plaintext)
+                .map_err(|e| SdkWalletError::Internal(format!("AES-GCM encryption failed: {e}")))?;
+            return Ok(EncryptResult { ciphertext });
+        }
+        self.proto.encrypt(args, originator).await
+    }
+
+    async fn decrypt(
+        &self,
+        args: DecryptArgs,
+        originator: Option<&str>,
+    ) -> Result<DecryptResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Self_);
+            let key = provider_symmetric_key(
+                provider.as_ref(),
+                &args.protocol_id,
+                &args.key_id,
+                &counterparty,
+            )
+            .await?;
+            let plaintext = key.decrypt(&args.ciphertext)?;
+            return Ok(DecryptResult { plaintext });
+        }
+        self.proto.decrypt(args, originator).await
+    }
+
+    async fn create_hmac(
+        &self,
+        args: CreateHmacArgs,
+        originator: Option<&str>,
+    ) -> Result<CreateHmacResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Self_);
+            let key = provider_symmetric_key(
+                provider.as_ref(),
+                &args.protocol_id,
+                &args.key_id,
+                &counterparty,
+            )
+            .await?;
+            let hmac = sha256_hmac(&key.to_hmac_key_bytes(), &args.data).to_vec();
+            return Ok(CreateHmacResult { hmac });
+        }
+        self.proto.create_hmac(args, originator).await
+    }
+
+    async fn verify_hmac(
+        &self,
+        args: VerifyHmacArgs,
+        originator: Option<&str>,
+    ) -> Result<VerifyHmacResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Self_);
+            let key = provider_symmetric_key(
+                provider.as_ref(),
+                &args.protocol_id,
+                &args.key_id,
+                &counterparty,
+            )
+            .await?;
+            let expected = sha256_hmac(&key.to_hmac_key_bytes(), &args.data);
+            if !constant_time_eq(&expected, &args.hmac) {
+                return Err(SdkWalletError::InvalidHmac);
+            }
+            return Ok(VerifyHmacResult { valid: true });
+        }
+        self.proto.verify_hmac(args, originator).await
+    }
+
+    async fn create_signature(
+        &self,
+        args: CreateSignatureArgs,
+        originator: Option<&str>,
+    ) -> Result<CreateSignatureResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Anyone);
+            let digest = signature_digest(
+                args.data.as_deref(),
+                args.hash_to_directly_sign.as_deref(),
+                "hash_to_directly_sign",
+            )?;
+            let signature = provider
+                .create_signature(
+                    &args.protocol_id,
+                    &args.key_id,
+                    &counterparty,
+                    &digest,
+                    &SigningContext::itself(),
+                )
+                .await
+                .map_err(to_sdk_error)?;
+            return Ok(CreateSignatureResult { signature });
+        }
+        self.proto.create_signature(args, originator).await
+    }
+
+    async fn verify_signature(
+        &self,
+        args: VerifySignatureArgs,
+        originator: Option<&str>,
+    ) -> Result<VerifySignatureResult, SdkWalletError> {
+        if let Some(ref provider) = self.signing_provider {
+            let counterparty = effective_counterparty(&args.counterparty, CounterpartyType::Self_);
+            let digest = signature_digest(
+                args.data.as_deref(),
+                args.hash_to_directly_verify.as_deref(),
+                "hash_to_directly_verify",
+            )?;
+            let derived_pub = provider
+                .derive_public_key(
+                    &args.protocol_id,
+                    &args.key_id,
+                    &counterparty,
+                    args.for_self.unwrap_or(false),
+                )
+                .await
+                .map_err(to_sdk_error)?;
+            let sig = Signature::from_der(&args.signature)?;
+            if !ecdsa_verify(&digest, &sig, derived_pub.point())? {
+                return Err(SdkWalletError::InvalidSignature);
+            }
+            return Ok(VerifySignatureResult { valid: true });
+        }
+        self.proto.verify_signature(args, originator).await
+    }
+
+    async fn reveal_counterparty_key_linkage(
+        &self,
+        args: RevealCounterpartyKeyLinkageArgs,
+        originator: Option<&str>,
+    ) -> Result<RevealCounterpartyKeyLinkageResult, SdkWalletError> {
+        self.proto
+            .reveal_counterparty_key_linkage(args, originator)
+            .await
+    }
+
+    async fn reveal_specific_key_linkage(
+        &self,
+        args: RevealSpecificKeyLinkageArgs,
+        originator: Option<&str>,
+    ) -> Result<RevealSpecificKeyLinkageResult, SdkWalletError> {
+        self.proto
+            .reveal_specific_key_linkage(args, originator)
+            .await
+    }
+
+    async fn is_authenticated(
+        &self,
+        _o: Option<&str>,
+    ) -> Result<AuthenticatedResult, SdkWalletError> {
+        Ok(AuthenticatedResult {
+            authenticated: true,
+        })
+    }
+    async fn wait_for_authentication(
+        &self,
+        _o: Option<&str>,
+    ) -> Result<AuthenticatedResult, SdkWalletError> {
+        Ok(AuthenticatedResult {
+            authenticated: true,
+        })
+    }
+    async fn get_height(&self, _o: Option<&str>) -> Result<GetHeightResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_height".into(),
+        ))
+    }
+    async fn get_header_for_height(
+        &self,
+        _a: GetHeaderArgs,
+        _o: Option<&str>,
+    ) -> Result<GetHeaderResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_header_for_height".into(),
+        ))
+    }
+    async fn get_network(&self, _o: Option<&str>) -> Result<GetNetworkResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_network".into(),
+        ))
+    }
+    async fn get_version(&self, _o: Option<&str>) -> Result<GetVersionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::get_version".into(),
+        ))
+    }
+    async fn create_action(
+        &self,
+        _a: CreateActionArgs,
+        _o: Option<&str>,
+    ) -> Result<CreateActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::create_action".into(),
+        ))
+    }
+    async fn sign_action(
+        &self,
+        _a: SignActionArgs,
+        _o: Option<&str>,
+    ) -> Result<SignActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::sign_action".into(),
+        ))
+    }
+    async fn internalize_action(
+        &self,
+        _a: InternalizeActionArgs,
+        _o: Option<&str>,
+    ) -> Result<InternalizeActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::internalize_action".into(),
+        ))
+    }
+    async fn abort_action(
+        &self,
+        _a: AbortActionArgs,
+        _o: Option<&str>,
+    ) -> Result<AbortActionResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::abort_action".into(),
+        ))
+    }
+    async fn list_actions(
+        &self,
+        _a: ListActionsArgs,
+        _o: Option<&str>,
+    ) -> Result<ListActionsResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::list_actions".into(),
+        ))
+    }
+    async fn list_outputs(
+        &self,
+        _a: ListOutputsArgs,
+        _o: Option<&str>,
+    ) -> Result<ListOutputsResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::list_outputs".into(),
+        ))
+    }
+    async fn list_certificates(
+        &self,
+        _a: ListCertificatesArgs,
+        _o: Option<&str>,
+    ) -> Result<ListCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::list_certificates".into(),
+        ))
+    }
+    async fn relinquish_output(
+        &self,
+        _a: RelinquishOutputArgs,
+        _o: Option<&str>,
+    ) -> Result<RelinquishOutputResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::relinquish_output".into(),
+        ))
+    }
+    async fn relinquish_certificate(
+        &self,
+        _a: RelinquishCertificateArgs,
+        _o: Option<&str>,
+    ) -> Result<RelinquishCertificateResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::relinquish_certificate".into(),
+        ))
+    }
+    async fn acquire_certificate(
+        &self,
+        _a: AcquireCertificateArgs,
+        _o: Option<&str>,
+    ) -> Result<Certificate, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::acquire_certificate".into(),
+        ))
+    }
+    async fn prove_certificate(
+        &self,
+        _a: ProveCertificateArgs,
+        _o: Option<&str>,
+    ) -> Result<ProveCertificateResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::prove_certificate".into(),
+        ))
+    }
+    async fn discover_by_identity_key(
+        &self,
+        _a: DiscoverByIdentityKeyArgs,
+        _o: Option<&str>,
+    ) -> Result<DiscoverCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::discover_by_identity_key".into(),
+        ))
+    }
+    async fn discover_by_attributes(
+        &self,
+        _a: DiscoverByAttributesArgs,
+        _o: Option<&str>,
+    ) -> Result<DiscoverCertificatesResult, SdkWalletError> {
+        Err(SdkWalletError::NotImplemented(
+            "AuthFetchCryptoWallet::discover_by_attributes".into(),
+        ))
     }
 }
 
@@ -1193,7 +1667,9 @@ impl WalletInterface for Wallet {
         self.validate_originator(originator).map_err(to_sdk_error)?;
         let network = match self.chain {
             Chain::Main => Network::Mainnet,
-            Chain::Test => Network::Testnet,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                Network::Testnet
+            }
         };
         Ok(GetNetworkResult { network })
     }
@@ -1204,7 +1680,7 @@ impl WalletInterface for Wallet {
     ) -> Result<GetVersionResult, SdkWalletError> {
         self.validate_originator(originator).map_err(to_sdk_error)?;
         Ok(GetVersionResult {
-            version: "wallet-brc100-1.0.0".to_string(),
+            version: "bsvwt-1.0.0".to_string(),
         })
     }
 
@@ -1251,10 +1727,15 @@ impl WalletInterface for Wallet {
         // Check specOp throw review actions label
         for label in args.labels.as_deref().unwrap_or(&[]) {
             if crate::wallet::types::is_spec_op_throw_label(label) {
-                return Err(SdkWalletError::Internal(
-                    "WERR_REVIEW_ACTIONS: internalizeAction specOp throw review actions"
-                        .to_string(),
-                ));
+                let err = WalletError::ReviewActions {
+                    message: "internalizeAction specOp throw review actions".to_string(),
+                    review_action_results: vec![],
+                    send_with_results: vec![],
+                    txid: None,
+                    tx: None,
+                    no_send_change: vec![],
+                };
+                return Err(to_sdk_error(err));
             }
         }
 
@@ -1296,10 +1777,16 @@ impl WalletInterface for Wallet {
         self.validate_originator(originator).map_err(to_sdk_error)?;
         bsv::wallet::validation::validate_abort_action_args(&args)?;
 
-        let auth = self.auth_id();
+        // F-14: Route through the signer so any matching pending_sign_actions entry
+        // is evicted alongside storage cleanup. `args.reference` is raw bytes (which
+        // storage base64-encodes), so encode here to match pending_sign_actions keys;
+        // `signer_abort_action` decodes back before calling `storage.abort_action`.
+        use base64::Engine as _;
+        let reference = base64::engine::general_purpose::STANDARD.encode(&args.reference);
+        let valid_args = crate::signer::types::ValidAbortActionArgs { reference };
         let result = self
-            .storage
-            .abort_action(&auth, &args)
+            .signer
+            .abort_action(valid_args)
             .await
             .map_err(to_sdk_error)?;
         tracing::info!("abortAction completed");
@@ -1521,9 +2008,11 @@ impl WalletInterface for Wallet {
             .await
             .map_err(to_sdk_error)?,
             AcquisitionProtocol::Issuance => {
-                crate::wallet::certificates::acquire_issuance_certificate(
+                // F-06: Use BRC-31 AuthFetch via a Clone-able crypto proxy bound to this wallet.
+                let auth_wallet = AuthFetchCryptoWallet::from_wallet(self);
+                crate::wallet::certificates::acquire_issuance_certificate_with_auth_fetch(
                     &self.storage,
-                    self,
+                    &auth_wallet,
                     &auth,
                     &args,
                 )
@@ -1532,22 +2021,26 @@ impl WalletInterface for Wallet {
             }
         };
 
-        // Convert AcquireCertificateResult to SDK Certificate
+        // F-06: Decode the actual persisted/issued serial_number and signature from
+        // `result` rather than returning `args.serial_number` ([0; 32]) / `args.signature` (None).
         let subject_pk = PublicKey::from_string(&result.subject)
             .map_err(|e| SdkWalletError::Internal(format!("Invalid subject key: {e}")))?;
         let certifier_pk = PublicKey::from_string(&result.certifier)
             .map_err(|e| SdkWalletError::Internal(format!("Invalid certifier key: {e}")))?;
+        let serial_number =
+            crate::wallet::certificates::parse_serial_number_base64(&result.serial_number)
+                .map_err(to_sdk_error)?;
+        let signature = crate::wallet::certificates::hex_decode_bytes_strict(&result.signature)
+            .map_err(to_sdk_error)?;
 
         Ok(Certificate {
             cert_type: args.cert_type,
-            serial_number: args
-                .serial_number
-                .unwrap_or(bsv::wallet::interfaces::SerialNumber([0u8; 32])),
+            serial_number,
             subject: subject_pk,
             certifier: certifier_pk,
             revocation_outpoint: Some(result.revocation_outpoint),
             fields: Some(result.fields),
-            signature: args.signature,
+            signature: Some(signature),
         })
     }
 
@@ -1578,11 +2071,17 @@ impl WalletInterface for Wallet {
             .as_ref()
             .ok_or_else(|| SdkWalletError::Internal("No lookup resolver configured".to_string()))?;
 
-        crate::wallet::discovery::discover_by_identity_key(
+        let chain_tracker = match self.services.as_ref() {
+            Some(svc) => svc.get_chain_tracker().await.ok(),
+            None => None,
+        };
+
+        crate::wallet::discovery::discover_by_identity_key_with_tracker(
             &self.settings_manager,
             resolver,
             &self.overlay_cache,
             &args,
+            chain_tracker.as_deref(),
         )
         .await
         .map_err(to_sdk_error)
@@ -1601,11 +2100,17 @@ impl WalletInterface for Wallet {
             .as_ref()
             .ok_or_else(|| SdkWalletError::Internal("No lookup resolver configured".to_string()))?;
 
-        crate::wallet::discovery::discover_by_attributes(
+        let chain_tracker = match self.services.as_ref() {
+            Some(svc) => svc.get_chain_tracker().await.ok(),
+            None => None,
+        };
+
+        crate::wallet::discovery::discover_by_attributes_with_tracker(
             &self.settings_manager,
             resolver,
             &self.overlay_cache,
             &args,
+            chain_tracker.as_deref(),
         )
         .await
         .map_err(to_sdk_error)
@@ -1657,6 +2162,22 @@ impl ContextualWallet for Wallet {
         let sign_and_process = *options.sign_and_process;
         let no_send = *options.no_send;
         let accept_delayed = *options.accept_delayed_broadcast;
+        let is_send_with = !options.send_with.as_deref().unwrap_or(&[]).is_empty();
+        // F-07: `is_new_tx` is true only when inputs or outputs are supplied;
+        // empty inputs + outputs with `sendWith` executes the sendWith-only path.
+        let is_new_tx = !args.inputs.as_deref().unwrap_or(&[]).is_empty()
+            || !args.outputs.as_deref().unwrap_or(&[]).is_empty();
+
+        if no_send && is_send_with {
+            return Err(SdkWalletError::InvalidParameter(
+                "options: cannot specify both noSend=true and sendWith".to_string(),
+            ));
+        }
+        if !is_new_tx && !is_send_with {
+            return Err(SdkWalletError::InvalidParameter(
+                "createAction: must provide inputs, outputs, or options.sendWith".to_string(),
+            ));
+        }
 
         let valid_args = crate::signer::types::ValidCreateActionArgs {
             description: args.description,
@@ -1691,16 +2212,22 @@ impl ContextualWallet for Wallet {
             labels: args.labels.unwrap_or_default(),
             options: options.clone(),
             input_beef: args.input_beef,
-            is_new_tx: true,
+            is_new_tx,
             is_sign_action: !sign_and_process,
             is_no_send: no_send,
             is_delayed: accept_delayed,
-            is_send_with: !options.send_with.as_deref().unwrap_or(&[]).is_empty(),
+            is_send_with,
         };
+
+        // F-20: Thread wallet-level include_all_source_transactions and random_vals flags.
+        let effective_ctx = ctx.clone().with_wallet_flags(
+            self.include_all_source_transactions,
+            self.random_vals.clone(),
+        );
 
         let signer_result = self
             .signer
-            .create_action(valid_args, ctx)
+            .create_action(valid_args, &effective_ctx)
             .await
             .map_err(to_sdk_error)?;
 
@@ -1753,14 +2280,14 @@ impl ContextualWallet for Wallet {
             }
         }
 
-        // Verify returned txid-only if applicable
+        // Verify returned txid-only if applicable (F-10: pass known_txids)
         if let Some(ref mut tx_bytes) = result.tx {
             let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_atomic_beef(
                 tx_bytes,
                 &beef_lock,
                 self.return_txid_only,
-                None,
+                options.known_txids.as_deref(),
             )?;
             *tx_bytes = verified;
         }
@@ -1838,6 +2365,12 @@ impl ContextualWallet for Wallet {
             None => (None, None, None),
         };
 
+        if is_no_send == Some(true) && is_send_with == Some(true) {
+            return Err(SdkWalletError::InvalidParameter(
+                "options: cannot specify both noSend=true and sendWith".to_string(),
+            ));
+        }
+
         let valid_args = crate::signer::types::ValidSignActionArgs {
             reference: reference.clone(),
             spends: args.spends,
@@ -1860,6 +2393,18 @@ impl ContextualWallet for Wallet {
             send_with_results: (!signer_result.send_with_results.is_empty())
                 .then_some(signer_result.send_with_results),
         };
+
+        // F-10: Merge signed result BEEF into BeefParty before verifying txid-only entries.
+        if let Some(ref tx_bytes) = result.tx {
+            let mut beef_lock = self.beef.lock().await;
+            if let Ok(beef) =
+                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(tx_bytes))
+            {
+                if let Err(e) = beef_lock.beef.merge_beef(&beef) {
+                    tracing::warn!("BeefParty merge failed in signAction: {e}");
+                }
+            }
+        }
 
         // Verify returned txid-only if applicable
         if let Some(ref mut tx_bytes) = result.tx {

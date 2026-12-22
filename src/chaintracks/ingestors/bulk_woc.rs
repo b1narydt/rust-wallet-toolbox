@@ -8,7 +8,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::chaintracks::{
-    BlockHeader, BulkIngestor, BulkSyncResult, ChaintracksStorageIngest, HeightRange,
+    validate_block_header_pow, BlockHeader, BulkIngestor, BulkSyncResult, ChaintracksStorageIngest,
+    HeightRange, LiveBlockHeader,
 };
 use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
@@ -95,6 +96,7 @@ impl BulkWocIngestor {
     /// Create a new WhatsOnChain bulk ingestor
     pub fn new(options: BulkWocOptions) -> WalletResult<Self> {
         let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.timeout_secs))
             .user_agent(&options.user_agent);
 
@@ -138,7 +140,9 @@ impl BulkWocIngestor {
     pub fn api_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_API_URL_MAIN,
-            Chain::Test => WOC_API_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_API_URL_TEST
+            }
         }
     }
 
@@ -440,6 +444,115 @@ impl BulkWocIngestor {
             hash: woc.hash.clone(),
         }
     }
+    /// Stream missing header files directly into attached storage (or return them if no storage is attached).
+    async fn sync_delta_files(&self) -> WalletResult<BulkSyncResult> {
+        let links = self.get_header_byte_file_links().await?;
+        let storage = self.storage.read().await.clone();
+
+        // Determine height ranges already present in storage so we skip covered files.
+        let mut covered: Vec<HeightRange> = Vec::new();
+        if let Some(ref stor) = storage {
+            covered.extend(stor.get_available_height_ranges().await?);
+            if let Some(live_range) = stor.find_live_height_range().await? {
+                covered.push(live_range);
+            }
+        }
+
+        let is_range_covered = |range: &HeightRange| -> bool {
+            let mut rem = vec![range.clone()];
+            for cov in &covered {
+                rem = rem.into_iter().flat_map(|r| r.subtract(cov)).collect();
+                if rem.is_empty() {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut returned_headers = Vec::new();
+        let mut last_height: Option<u32> = None;
+        let mut ingested_count: usize = 0;
+
+        for link in &links {
+            if link.range.is_none() && !link.is_latest {
+                continue;
+            }
+
+            if let Some(ref file_range) = link.range {
+                if !covered.is_empty() && is_range_covered(file_range) {
+                    last_height = Some(file_range.high);
+                    debug!(
+                        "WOC bulk sync: skipping already-covered file {} ({:?})",
+                        link.file_name, file_range
+                    );
+                    continue;
+                }
+            }
+
+            let data = self.download_header_file(link).await?;
+            let start_height = link
+                .range
+                .as_ref()
+                .map(|r| r.low)
+                .or(last_height.map(|h| h + 1))
+                .unwrap_or(0);
+
+            let headers = self.parse_headers(&data, start_height);
+
+            for header in headers {
+                last_height = Some(header.height);
+
+                if !validate_block_header_pow(&header) {
+                    return Err(WalletError::Internal(format!(
+                        "WOC bulk header at height {} ({}) failed Proof-of-Work validation",
+                        header.height, header.hash
+                    )));
+                }
+
+                if let Some(ref stor) = storage {
+                    // Skip heights already covered in storage.
+                    if covered.iter().any(|c| c.contains(header.height)) {
+                        continue;
+                    }
+                    let live = LiveBlockHeader {
+                        version: header.version,
+                        previous_hash: header.previous_hash.clone(),
+                        merkle_root: header.merkle_root.clone(),
+                        time: header.time,
+                        bits: header.bits,
+                        nonce: header.nonce,
+                        height: header.height,
+                        hash: header.hash.clone(),
+                        chain_work: String::new(),
+                        is_chain_tip: false,
+                        is_active: false,
+                        header_id: None,
+                        previous_header_id: None,
+                    };
+                    stor.insert_header(live).await?;
+                    ingested_count += 1;
+                    // Keep only the latest file's headers in memory for BulkSyncResult
+                    if link.is_latest {
+                        returned_headers.push(header);
+                    }
+                } else {
+                    returned_headers.push(header);
+                }
+            }
+        }
+
+        returned_headers.sort_by_key(|h| h.height);
+        info!(
+            "WOC bulk sync completed: streamed {} headers into storage, {} live headers returned",
+            ingested_count,
+            returned_headers.len()
+        );
+
+        Ok(BulkSyncResult {
+            live_headers: returned_headers,
+            done: true,
+        })
+    }
 }
 
 #[async_trait]
@@ -450,92 +563,13 @@ impl BulkIngestor for BulkWocIngestor {
     }
 
     async fn synchronize(&self) -> WalletResult<BulkSyncResult> {
-        info!("WOC bulk sync: fetching headers");
-
-        let links = self.get_header_byte_file_links().await?;
-
-        let mut all_headers = Vec::new();
-        let mut last_height: Option<u32> = None;
-
-        for link in &links {
-            // Skip if no range info and not latest
-            if link.range.is_none() && !link.is_latest {
-                continue;
-            }
-
-            let data = self.download_header_file(link).await?;
-
-            let start_height = link
-                .range
-                .as_ref()
-                .map(|r| r.low)
-                .or(last_height.map(|h| h + 1))
-                .unwrap_or(0);
-
-            let headers = self.parse_headers(&data, start_height);
-
-            for header in headers {
-                last_height = Some(header.height);
-                all_headers.push(header);
-            }
-        }
-
-        // Sort by height
-        all_headers.sort_by_key(|h| h.height);
-
-        let done = true;
-
-        info!("WOC bulk sync fetched {} headers", all_headers.len());
-
-        Ok(BulkSyncResult {
-            live_headers: all_headers,
-            done,
-        })
+        info!("WOC bulk sync: streaming missing headers");
+        self.sync_delta_files().await
     }
 
     async fn fetch_headers(&self) -> WalletResult<BulkSyncResult> {
-        info!("Fetching headers from WOC");
-
-        // Get file links
-        let links = self.get_header_byte_file_links().await?;
-
-        let mut all_headers = Vec::new();
-        let mut last_height: Option<u32> = None;
-
-        // Process each relevant file link
-        for link in &links {
-            // Skip if no range info and not latest
-            if link.range.is_none() && !link.is_latest {
-                continue;
-            }
-
-            // Download and parse
-            let data = self.download_header_file(link).await?;
-
-            let start_height = link
-                .range
-                .as_ref()
-                .map(|r| r.low)
-                .or(last_height.map(|h| h + 1))
-                .unwrap_or(0);
-
-            let headers = self.parse_headers(&data, start_height);
-
-            for header in headers {
-                last_height = Some(header.height);
-                all_headers.push(header);
-            }
-        }
-
-        // Sort by height
-        all_headers.sort_by_key(|h| h.height);
-
-        info!("Fetched {} headers from WOC", all_headers.len());
-
-        Ok(BulkSyncResult {
-            live_headers: all_headers,
-            done: true,
-        })
+        info!("Fetching missing headers from WOC");
+        self.sync_delta_files().await
     }
 
     async fn set_storage(&self, storage: Arc<dyn ChaintracksStorageIngest>) -> WalletResult<()> {

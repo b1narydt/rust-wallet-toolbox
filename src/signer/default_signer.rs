@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -22,9 +23,9 @@ use crate::signer::signing_context::SigningContext;
 use crate::signer::signing_provider::SigningProvider;
 use crate::signer::traits::WalletSigner;
 use crate::signer::types::{
-    PendingSignAction, PendingStorageInput, SignerCreateActionResult,
+    OutpointInfo, PendingSignAction, PendingStorageInput, SignerCreateActionResult,
     SignerInternalizeActionResult, SignerSignActionResult, ValidAbortActionArgs,
-    ValidCreateActionArgs, ValidInternalizeActionArgs, ValidSignActionArgs,
+    ValidCreateActionArgs, ValidCreateActionInput, ValidInternalizeActionArgs, ValidSignActionArgs,
 };
 use crate::status::TransactionStatus;
 use crate::storage::action_types::StorageCreateActionResult;
@@ -33,6 +34,21 @@ use crate::storage::find_args::{
 };
 use crate::storage::manager::WalletStorageManager;
 use crate::types::Chain;
+
+/// Default TTL for cached in-memory pending sign actions before eviction.
+const PENDING_SIGN_ACTION_TTL: Duration = Duration::from_secs(3600);
+
+/// Maximum number of concurrent cached pending sign actions retained in memory.
+/// Older entries beyond this cap are evicted on insert (they remain recoverable
+/// from storage via `recover_pending_sign_action`).
+const MAX_PENDING_SIGN_ACTIONS: usize = 256;
+
+/// Cached pending sign action with insertion timestamp for bounded eviction.
+#[derive(Debug, Clone)]
+struct PendingSignActionEntry {
+    action: PendingSignAction,
+    created_at: Instant,
+}
 
 /// Production implementation of the WalletSigner trait.
 ///
@@ -61,9 +77,9 @@ pub struct DefaultWalletSigner {
     /// derivation and input signature comes from the provider and `key_deriver`
     /// is never asked for a root key on the action path.
     signing_provider: Option<Arc<dyn SigningProvider>>,
-    /// In-memory store for pending sign actions (delayed signing).
+    /// Bounded in-memory store for pending sign actions (delayed signing).
     /// Uses tokio::sync::Mutex for async access.
-    pending_sign_actions: tokio::sync::Mutex<HashMap<String, PendingSignAction>>,
+    pending_sign_actions: tokio::sync::Mutex<HashMap<String, PendingSignActionEntry>>,
 }
 
 impl DefaultWalletSigner {
@@ -94,6 +110,29 @@ impl DefaultWalletSigner {
     /// The injected delegated custody backend, if any.
     pub fn signing_provider(&self) -> Option<&Arc<dyn SigningProvider>> {
         self.signing_provider.as_ref()
+    }
+
+    /// Return the current number of cached in-memory pending sign actions.
+    pub async fn pending_sign_action_count(&self) -> usize {
+        self.pending_sign_actions.lock().await.len()
+    }
+
+    /// Evict expired entries and enforce `MAX_PENDING_SIGN_ACTIONS`.
+    fn evict_stale_pending(map: &mut HashMap<String, PendingSignActionEntry>) {
+        let now = Instant::now();
+        map.retain(|_, entry| now.duration_since(entry.created_at) < PENDING_SIGN_ACTION_TTL);
+        while map.len() >= MAX_PENDING_SIGN_ACTIONS {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
     }
 
     /// The custody backend for this signer: the injected provider if there is
@@ -196,10 +235,11 @@ impl DefaultWalletSigner {
             })
             .await?;
 
-        // --- Step 7: Build PendingStorageInput entries ---
+        // --- Step 7: Build PendingStorageInput entries and caller input metadata ---
         // For each input in the unsigned transaction, find the matching spent output
         // (matched by txid + vout) to get the derivation data needed for signing.
         let mut pdi: Vec<PendingStorageInput> = Vec::new();
+        let mut recovered_caller_inputs: Vec<ValidCreateActionInput> = Vec::new();
 
         for (vin, input) in unsigned_tx.inputs.iter().enumerate() {
             let source_txid = input.source_txid.as_deref().unwrap_or("");
@@ -210,16 +250,14 @@ impl DefaultWalletSigner {
                 .iter()
                 .find(|o| o.txid.as_deref() == Some(source_txid) && o.vout == source_vout as i32);
 
+            let mut is_storage_input = false;
             if let Some(output) = spent_output {
                 // Only storage-provided (BRC-29/P2PKH) inputs need signing derivation data.
-                // User-provided inputs with pre-supplied unlocking scripts don't need pdi entries
-                // (they will be overridden by spends in ValidSignActionArgs).
                 let derivation_prefix = output.derivation_prefix.clone().unwrap_or_default();
                 let derivation_suffix = output.derivation_suffix.clone().unwrap_or_default();
 
-                // Only add to pdi if this is a storage-provided input with derivation data
                 if !derivation_prefix.is_empty() || !derivation_suffix.is_empty() {
-                    // Get locking_script bytes, converting to hex for PendingStorageInput
+                    is_storage_input = true;
                     let locking_script_hex = output
                         .locking_script
                         .as_ref()
@@ -240,11 +278,31 @@ impl DefaultWalletSigner {
                     });
                 }
             }
+
+            if !is_storage_input {
+                let existing_script = input
+                    .unlocking_script
+                    .as_ref()
+                    .map(|s| s.to_binary())
+                    .filter(|b| !b.is_empty());
+                recovered_caller_inputs.push(ValidCreateActionInput {
+                    outpoint: OutpointInfo {
+                        txid: source_txid.to_string(),
+                        vout: source_vout,
+                    },
+                    input_description: String::new(),
+                    unlocking_script_length: existing_script
+                        .as_ref()
+                        .map(|s| s.len())
+                        .unwrap_or(usize::MAX),
+                    unlocking_script: existing_script,
+                    sequence_number: input.sequence,
+                });
+            }
         }
 
         // --- Step 8: Build a minimal StorageCreateActionResult ---
         // Only input_beef is used by signer_sign_action (for build_beef_bytes).
-        // Other fields are set to minimal defaults.
         let dcr = StorageCreateActionResult {
             reference: reference.to_string(),
             version: tx_record.version.unwrap_or(1) as u32,
@@ -256,12 +314,11 @@ impl DefaultWalletSigner {
             no_send_change_output_vouts: None,
         };
 
-        // --- Step 9: Build a minimal ValidCreateActionArgs stub ---
-        // args is not used by signer_sign_action, so defaults are fine.
+        // --- Step 9: Build a recovered ValidCreateActionArgs ---
         use bsv::wallet::interfaces::CreateActionOptions;
         let args_stub = ValidCreateActionArgs {
             description: tx_record.description,
-            inputs: vec![],
+            inputs: recovered_caller_inputs,
             outputs: vec![],
             lock_time: dcr.lock_time,
             version: dcr.version,
@@ -303,10 +360,17 @@ impl WalletSigner for DefaultWalletSigner {
         )
         .await?;
 
-        // If delayed signing, store the pending sign action
+        // If delayed signing, store the pending sign action with bounded eviction.
         if let Some(p) = pending {
             let mut map = self.pending_sign_actions.lock().await;
-            map.insert(p.reference.clone(), p);
+            Self::evict_stale_pending(&mut map);
+            map.insert(
+                p.reference.clone(),
+                PendingSignActionEntry {
+                    action: p,
+                    created_at: Instant::now(),
+                },
+            );
         }
 
         Ok(result)
@@ -317,11 +381,13 @@ impl WalletSigner for DefaultWalletSigner {
         args: ValidSignActionArgs,
         ctx: &SigningContext,
     ) -> WalletResult<SignerSignActionResult> {
-        // Look up the pending sign action from in-memory state.
-        // If not found (e.g. after a process restart), recover from storage.
+        // Clone (do NOT remove) from in-memory state so a failed sign_action
+        // attempt (e.g., invalid spends or transient failure) does not destroy
+        // the pending state before the caller can retry or abort.
         let pending = {
             let mut map = self.pending_sign_actions.lock().await;
-            map.remove(&args.reference)
+            Self::evict_stale_pending(&mut map);
+            map.get(&args.reference).map(|e| e.action.clone())
         };
 
         let pending = match pending {
@@ -339,6 +405,12 @@ impl WalletSigner for DefaultWalletSigner {
             ctx,
         )
         .await?;
+
+        // Only remove from pending cache after signing & storage commit succeed.
+        {
+            let mut map = self.pending_sign_actions.lock().await;
+            map.remove(&args.reference);
+        }
 
         Ok(result)
     }
@@ -374,5 +446,9 @@ impl WalletSigner for DefaultWalletSigner {
             &args,
         )
         .await
+    }
+
+    async fn clear_pending_sign_actions(&self) {
+        self.pending_sign_actions.lock().await.clear();
     }
 }

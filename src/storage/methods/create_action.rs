@@ -24,7 +24,7 @@ use crate::storage::methods::generate_change::{generate_change_sdk_with_no_send,
 use crate::storage::traits::provider::StorageProvider;
 use crate::storage::traits::reader_writer::StorageReaderWriter;
 use crate::storage::{verify_one, TrxToken};
-use crate::tables::{Output, OutputBasket, Transaction, TxLabelMap};
+use crate::tables::{Output, OutputBasket, Transaction};
 use crate::types::StorageProvidedBy;
 
 /// Simple hex encoding (avoids hex crate dependency).
@@ -354,18 +354,17 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
     let transaction_id = storage.insert_transaction(&new_tx, trx_opt).await?;
 
     // --- Process labels ---
+    let mut seen_labels = std::collections::HashSet::new();
     for label in &args.labels {
+        if !seen_labels.insert(label.as_str()) {
+            continue;
+        }
         let tx_label = storage
             .find_or_insert_tx_label(user_id, label, trx_opt)
             .await?;
-        let label_map = TxLabelMap {
-            created_at: now,
-            updated_at: now,
-            tx_label_id: tx_label.tx_label_id,
-            transaction_id,
-            is_deleted: false,
-        };
-        storage.insert_tx_label_map(&label_map, trx_opt).await?;
+        storage
+            .find_or_insert_tx_label_map(transaction_id, tx_label.tx_label_id, trx_opt)
+            .await?;
     }
 
     // --- Process user inputs ---
@@ -684,8 +683,14 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
     let mut pending: Vec<PendingOutput> = Vec::new();
     let mut vout: u32 = 0;
 
-    for output_spec in &args.outputs {
+    for (output_index, output_spec) in args.outputs.iter().enumerate() {
         let script_bytes = hex_to_bytes(&output_spec.locking_script);
+        let effective_satoshis = change_result
+            .max_possible_satoshis_adjustment
+            .as_ref()
+            .filter(|adj| adj.fixed_output_index == output_index)
+            .map(|adj| adj.satoshis)
+            .unwrap_or(output_spec.satoshis);
 
         // Look up basket if specified
         let basket_id = if let Some(ref basket_name) = output_spec.basket {
@@ -708,7 +713,7 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
             change: false,
             output_description: Some(output_spec.output_description.clone()),
             vout: vout as i32,
-            satoshis: output_spec.satoshis as i64,
+            satoshis: effective_satoshis as i64,
             provided_by: StorageProvidedBy::You,
             purpose: String::new(),
             output_type: "custom".to_string(),
@@ -728,7 +733,7 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
             row: new_output,
             record: StorageCreateTransactionSdkOutput {
                 vout,
-                satoshis: output_spec.satoshis,
+                satoshis: effective_satoshis,
                 locking_script: output_spec.locking_script.clone(),
                 provided_by: StorageProvidedBy::You,
                 purpose: None,
@@ -812,7 +817,19 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
         Vec::with_capacity(pending.len());
     let mut change_vouts: Vec<u32> = Vec::new();
     for p in pending {
-        let _output_id = storage.insert_output(&p.row, trx_opt).await?;
+        let output_id = storage.insert_output(&p.row, trx_opt).await?;
+        let mut seen_tags = std::collections::HashSet::new();
+        for tag_name in &p.record.tags {
+            if !seen_tags.insert(tag_name.as_str()) {
+                continue;
+            }
+            let tag = storage
+                .find_or_insert_output_tag(user_id, tag_name, trx_opt)
+                .await?;
+            storage
+                .find_or_insert_output_tag_map(output_id, tag.output_tag_id, trx_opt)
+                .await?;
+        }
         if p.is_change {
             change_vouts.push(p.record.vout);
         }
@@ -830,6 +847,7 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
             if let Some(ref src_txid) = alloc_output.txid {
                 let find_args = FindTransactionsArgs {
                     partial: TransactionPartial {
+                        user_id: Some(user_id),
                         txid: Some(src_txid.clone()),
                         ..Default::default()
                     },
@@ -899,10 +917,11 @@ async fn do_create_action<S: StorageReaderWriter + ?Sized>(
         .iter()
         .map(|i| i.satoshis as i64)
         .sum();
-    let _satoshis = change_out_sats - change_in_sats;
+    let satoshis = change_out_sats - change_in_sats;
 
     let tx_update = crate::storage::find_args::TransactionPartial {
         is_outgoing: Some(true),
+        satoshis: Some(satoshis),
         ..Default::default()
     };
     storage

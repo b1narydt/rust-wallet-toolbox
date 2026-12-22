@@ -86,19 +86,18 @@ async fn test_list_failed_actions_empty() {
 }
 
 #[tokio::test]
-async fn test_admin_stats_returns_not_implemented() {
+async fn test_admin_stats_returns_stats() {
     let setup = common::create_test_wallet().await;
 
-    // admin_stats has a default NotImplemented stub in StorageReaderWriter
-    let result = setup.wallet.admin_stats().await;
-    assert!(
-        result.is_err(),
-        "admin_stats should return NotImplemented error from default storage"
-    );
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("admin_stats") || err.contains("NotImplemented"),
-        "Error should mention admin_stats or NotImplemented, got: {err}"
+    let stats = setup
+        .wallet
+        .admin_stats()
+        .await
+        .expect("admin_stats should succeed on SQLite storage");
+    assert_eq!(stats.users_total, 1, "Fresh wallet should have 1 user");
+    assert_eq!(
+        stats.transactions_total, 0,
+        "Fresh wallet should have 0 transactions"
     );
     setup.wallet.destroy().await.unwrap();
 }

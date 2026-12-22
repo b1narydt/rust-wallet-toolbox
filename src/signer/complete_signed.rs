@@ -11,12 +11,11 @@ use bsv::primitives::transaction_signature::{SIGHASH_ALL, SIGHASH_FORKID};
 use bsv::script::locking_script::LockingScript;
 use bsv::script::unlocking_script::UnlockingScript;
 use bsv::transaction::transaction::Transaction;
-use bsv::transaction::transaction_output::TransactionOutput;
 use bsv::wallet::interfaces::SignActionSpend;
 use bsv::wallet::KeyDeriverApi;
 
 use crate::error::{WalletError, WalletResult};
-use crate::signer::types::PendingStorageInput;
+use crate::signer::types::{PendingStorageInput, ValidCreateActionInput};
 use crate::utility::script_template_brc29::ScriptTemplateBRC29;
 
 /// Simple hex decoding.
@@ -31,6 +30,66 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
             }
         })
         .collect()
+}
+
+/// Validate caller-supplied `signAction` spends against the original
+/// `createAction` inputs.
+///
+/// Mirrors TS `completeSignedTransaction.ts`:
+/// - Each spend `vin` must reference a caller-supplied input (`vin < prior_inputs.len()`),
+///   never a storage-managed change input.
+/// - That caller input must NOT already have an `unlocking_script` supplied at
+///   `createAction` time.
+/// - That caller input must have declared `unlocking_script_length > 0`.
+/// - `spend.unlocking_script.len()` must not exceed `unlocking_script_length`.
+pub fn validate_sign_action_spends(
+    prior_inputs: &[ValidCreateActionInput],
+    spends: &HashMap<u32, SignActionSpend>,
+    tx_inputs_len: usize,
+) -> WalletResult<()> {
+    for (&vin_u32, spend) in spends {
+        let vin = vin_u32 as usize;
+        if vin >= tx_inputs_len {
+            return Err(WalletError::InvalidParameter {
+                parameter: "spends".to_string(),
+                must_be: format!("valid input index. vin {vin} out of range"),
+            });
+        }
+        let prior_input = prior_inputs.get(vin).ok_or_else(|| WalletError::InvalidParameter {
+            parameter: "spends".to_string(),
+            must_be: format!(
+                "valid caller input index. vin {vin} is not a caller-supplied input (only {} caller inputs)",
+                prior_inputs.len()
+            ),
+        })?;
+        if prior_input.unlocking_script.is_some() {
+            return Err(WalletError::InvalidParameter {
+                parameter: "spends".to_string(),
+                must_be: format!(
+                    "an unsigned input. vin {vin} already had an unlockingScript supplied in createAction"
+                ),
+            });
+        }
+        if prior_input.unlocking_script_length == 0 {
+            return Err(WalletError::InvalidParameter {
+                parameter: "spends".to_string(),
+                must_be: format!(
+                    "an input with unlockingScriptLength > 0. vin {vin} has unlockingScriptLength 0"
+                ),
+            });
+        }
+        if spend.unlocking_script.len() > prior_input.unlocking_script_length {
+            return Err(WalletError::InvalidParameter {
+                parameter: "spends".to_string(),
+                must_be: format!(
+                    "unlockingScript length {} <= declared unlockingScriptLength {} for vin {vin}",
+                    spend.unlocking_script.len(),
+                    prior_input.unlocking_script_length
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Complete a transaction by signing all inputs.
@@ -72,6 +131,14 @@ pub async fn complete_signed_transaction(
                 must_be: format!("valid input index. vin {vin} out of range"),
             });
         }
+        if pending_inputs.iter().any(|p| p.vin as usize == vin) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "spends".to_string(),
+                must_be: format!(
+                    "a caller input index, not wallet-managed storage input vin {vin}"
+                ),
+            });
+        }
 
         tx.inputs[vin].unlocking_script =
             Some(UnlockingScript::from_binary(&spend.unlocking_script));
@@ -110,35 +177,9 @@ pub async fn complete_signed_transaction(
 
         let source_locking_script = LockingScript::from_binary(&hex_to_bytes(&pdi.locking_script));
 
-        // Build a synthetic source transaction with the correct output at
-        // source_output_index, ONLY so signing APIs that read
-        // `source_transaction` (satoshis + locking script) can run. Its txid
-        // is NOT the real parent's — `build_beef`'s ancestry merge detects and
-        // REFUSES it (`synthetic_source_stub_is_not_merged`), fetching the
-        // real parent from storage instead. Never let this stub reach a BEEF.
-        let mut source_tx = Transaction::new();
-        // Pad outputs up to source_output_index
-        for _ in 0..tx.inputs[vin].source_output_index {
-            source_tx
-                .add_output(TransactionOutput {
-                    satoshis: Some(0),
-                    locking_script: LockingScript::from_binary(&[]),
-                    change: false,
-                })
-                .map_err(|e| WalletError::Internal(format!("Failed to pad source output: {e}")))?;
-        }
-        source_tx
-            .add_output(TransactionOutput {
-                satoshis: Some(pdi.source_satoshis),
-                locking_script: source_locking_script.clone(),
-                change: false,
-            })
-            .map_err(|e| WalletError::Internal(format!("Failed to add source output: {e}")))?;
-        tx.inputs[vin].source_transaction = Some(Box::new(source_tx));
-
-        // Sign this input using the P2PKH template.
-        // Explicit satoshis/locking_script params are still needed since tx.sign()
-        // does not read from source_transaction (only sign_all_inputs() does).
+        // Sign this input directly with explicit satoshis and locking script.
+        // We intentionally do NOT fabricate a synthetic `source_transaction`
+        // stub on `tx.inputs[vin]` (whose txid would not match `source_txid`).
         tx.sign(
             vin,
             &p2pkh,

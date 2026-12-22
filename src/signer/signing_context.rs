@@ -59,6 +59,10 @@ pub struct SigningContext {
     /// Opaque host payload. The toolbox NEVER inspects it — it exists so a host
     /// can carry an authorization artifact whose shape the toolbox must not know.
     pub host: Option<Arc<dyn Any + Send + Sync>>,
+    /// Wallet-level toggle: request all source transactions from storage in `createAction`.
+    pub include_all_source_transactions: bool,
+    /// Wallet-level deterministic RNG override for storage output shuffling.
+    pub random_vals: Option<Vec<f64>>,
 }
 
 impl SigningContext {
@@ -67,6 +71,8 @@ impl SigningContext {
         Self {
             caller: CallerRef::Itself,
             host: None,
+            include_all_source_transactions: false,
+            random_vals: None,
         }
     }
 
@@ -77,7 +83,20 @@ impl SigningContext {
         Self {
             caller: CallerRef::Authenticated(principal.into()),
             host: None,
+            include_all_source_transactions: false,
+            random_vals: None,
         }
+    }
+
+    /// Return a copy of this context carrying wallet-level storage createAction flags.
+    pub fn with_wallet_flags(
+        mut self,
+        include_all_source_transactions: bool,
+        random_vals: Option<Vec<f64>>,
+    ) -> Self {
+        self.include_all_source_transactions = include_all_source_transactions;
+        self.random_vals = random_vals;
+        self
     }
 }
 
@@ -86,6 +105,11 @@ impl std::fmt::Debug for SigningContext {
         f.debug_struct("SigningContext")
             .field("caller", &self.caller)
             .field("host", &self.host.as_ref().map(|_| "<opaque>"))
+            .field(
+                "include_all_source_transactions",
+                &self.include_all_source_transactions,
+            )
+            .field("random_vals", &self.random_vals)
             .finish()
     }
 }

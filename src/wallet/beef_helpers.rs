@@ -200,6 +200,36 @@ pub fn get_known_txids(beef: &mut BeefParty, new_known_txids: Option<&[String]>)
     beef.beef.sort_txs().valid
 }
 
+/// Serialize a `Beef` as an AtomicBEEF targeting `txid`, converting any
+/// ancestor transaction listed in `known_txids` (other than the subject `txid`
+/// itself) into a txid-only entry first.
+///
+/// Mirrors TS `Beef.makeTxidOnly` / `trimKnownTxids` before `toBinaryAtomic`.
+/// The broadcast path must continue to use the full, untrimmed BEEF; only the
+/// client-returned AtomicBEEF omits ancestors the caller already knows.
+pub fn serialize_result_beef(
+    beef: &Beef,
+    txid: &str,
+    known_txids: &[String],
+) -> Result<Vec<u8>, WalletError> {
+    if known_txids.is_empty() {
+        return beef
+            .to_binary_atomic(txid)
+            .map_err(|e| WalletError::Internal(format!("failed to serialize AtomicBEEF: {e}")));
+    }
+
+    let mut result_beef = beef.clone();
+    for known in known_txids {
+        if known != txid {
+            result_beef.make_txid_only(known);
+        }
+    }
+
+    result_beef
+        .to_binary_atomic(txid)
+        .map_err(|e| WalletError::Internal(format!("failed to serialize AtomicBEEF: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,12 +5,15 @@
 //!
 //! Ported from wallet-toolbox/src/services/Services.ts.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bsv::transaction::chain_tracker::ChainTracker;
 use bsv::transaction::Beef;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use futures::future::join_all;
 use tokio::sync::Mutex;
 
 use crate::error::{WalletError, WalletResult};
@@ -27,13 +30,187 @@ use super::traits::{
 use super::types::{
     BlockHeader, BsvExchangeRate, FiatExchangeRates, GetMerklePathResult, GetRawTxResult,
     GetScriptHashHistoryResult, GetStatusForTxidsResult, GetUtxoStatusOutputFormat,
-    GetUtxoStatusResult, NLockTimeInput, PostBeefMode, PostBeefResult, ServiceCall,
-    ServicesCallHistory, ServicesConfig,
+    GetUtxoStatusResult, NLockTimeInput, OutputUtxoVerdict, PostBeefMode, PostBeefResult,
+    ServiceCall, ServicesCallHistory, ServicesConfig,
 };
 use bsv::transaction::beef::BEEF_V2;
 use bsv::transaction::beef_tx::BeefTx;
 use bsv::transaction::merkle_path::MerklePath;
 use bsv::transaction::Transaction as BsvTransaction;
+
+/// Result of verifying a BUMP merkle path against the canonical chain tip.
+#[derive(Debug, Clone)]
+pub struct VerifiedMerkleProof {
+    pub merkle_path: MerklePath,
+    pub block_height: u32,
+    pub merkle_root: String,
+    pub index: u32,
+}
+
+/// Parse and cryptographically verify a BUMP merkle path for `txid` against `chain_tracker`.
+///
+/// Mirrors TS `getCanonicalMerklePath.ts` and Go `proof_main_chain.go`:
+/// 1. Parses BUMP binary into `MerklePath`.
+/// 2. Asserts `txid` is present at level 0 and extracts its true leaf `offset` as `index`.
+/// 3. Computes the merkle root for `txid`.
+/// 4. If `header` is provided, verifies `merkle_path.block_height == header.height`
+///    and `computed_root == header.merkle_root`.
+/// 5. Verifies `chain_tracker.is_valid_root_for_height(&computed_root, merkle_path.block_height) == Ok(true)`.
+pub async fn validate_canonical_merkle_path(
+    txid: &str,
+    merkle_path_bytes: &[u8],
+    header: Option<&BlockHeader>,
+    chain_tracker: &dyn ChainTracker,
+) -> WalletResult<VerifiedMerkleProof> {
+    let merkle_path = MerklePath::from_binary(&mut std::io::Cursor::new(merkle_path_bytes))
+        .map_err(|e| {
+            WalletError::Internal(format!("Invalid merkle path binary for {txid}: {e}"))
+        })?;
+
+    let level0 = merkle_path.path.first().ok_or_else(|| {
+        WalletError::Internal(format!("Merkle path for {txid} has empty path levels"))
+    })?;
+
+    let tx_leaf = level0
+        .iter()
+        .find(|leaf| {
+            leaf.hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(txid))
+        })
+        .ok_or_else(|| {
+            WalletError::Internal(format!(
+                "Merkle path for {txid} does not contain txid at level 0"
+            ))
+        })?;
+
+    let index = u32::try_from(tx_leaf.offset).map_err(|_| {
+        WalletError::Internal(format!(
+            "Merkle path leaf offset {} overflows u32 for {txid}",
+            tx_leaf.offset
+        ))
+    })?;
+
+    let computed_root = merkle_path.compute_root(Some(txid)).map_err(|e| {
+        WalletError::Internal(format!("Failed to compute merkle root for {txid}: {e}"))
+    })?;
+
+    if let Some(h) = header {
+        if merkle_path.block_height != h.height {
+            return Err(WalletError::Internal(format!(
+                "Merkle path height {} mismatches header height {} for {txid}",
+                merkle_path.block_height, h.height
+            )));
+        }
+        if !computed_root.eq_ignore_ascii_case(&h.merkle_root) {
+            return Err(WalletError::Internal(format!(
+                "Merkle path computed root {computed_root} mismatches header merkle_root {} for {txid}",
+                h.merkle_root
+            )));
+        }
+    }
+
+    let is_valid = chain_tracker
+        .is_valid_root_for_height(&computed_root, merkle_path.block_height)
+        .await
+        .map_err(|e| {
+            WalletError::Internal(format!(
+                "ChainTracker root verification failed at height {} for {txid}: {e}",
+                merkle_path.block_height
+            ))
+        })?;
+
+    if !is_valid {
+        return Err(WalletError::Internal(format!(
+            "Merkle root {computed_root} is not valid on canonical chain at height {} for {txid}",
+            merkle_path.block_height
+        )));
+    }
+
+    Ok(VerifiedMerkleProof {
+        block_height: merkle_path.block_height,
+        merkle_path,
+        merkle_root: computed_root,
+        index,
+    })
+}
+
+/// Classify a `GetUtxoStatusResult` into a tri-state `OutputUtxoVerdict`.
+///
+/// Mirrors TS `classifyOutputUtxo.ts` (Issue `#65`): provider failures or missing
+/// verdicts map to `Unknown`, NEVER `Spent`.
+pub fn classify_utxo_status(result: &GetUtxoStatusResult) -> OutputUtxoVerdict {
+    if result.status == "success" && result.error.is_none() {
+        match result.is_utxo {
+            Some(true) => OutputUtxoVerdict::Unspent,
+            Some(false) => OutputUtxoVerdict::Spent,
+            None => OutputUtxoVerdict::Unknown,
+        }
+    } else {
+        OutputUtxoVerdict::Unknown
+    }
+}
+
+/// Compute the BIP113 Median Time Past from up to 11 consecutive block timestamps.
+pub fn compute_median_time_past(times: &[u32]) -> u32 {
+    if times.is_empty() {
+        return 0;
+    }
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+/// Validate that a `GetStatusForTxidsResult` contains valid entries for all requested txids.
+fn validate_status_for_txids_result(
+    result: &GetStatusForTxidsResult,
+    requested_txids: &[String],
+) -> Result<(), String> {
+    if result.status != "success" {
+        return Err(result
+            .error
+            .clone()
+            .unwrap_or_else(|| "status != success".to_string()));
+    }
+    if result.results.len() != requested_txids.len() {
+        return Err(format!(
+            "expected {} status entries, got {}",
+            requested_txids.len(),
+            result.results.len()
+        ));
+    }
+    for txid in requested_txids {
+        let entry = result
+            .results
+            .iter()
+            .find(|r| r.txid.eq_ignore_ascii_case(txid))
+            .ok_or_else(|| format!("missing status entry for txid {txid}"))?;
+        match entry.status.as_str() {
+            "mined" => {
+                if entry.depth.unwrap_or(0) == 0 {
+                    return Err(format!(
+                        "mined txid {txid} has invalid depth {:?}",
+                        entry.depth
+                    ));
+                }
+            }
+            "known" | "unknown" => {}
+            other => {
+                return Err(format!("invalid status '{other}' for txid {txid}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the default HTTP client with bounded connect and request timeouts (P1-4).
+fn build_default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// The main services orchestrator struct.
 ///
@@ -42,126 +219,173 @@ use bsv::transaction::Transaction as BsvTransaction;
 pub struct Services {
     config: ServicesConfig,
     client: reqwest::Client,
-    get_merkle_path: Mutex<ServiceCollection<dyn GetMerklePathProvider>>,
-    get_raw_tx: Mutex<ServiceCollection<dyn GetRawTxProvider>>,
-    post_beef: Mutex<ServiceCollection<dyn PostBeefProvider>>,
-    get_utxo_status: Mutex<ServiceCollection<dyn GetUtxoStatusProvider>>,
-    get_status_for_txids: Mutex<ServiceCollection<dyn GetStatusForTxidsProvider>>,
-    get_script_hash_history: Mutex<ServiceCollection<dyn GetScriptHashHistoryProvider>>,
+    get_merkle_path: StdMutex<ServiceCollection<dyn GetMerklePathProvider>>,
+    get_raw_tx: StdMutex<ServiceCollection<dyn GetRawTxProvider>>,
+    post_beef: StdMutex<ServiceCollection<dyn PostBeefProvider>>,
+    get_utxo_status: StdMutex<ServiceCollection<dyn GetUtxoStatusProvider>>,
+    get_status_for_txids: StdMutex<ServiceCollection<dyn GetStatusForTxidsProvider>>,
+    get_script_hash_history: StdMutex<ServiceCollection<dyn GetScriptHashHistoryProvider>>,
     chain_tracker: ChaintracksChainTracker,
     post_beef_mode: PostBeefMode,
     bsv_exchange_rate: Mutex<BsvExchangeRate>,
     fiat_exchange_rates: Mutex<FiatExchangeRates>,
+    fiat_rate_timestamps: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 impl Services {
     /// Create a Services instance from a full configuration.
     pub fn from_config(config: ServicesConfig) -> Self {
-        let client = reqwest::Client::new();
+        let client = build_default_http_client();
         let chain = config.chain.clone();
 
         let has_bitails = matches!(chain, Chain::Main | Chain::Test);
 
-        // -- getMerklePath collection --
-        let mut get_merkle_path_coll =
-            ServiceCollection::<dyn GetMerklePathProvider>::new("getMerklePath");
-        // Need a second WoC for getMerklePath since the first is consumed by getRawTx etc.
-        let woc_merkle = WhatsOnChain::new(
-            chain.clone(),
-            config.whats_on_chain_api_key.clone(),
-            client.clone(),
-        );
-        get_merkle_path_coll.add("WhatsOnChain", Box::new(woc_merkle));
-        if has_bitails {
-            let bitails = Bitails::new(
-                chain.clone(),
-                config.bitails_api_key.clone(),
-                client.clone(),
-            );
-            get_merkle_path_coll.add("Bitails", Box::new(bitails));
-        }
-
-        // -- getRawTx collection --
-        let mut get_raw_tx_coll = ServiceCollection::<dyn GetRawTxProvider>::new("getRawTx");
-        let woc_raw = WhatsOnChain::new(
-            chain.clone(),
-            config.whats_on_chain_api_key.clone(),
-            client.clone(),
-        );
-        get_raw_tx_coll.add("WhatsOnChain", Box::new(woc_raw));
-
-        // -- postBeef collection --
-        // Arcade is the primary broadcaster when configured, followed by the
-        // existing ARC and explorer fallbacks.
-        let mut post_beef_coll = ServiceCollection::<dyn PostBeefProvider>::new("postBeef");
-
-        if let Some(ref arcade_url) = config.arcade_url {
-            if !arcade_url.is_empty() {
+        // Shared provider instances where a provider implements multiple traits
+        let arcade_provider: Option<Arc<ArcadeProvider>> = config
+            .arcade_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(|url| {
                 let arcade_config = config.arcade_config.clone().unwrap_or_default();
-                let arcade = ArcadeProvider::new(arcade_url, arcade_config, client.clone());
-                post_beef_coll.add("ArcadeBeef", Box::new(arcade));
-            }
-        }
+                Arc::new(ArcadeProvider::new(url, arcade_config, client.clone()))
+            });
 
-        if let Some(ref gp_url) = config.arc_gorilla_pool_url {
-            let gp_config = config.arc_gorilla_pool_config.clone().unwrap_or_default();
-            let arc_gp = ArcProvider::new("GorillaPoolArcBeef", gp_url, gp_config, client.clone());
-            post_beef_coll.add("GorillaPoolArcBeef", Box::new(arc_gp));
-        }
+        let arc_gp_provider: Option<Arc<ArcProvider>> = config
+            .arc_gorilla_pool_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(|url| {
+                let gp_config = config.arc_gorilla_pool_config.clone().unwrap_or_default();
+                Arc::new(ArcProvider::new(
+                    "GorillaPoolArcBeef",
+                    url,
+                    gp_config,
+                    client.clone(),
+                ))
+            });
 
-        let arc_taal = ArcProvider::new(
+        let arc_taal_provider = Arc::new(ArcProvider::new(
             "TaalArcBeef",
             &config.arc_url,
             config.arc_config.clone(),
             client.clone(),
-        );
-        post_beef_coll.add("TaalArcBeef", Box::new(arc_taal));
+        ));
 
-        if has_bitails {
-            let bitails_beef = Bitails::new(
-                chain.clone(),
-                config.bitails_api_key.clone(),
-                client.clone(),
-            );
-            post_beef_coll.add("Bitails", Box::new(bitails_beef));
-        }
-
-        let woc_beef = WhatsOnChain::new(
+        let woc_provider = Arc::new(WhatsOnChain::new(
             chain.clone(),
             config.whats_on_chain_api_key.clone(),
             client.clone(),
+        ));
+
+        let bitails_provider = if has_bitails {
+            Some(Arc::new(Bitails::new(
+                chain.clone(),
+                config.bitails_api_key.clone(),
+                client.clone(),
+            )))
+        } else {
+            None
+        };
+
+        // -- getMerklePath collection --
+        // Arcade is first when configured (TS Services.ts:171-184), followed by WoC, Bitails, and ARC.
+        let mut get_merkle_path_coll =
+            ServiceCollection::<dyn GetMerklePathProvider>::new("getMerklePath");
+        if let Some(ref arcade) = arcade_provider {
+            get_merkle_path_coll.add_arc(
+                "Arcade",
+                Arc::clone(arcade) as Arc<dyn GetMerklePathProvider>,
+            );
+        }
+        get_merkle_path_coll.add_arc(
+            "WhatsOnChain",
+            Arc::clone(&woc_provider) as Arc<dyn GetMerklePathProvider>,
         );
-        post_beef_coll.add("WhatsOnChain", Box::new(woc_beef));
+        if let Some(ref bitails) = bitails_provider {
+            get_merkle_path_coll.add_arc(
+                "Bitails",
+                Arc::clone(bitails) as Arc<dyn GetMerklePathProvider>,
+            );
+        }
+        if let Some(ref arc_gp) = arc_gp_provider {
+            get_merkle_path_coll.add_arc(
+                "GorillaPoolArc",
+                Arc::clone(arc_gp) as Arc<dyn GetMerklePathProvider>,
+            );
+        }
+        get_merkle_path_coll.add_arc(
+            "TaalArc",
+            Arc::clone(&arc_taal_provider) as Arc<dyn GetMerklePathProvider>,
+        );
+
+        // -- getRawTx collection --
+        let mut get_raw_tx_coll = ServiceCollection::<dyn GetRawTxProvider>::new("getRawTx");
+        get_raw_tx_coll.add_arc(
+            "WhatsOnChain",
+            Arc::clone(&woc_provider) as Arc<dyn GetRawTxProvider>,
+        );
+
+        // -- postBeef collection --
+        // Arcade is the primary broadcaster when configured, followed by ARC and explorer fallbacks.
+        let mut post_beef_coll = ServiceCollection::<dyn PostBeefProvider>::new("postBeef");
+        if let Some(ref arcade) = arcade_provider {
+            post_beef_coll.add_arc(
+                "ArcadeBeef",
+                Arc::clone(arcade) as Arc<dyn PostBeefProvider>,
+            );
+        }
+        if let Some(ref arc_gp) = arc_gp_provider {
+            post_beef_coll.add_arc(
+                "GorillaPoolArcBeef",
+                Arc::clone(arc_gp) as Arc<dyn PostBeefProvider>,
+            );
+        }
+        post_beef_coll.add_arc(
+            "TaalArcBeef",
+            Arc::clone(&arc_taal_provider) as Arc<dyn PostBeefProvider>,
+        );
+        if let Some(ref bitails) = bitails_provider {
+            post_beef_coll.add_arc("Bitails", Arc::clone(bitails) as Arc<dyn PostBeefProvider>);
+        }
+        post_beef_coll.add_arc(
+            "WhatsOnChain",
+            Arc::clone(&woc_provider) as Arc<dyn PostBeefProvider>,
+        );
 
         // -- getUtxoStatus collection --
         let mut get_utxo_status_coll =
             ServiceCollection::<dyn GetUtxoStatusProvider>::new("getUtxoStatus");
-        let woc_utxo = WhatsOnChain::new(
-            chain.clone(),
-            config.whats_on_chain_api_key.clone(),
-            client.clone(),
+        get_utxo_status_coll.add_arc(
+            "WhatsOnChain",
+            Arc::clone(&woc_provider) as Arc<dyn GetUtxoStatusProvider>,
         );
-        get_utxo_status_coll.add("WhatsOnChain", Box::new(woc_utxo));
 
         // -- getStatusForTxids collection --
+        // Keep WhatsOnChain first (full chain history), then Arcade and ARC fallbacks (TS Services.ts:200-216).
         let mut get_status_for_txids_coll =
             ServiceCollection::<dyn GetStatusForTxidsProvider>::new("getStatusForTxids");
-        let woc_status = WhatsOnChain::new(
-            chain.clone(),
-            config.whats_on_chain_api_key.clone(),
-            client.clone(),
+        get_status_for_txids_coll.add_arc(
+            "WhatsOnChain",
+            Arc::clone(&woc_provider) as Arc<dyn GetStatusForTxidsProvider>,
         );
-        get_status_for_txids_coll.add("WhatsOnChain", Box::new(woc_status));
+        if let Some(ref arcade) = arcade_provider {
+            get_status_for_txids_coll.add_arc(
+                "Arcade",
+                Arc::clone(arcade) as Arc<dyn GetStatusForTxidsProvider>,
+            );
+        }
+        get_status_for_txids_coll.add_arc(
+            "TaalArc",
+            Arc::clone(&arc_taal_provider) as Arc<dyn GetStatusForTxidsProvider>,
+        );
 
         // -- getScriptHashHistory collection --
         let mut get_script_hash_history_coll =
             ServiceCollection::<dyn GetScriptHashHistoryProvider>::new("getScriptHashHistory");
-        let woc_history = WhatsOnChain::new(
-            chain.clone(),
-            config.whats_on_chain_api_key.clone(),
-            client.clone(),
+        get_script_hash_history_coll.add_arc(
+            "WhatsOnChain",
+            Arc::clone(&woc_provider) as Arc<dyn GetScriptHashHistoryProvider>,
         );
-        get_script_hash_history_coll.add("WhatsOnChain", Box::new(woc_history));
 
         // -- ChainTracker --
         let chaintracks_url = config.chaintracks_url.as_deref();
@@ -169,17 +393,24 @@ impl Services {
             ChaintracksServiceClient::new(chain.clone(), chaintracks_url, client.clone());
         let chain_tracker = ChaintracksChainTracker::new(service_client);
 
+        // Seed per-currency timestamps from any pre-populated fiat rates in config
+        let mut seeded_timestamps = HashMap::new();
+        for currency in config.fiat_exchange_rates.rates.keys() {
+            seeded_timestamps.insert(currency.clone(), config.fiat_exchange_rates.timestamp);
+        }
+
         Services {
             bsv_exchange_rate: Mutex::new(config.bsv_exchange_rate.clone()),
             fiat_exchange_rates: Mutex::new(config.fiat_exchange_rates.clone()),
+            fiat_rate_timestamps: Mutex::new(seeded_timestamps),
             config,
             client,
-            get_merkle_path: Mutex::new(get_merkle_path_coll),
-            get_raw_tx: Mutex::new(get_raw_tx_coll),
-            post_beef: Mutex::new(post_beef_coll),
-            get_utxo_status: Mutex::new(get_utxo_status_coll),
-            get_status_for_txids: Mutex::new(get_status_for_txids_coll),
-            get_script_hash_history: Mutex::new(get_script_hash_history_coll),
+            get_merkle_path: StdMutex::new(get_merkle_path_coll),
+            get_raw_tx: StdMutex::new(get_raw_tx_coll),
+            post_beef: StdMutex::new(post_beef_coll),
+            get_utxo_status: StdMutex::new(get_utxo_status_coll),
+            get_status_for_txids: StdMutex::new(get_status_for_txids_coll),
+            get_script_hash_history: StdMutex::new(get_script_hash_history_coll),
             chain_tracker,
             post_beef_mode: PostBeefMode::UntilSuccess,
         }
@@ -224,6 +455,78 @@ impl Services {
     pub fn set_post_beef_mode(&mut self, mode: PostBeefMode) {
         self.post_beef_mode = mode;
     }
+
+    /// Replace the chain tracker backend (e.g. with a local Chaintracks instance).
+    pub fn set_chain_tracker(&mut self, chain_tracker: ChaintracksChainTracker) {
+        self.chain_tracker = chain_tracker;
+    }
+
+    /// Replace the `getMerklePath` provider collection (useful for custom deployments and tests).
+    pub fn set_get_merkle_path_collection(
+        &self,
+        coll: ServiceCollection<dyn GetMerklePathProvider>,
+    ) {
+        if let Ok(mut guard) = self.get_merkle_path.lock() {
+            *guard = coll;
+        }
+    }
+
+    /// Replace the `postBeef` provider collection (useful for custom deployments and tests).
+    pub fn set_post_beef_collection(&self, coll: ServiceCollection<dyn PostBeefProvider>) {
+        if let Ok(mut guard) = self.post_beef.lock() {
+            *guard = coll;
+        }
+    }
+
+    /// Replace the `getUtxoStatus` provider collection (useful for custom deployments and tests).
+    pub fn set_get_utxo_status_collection(
+        &self,
+        coll: ServiceCollection<dyn GetUtxoStatusProvider>,
+    ) {
+        if let Ok(mut guard) = self.get_utxo_status.lock() {
+            *guard = coll;
+        }
+    }
+
+    /// Replace the `getStatusForTxids` provider collection (useful for custom deployments and tests).
+    pub fn set_get_status_for_txids_collection(
+        &self,
+        coll: ServiceCollection<dyn GetStatusForTxidsProvider>,
+    ) {
+        if let Ok(mut guard) = self.get_status_for_txids.lock() {
+            *guard = coll;
+        }
+    }
+
+    /// Compute the BIP113 11-block Median Time Past from the current chain tip.
+    pub async fn get_median_time_past(&self) -> WalletResult<u32> {
+        let tip_height = self.get_height().await?;
+        let mut times = Vec::with_capacity(11);
+        let mut current = self.chain_tracker.get_header_for_height(tip_height).await?;
+        times.push(current.time);
+
+        for _ in 1..11 {
+            if current.height == 0 {
+                break;
+            }
+            let prev = match self
+                .chain_tracker
+                .hash_to_header(&current.previous_hash)
+                .await
+            {
+                Ok(h) => h,
+                Err(_) => {
+                    self.chain_tracker
+                        .get_header_for_height(current.height - 1)
+                        .await?
+                }
+            };
+            times.push(prev.time);
+            current = prev;
+        }
+
+        Ok(compute_median_time_past(&times))
+    }
 }
 
 impl From<Chain> for Services {
@@ -244,28 +547,24 @@ impl WalletServices for Services {
 
     async fn get_chain_tracker(&self) -> WalletResult<Box<dyn ChainTracker>> {
         // Hand out a clone of the warm tracker, which shares its root cache.
-        // Building a fresh one here gave every caller an empty cache, so
-        // `internalize_action` — the heaviest user, one root lookup per bump —
-        // re-fetched roots this instance had already resolved.
         Ok(Box::new(self.chain_tracker.clone()))
     }
 
     async fn get_merkle_path(&self, txid: &str, use_next: bool) -> GetMerklePathResult {
-        let mut coll = self.get_merkle_path.lock().await;
-        if use_next {
-            coll.next();
-        }
+        let providers = {
+            let mut coll = self
+                .get_merkle_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if use_next {
+                coll.next();
+            }
+            coll.call_order()
+        };
 
-        let count = coll.len();
         let mut r0 = GetMerklePathResult::default();
 
-        for _tries in 0..count {
-            let (provider, provider_name) = match coll.service_to_call() {
-                Some(p) => p,
-                None => break,
-            };
-            let provider_name = provider_name.to_string();
-
+        for (provider, provider_name) in providers {
             let start = Utc::now();
             let result = provider.get_merkle_path(txid, self).await;
             let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
@@ -274,18 +573,71 @@ impl WalletServices for Services {
                 r0.name = result.name.clone();
             }
 
-            if result.merkle_path.is_some() {
-                let call = ServiceCall {
-                    when: start,
-                    msecs: elapsed,
-                    success: true,
-                    result: None,
-                    error: None,
-                };
-                coll.add_service_call_success(&provider_name, call, None);
-                return result;
+            if let Some(ref mp_bytes) = result.merkle_path {
+                // Verify the proof cryptographically against our canonical ChainTracker
+                // before accepting it (P0-2 / TS getCanonicalMerklePath.ts).
+                match validate_canonical_merkle_path(
+                    txid,
+                    mp_bytes,
+                    result.header.as_ref(),
+                    &self.chain_tracker,
+                )
+                .await
+                {
+                    Ok(verified) => {
+                        let mut validated_result = result;
+                        if validated_result.header.is_none() {
+                            if let Ok(hdr) = self
+                                .chain_tracker
+                                .get_header_for_height(verified.block_height)
+                                .await
+                            {
+                                validated_result.header = Some(hdr);
+                            }
+                        }
+                        let mut coll = self
+                            .get_merkle_path
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let call = ServiceCall {
+                            when: start,
+                            msecs: elapsed,
+                            success: true,
+                            result: None,
+                            error: None,
+                        };
+                        coll.add_service_call_success(&provider_name, call, None);
+                        return validated_result;
+                    }
+                    Err(e) => {
+                        let err_msg =
+                            format!("Non-canonical merkle path from {provider_name}: {e}");
+                        tracing::warn!("{err_msg}");
+                        let mut coll = self
+                            .get_merkle_path
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let call = ServiceCall {
+                            when: start,
+                            msecs: elapsed,
+                            success: false,
+                            result: None,
+                            error: None,
+                        };
+                        coll.add_service_call_error(&provider_name, call, &e);
+                        coll.next();
+                        if r0.error.is_none() {
+                            r0.error = Some(err_msg);
+                        }
+                        continue;
+                    }
+                }
             }
 
+            let mut coll = self
+                .get_merkle_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(ref err_str) = result.error {
                 let call = ServiceCall {
                     when: start,
@@ -317,29 +669,26 @@ impl WalletServices for Services {
     }
 
     async fn get_raw_tx(&self, txid: &str, use_next: bool) -> GetRawTxResult {
-        let mut coll = self.get_raw_tx.lock().await;
-        if use_next {
-            coll.next();
-        }
+        let providers = {
+            let mut coll = self.get_raw_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if use_next {
+                coll.next();
+            }
+            coll.call_order()
+        };
 
-        let count = coll.len();
         let mut r0 = GetRawTxResult {
             txid: txid.to_string(),
             ..Default::default()
         };
 
-        for _tries in 0..count {
-            let (provider, provider_name) = match coll.service_to_call() {
-                Some(p) => p,
-                None => break,
-            };
-            let provider_name = provider_name.to_string();
-
+        for (provider, provider_name) in providers {
             let start = Utc::now();
             let result = provider.get_raw_tx(txid).await;
             let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
 
             if result.raw_tx.is_some() && result.error.is_none() {
+                let mut coll = self.get_raw_tx.lock().unwrap_or_else(|e| e.into_inner());
                 let call = ServiceCall {
                     when: start,
                     msecs: elapsed,
@@ -351,6 +700,7 @@ impl WalletServices for Services {
                 return result;
             }
 
+            let mut coll = self.get_raw_tx.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref err_str) = result.error {
                 let call = ServiceCall {
                     when: start,
@@ -392,7 +742,6 @@ impl WalletServices for Services {
     }
 
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> Vec<PostBeefResult> {
-        // Implemented in Task 2
         self.post_beef_impl(beef, txids).await
     }
 
@@ -403,12 +752,14 @@ impl WalletServices for Services {
         outpoint: Option<&str>,
         use_next: bool,
     ) -> GetUtxoStatusResult {
-        let mut coll = self.get_utxo_status.lock().await;
         if use_next {
+            let mut coll = self
+                .get_utxo_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             coll.next();
         }
 
-        let count = coll.len();
         let mut r0 = GetUtxoStatusResult {
             name: "<noservices>".to_string(),
             status: "error".to_string(),
@@ -417,15 +768,17 @@ impl WalletServices for Services {
             details: Vec::new(),
         };
 
-        // Double retry loop (2 outer retries with 2000ms wait) matching TS
-        for _retry in 0..2u32 {
-            for _tries in 0..count {
-                let (provider, provider_name) = match coll.service_to_call() {
-                    Some(p) => p,
-                    None => break,
-                };
-                let provider_name = provider_name.to_string();
+        // Double retry loop (2 outer retries with 2000ms wait) matching TS — never holding mutex across .await
+        for retry in 0..2u32 {
+            let providers = {
+                let coll = self
+                    .get_utxo_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                coll.call_order()
+            };
 
+            for (provider, provider_name) in providers {
                 let start = Utc::now();
                 let result = provider
                     .get_utxo_status(output, output_format.clone(), outpoint)
@@ -433,6 +786,10 @@ impl WalletServices for Services {
                 let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
 
                 if result.status == "success" {
+                    let mut coll = self
+                        .get_utxo_status
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let call = ServiceCall {
                         when: start,
                         msecs: elapsed,
@@ -444,6 +801,10 @@ impl WalletServices for Services {
                     return result;
                 }
 
+                let mut coll = self
+                    .get_utxo_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if let Some(ref err_str) = result.error {
                     let call = ServiceCall {
                         when: start,
@@ -469,7 +830,7 @@ impl WalletServices for Services {
                 coll.next();
             }
 
-            if r0.status == "success" {
+            if r0.status == "success" || retry + 1 >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2000)).await;
@@ -483,12 +844,17 @@ impl WalletServices for Services {
         txids: &[String],
         use_next: bool,
     ) -> GetStatusForTxidsResult {
-        let mut coll = self.get_status_for_txids.lock().await;
-        if use_next {
-            coll.next();
-        }
+        let providers = {
+            let mut coll = self
+                .get_status_for_txids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if use_next {
+                coll.next();
+            }
+            coll.call_order()
+        };
 
-        let count = coll.len();
         let mut r0 = GetStatusForTxidsResult {
             name: "<noservices>".to_string(),
             status: "error".to_string(),
@@ -496,18 +862,16 @@ impl WalletServices for Services {
             results: Vec::new(),
         };
 
-        for _tries in 0..count {
-            let (provider, provider_name) = match coll.service_to_call() {
-                Some(p) => p,
-                None => break,
-            };
-            let provider_name = provider_name.to_string();
-
+        for (provider, provider_name) in providers {
             let start = Utc::now();
             let result = provider.get_status_for_txids(txids).await;
             let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
 
-            if result.status == "success" {
+            if validate_status_for_txids_result(&result, txids).is_ok() {
+                let mut coll = self
+                    .get_status_for_txids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let call = ServiceCall {
                     when: start,
                     msecs: elapsed,
@@ -519,7 +883,15 @@ impl WalletServices for Services {
                 return result;
             }
 
-            if let Some(ref err_str) = result.error {
+            let mut coll = self
+                .get_status_for_txids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let err_str = result
+                .error
+                .clone()
+                .or_else(|| validate_status_for_txids_result(&result, txids).err());
+            if let Some(ref msg) = err_str {
                 let call = ServiceCall {
                     when: start,
                     msecs: elapsed,
@@ -527,7 +899,7 @@ impl WalletServices for Services {
                     result: None,
                     error: None,
                 };
-                let err = WalletError::Internal(err_str.clone());
+                let err = WalletError::Internal(msg.clone());
                 coll.add_service_call_error(&provider_name, call, &err);
             } else {
                 let call = ServiceCall {
@@ -540,7 +912,12 @@ impl WalletServices for Services {
                 coll.add_service_call_failure(&provider_name, call);
             }
 
-            r0 = result;
+            r0 = GetStatusForTxidsResult {
+                name: result.name,
+                status: "error".to_string(),
+                error: err_str,
+                results: Vec::new(),
+            };
             coll.next();
         }
 
@@ -552,12 +929,17 @@ impl WalletServices for Services {
         hash: &str,
         use_next: bool,
     ) -> GetScriptHashHistoryResult {
-        let mut coll = self.get_script_hash_history.lock().await;
-        if use_next {
-            coll.next();
-        }
+        let providers = {
+            let mut coll = self
+                .get_script_hash_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if use_next {
+                coll.next();
+            }
+            coll.call_order()
+        };
 
-        let count = coll.len();
         let mut r0 = GetScriptHashHistoryResult {
             name: "<noservices>".to_string(),
             status: "error".to_string(),
@@ -565,18 +947,16 @@ impl WalletServices for Services {
             history: Vec::new(),
         };
 
-        for _tries in 0..count {
-            let (provider, provider_name) = match coll.service_to_call() {
-                Some(p) => p,
-                None => break,
-            };
-            let provider_name = provider_name.to_string();
-
+        for (provider, provider_name) in providers {
             let start = Utc::now();
             let result = provider.get_script_hash_history(hash).await;
             let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
 
             if result.status == "success" {
+                let mut coll = self
+                    .get_script_hash_history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let call = ServiceCall {
                     when: start,
                     msecs: elapsed,
@@ -588,6 +968,10 @@ impl WalletServices for Services {
                 return result;
             }
 
+            let mut coll = self
+                .get_script_hash_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(ref err_str) = result.error {
                 let call = ServiceCall {
                     when: start,
@@ -653,17 +1037,14 @@ impl WalletServices for Services {
         }
 
         if n_lock_time >= BLOCK_LIMIT {
-            // Unix timestamp mode: compare to current time
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as u32;
-            return Ok(n_lock_time < now_secs);
+            // BIP113 timestamp mode: compare against 11-block Median Time Past (TS #1544)
+            let mtp = self.get_median_time_past().await?;
+            return Ok(n_lock_time < mtp);
         }
 
-        // Block height mode: compare to current chain height
+        // Block height mode: final for inclusion in the next block (height + 1)
         let height = self.get_height().await?;
-        Ok(n_lock_time < height)
+        Ok(n_lock_time < height.saturating_add(1))
     }
 
     async fn get_bsv_exchange_rate(&self) -> WalletResult<BsvExchangeRate> {
@@ -685,29 +1066,35 @@ impl WalletServices for Services {
         self.get_fiat_exchange_rates_impl(target_currencies).await
     }
 
-    fn get_services_call_history(&self, _reset: bool) -> ServicesCallHistory {
-        // This needs to be sync but our mutexes are tokio::sync::Mutex.
-        // We use try_lock; if contended, return empty history.
-        let mut services = Vec::new();
-
-        if let Ok(mut coll) = self.get_merkle_path.try_lock() {
-            services.push(coll.get_service_call_history(_reset));
-        }
-        if let Ok(mut coll) = self.get_raw_tx.try_lock() {
-            services.push(coll.get_service_call_history(_reset));
-        }
-        if let Ok(mut coll) = self.post_beef.try_lock() {
-            services.push(coll.get_service_call_history(_reset));
-        }
-        if let Ok(mut coll) = self.get_utxo_status.try_lock() {
-            services.push(coll.get_service_call_history(_reset));
-        }
-        if let Ok(mut coll) = self.get_status_for_txids.try_lock() {
-            services.push(coll.get_service_call_history(_reset));
-        }
-        if let Ok(mut coll) = self.get_script_hash_history.try_lock() {
-            services.push(coll.get_service_call_history(_reset));
-        }
+    fn get_services_call_history(&self, reset: bool) -> ServicesCallHistory {
+        // Collections use std::sync::Mutex and are never held across .await,
+        // so locking here is fast and never drops telemetry.
+        let services = vec![
+            self.get_merkle_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_service_call_history(reset),
+            self.get_raw_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_service_call_history(reset),
+            self.post_beef
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_service_call_history(reset),
+            self.get_utxo_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_service_call_history(reset),
+            self.get_status_for_txids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_service_call_history(reset),
+            self.get_script_hash_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_service_call_history(reset),
+        ];
 
         ServicesCallHistory { services }
     }
@@ -741,7 +1128,17 @@ impl WalletServices for Services {
         let result = self
             .get_utxo_status(&hash, None, Some(&outpoint), false)
             .await;
-        Ok(result.is_utxo == Some(true))
+        match classify_utxo_status(&result) {
+            OutputUtxoVerdict::Unspent => Ok(true),
+            OutputUtxoVerdict::Spent => Ok(false),
+            OutputUtxoVerdict::Unknown => Err(WalletError::Internal(format!(
+                "Inconclusive UTXO status for {outpoint}: {}",
+                result.error.unwrap_or_else(|| format!(
+                    "provider '{}' returned status '{}'",
+                    result.name, result.status
+                ))
+            ))),
+        }
     }
 }
 
@@ -763,7 +1160,8 @@ impl Services {
         }
     }
 
-    /// UntilSuccess mode: try each provider sequentially with adaptive timeout.
+    /// UntilSuccess mode: try each provider sequentially with adaptive timeout,
+    /// NEVER holding the collection mutex across `.await`.
     async fn post_beef_until_success(
         &self,
         beef: &[u8],
@@ -772,61 +1170,26 @@ impl Services {
     ) -> Vec<PostBeefResult> {
         let mut results: Vec<PostBeefResult> = Vec::new();
 
-        // Collect all provider names and references upfront, then release lock
-        let provider_names: Vec<String> = {
-            let coll = self.post_beef.lock().await;
-            coll.all_services()
-                .map(|(_, name)| name.to_string())
-                .collect()
+        // Snapshot provider handles in call order without holding lock across .await
+        let providers = {
+            let coll = self.post_beef.lock().unwrap_or_else(|e| e.into_inner());
+            coll.call_order()
         };
 
-        for _provider_name in &provider_names {
-            // Get the current provider from the collection
-            let (prov_name, prov_ref_result) = {
-                let coll = self.post_beef.lock().await;
-                match coll.service_to_call() {
-                    Some((_provider, name)) => {
-                        let name = name.to_string();
-                        (name, true)
-                    }
-                    None => (String::new(), false),
-                }
-            };
-
-            if !prov_ref_result {
-                break;
-            }
-
-            // Call provider with soft timeout, releasing the mutex
+        for (provider, prov_name) in providers {
             let start = Utc::now();
-            let result = {
-                let coll = self.post_beef.lock().await;
-                match coll.service_to_call() {
-                    Some((provider, _)) => {
-                        let beef_owned = beef.to_vec();
-                        let txids_owned = txids.to_vec();
-                        // We need to call the provider without holding the lock.
-                        // Unfortunately, the provider is behind a reference tied to
-                        // the MutexGuard. We must hold the lock for the call duration
-                        // in UntilSuccess mode since we only call one at a time.
-                        if soft_timeout_ms > 0 {
-                            match tokio::time::timeout(
-                                Duration::from_millis(soft_timeout_ms),
-                                provider.post_beef(&beef_owned, &txids_owned),
-                            )
-                            .await
-                            {
-                                Ok(r) => r,
-                                Err(_) => {
-                                    PostBeefResult::timeout(&prov_name, txids, soft_timeout_ms)
-                                }
-                            }
-                        } else {
-                            provider.post_beef(&beef_owned, &txids_owned).await
-                        }
-                    }
-                    None => break,
+            let result = if soft_timeout_ms > 0 {
+                match tokio::time::timeout(
+                    Duration::from_millis(soft_timeout_ms),
+                    provider.post_beef(beef, txids),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => PostBeefResult::timeout(&prov_name, txids, soft_timeout_ms),
                 }
+            } else {
+                provider.post_beef(beef, txids).await
             };
             let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
 
@@ -836,10 +1199,16 @@ impl Services {
                 .as_ref()
                 .map(|e| e.contains("timeout"))
                 .unwrap_or(false);
+            let all_service_error = !is_success
+                && !result.txid_results.is_empty()
+                && result
+                    .txid_results
+                    .iter()
+                    .all(|tr| tr.service_error == Some(true));
 
-            // Record call history
+            // Record call history and rotate cursor under a short synchronous lock
             {
-                let mut coll = self.post_beef.lock().await;
+                let mut coll = self.post_beef.lock().unwrap_or_else(|e| e.into_inner());
                 let call = ServiceCall {
                     when: start,
                     msecs: elapsed,
@@ -855,34 +1224,22 @@ impl Services {
                 } else {
                     coll.add_service_call_failure(&prov_name, call);
                 }
+
+                if !is_success {
+                    // On non-timeout service error, move failing provider to last WITHOUT
+                    // double-advancing via `next()` (P1-4 cursor fix).
+                    if !is_timeout && all_service_error {
+                        coll.move_service_to_last(&prov_name);
+                    } else {
+                        coll.next();
+                    }
+                }
             }
 
             results.push(result);
 
             if is_success {
                 break;
-            }
-
-            // On non-timeout service error, move provider to last
-            if !is_timeout {
-                let mut coll = self.post_beef.lock().await;
-                let all_service_error = results
-                    .last()
-                    .map(|r| {
-                        r.txid_results
-                            .iter()
-                            .all(|tr| tr.service_error == Some(true))
-                    })
-                    .unwrap_or(false);
-                if all_service_error {
-                    coll.move_service_to_last(&prov_name);
-                }
-            }
-
-            // Advance to next provider
-            {
-                let mut coll = self.post_beef.lock().await;
-                coll.next();
             }
         }
 
@@ -898,15 +1255,14 @@ impl Services {
         }
     }
 
-    /// PromiseAll mode: call all providers concurrently and collect results.
+    /// PromiseAll mode: call all providers concurrently via `join_all` without holding locks.
     async fn post_beef_promise_all(&self, beef: &[u8], txids: &[String]) -> Vec<PostBeefResult> {
-        // Collect provider info while holding the lock briefly
-        let provider_count = {
-            let coll = self.post_beef.lock().await;
-            coll.len()
+        let providers = {
+            let coll = self.post_beef.lock().unwrap_or_else(|e| e.into_inner());
+            coll.all_services_arc()
         };
 
-        if provider_count == 0 {
+        if providers.is_empty() {
             return vec![PostBeefResult {
                 name: "<noservices>".to_string(),
                 status: "error".to_string(),
@@ -915,45 +1271,19 @@ impl Services {
             }];
         }
 
-        // For PromiseAll we need to call all providers concurrently.
-        // We hold the lock for each individual call since each provider
-        // reference is behind the collection's mutex.
-        let beef_bytes = beef.to_vec();
-        let txids_vec = txids.to_vec();
+        let futures = providers.into_iter().map(|(provider, name)| async move {
+            let start = Utc::now();
+            let result = provider.post_beef(beef, txids).await;
+            let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
+            (name, start, elapsed, result)
+        });
 
-        // Since we can't easily extract providers from the collection without
-        // holding the lock, we iterate sequentially but spawn each call.
-        // With the current architecture, we call each provider one at a time
-        // from the collection (acquiring/releasing the lock for each).
-        // For true concurrency we'd need Arc<dyn PostBeefProvider> stored separately.
-        // Instead, we hold the lock and call all providers, which is the pragmatic
-        // approach matching the TS pattern (which also doesn't truly parallelize
-        // the mutex access).
+        let outcomes = join_all(futures).await;
 
-        let mut results = Vec::new();
+        // Record history for all results under a single brief lock
         {
-            let coll = self.post_beef.lock().await;
-            let providers: Vec<(&dyn PostBeefProvider, String)> = coll
-                .all_services()
-                .map(|(p, name)| (p, name.to_string()))
-                .collect();
-
-            // We must release the lock before calling providers... but we can't
-            // because the provider references borrow from the guard.
-            // For PromiseAll, we'll hold the lock and call sequentially.
-            // This is a known limitation; a future refactor could use Arc<dyn>.
-            for (provider, name) in &providers {
-                let start = Utc::now();
-                let result = provider.post_beef(&beef_bytes, &txids_vec).await;
-                let elapsed = Utc::now().signed_duration_since(start).num_milliseconds();
-                results.push((name.clone(), start, elapsed, result));
-            }
-        }
-
-        // Record history for all results
-        {
-            let mut coll = self.post_beef.lock().await;
-            for (name, start, elapsed, ref result) in &results {
+            let mut coll = self.post_beef.lock().unwrap_or_else(|e| e.into_inner());
+            for (name, start, elapsed, ref result) in &outcomes {
                 let call = ServiceCall {
                     when: *start,
                     msecs: *elapsed,
@@ -972,7 +1302,7 @@ impl Services {
             }
         }
 
-        results
+        outcomes
             .into_iter()
             .map(|(_, _, _, result)| result)
             .collect()
@@ -988,8 +1318,8 @@ impl Services {
             let cached = self.bsv_exchange_rate.lock().await;
             let age_ms = Utc::now()
                 .signed_duration_since(cached.timestamp)
-                .num_milliseconds() as u64;
-            if cached.rate_usd > 0.0 && age_ms < update_ms {
+                .num_milliseconds();
+            if cached.rate_usd > 0.0 && age_ms >= 0 && (age_ms as u64) < update_ms {
                 return Ok(cached.clone());
             }
         }
@@ -1068,20 +1398,26 @@ impl Services {
         })
     }
 
-    /// Internal: update fiat exchange rates cache if stale for any requested currencies.
+    /// Internal: update fiat exchange rates cache if stale for any requested currencies (P1-16).
     async fn update_fiat_exchange_rates(&self, target_currencies: &[String]) -> WalletResult<()> {
         let update_ms = self.config.fiat_update_msecs;
-        let _freshness_cutoff = Utc::now() - chrono::Duration::milliseconds(update_ms as i64);
+        let now = Utc::now();
+        let freshness_cutoff = now - chrono::Duration::milliseconds(update_ms as i64);
 
         let to_fetch: Vec<String> = {
             let cached = self.fiat_exchange_rates.lock().await;
+            let timestamps = self.fiat_rate_timestamps.lock().await;
             target_currencies
                 .iter()
                 .filter(|c| {
                     if c.as_str() == "USD" {
                         return false; // USD is always 1.0
                     }
-                    !cached.rates.contains_key(c.as_str())
+                    let has_rate = cached.rates.contains_key(c.as_str());
+                    let is_fresh = timestamps
+                        .get(c.as_str())
+                        .is_some_and(|ts| *ts > freshness_cutoff);
+                    !has_rate || !is_fresh
                 })
                 .cloned()
                 .collect()
@@ -1103,10 +1439,13 @@ impl Services {
         )
         .await?;
 
-        // Merge into cache
+        // Merge into cache and refresh per-currency timestamps
+        let fetched_at = Utc::now();
         let mut cached = self.fiat_exchange_rates.lock().await;
+        let mut timestamps = self.fiat_rate_timestamps.lock().await;
         for (currency, rate) in &fetched.rates {
             cached.rates.insert(currency.clone(), *rate);
+            timestamps.insert(currency.clone(), fetched_at);
         }
         cached.rates.entry("USD".to_string()).or_insert(1.0);
         if fetched.timestamp > cached.timestamp {
@@ -1208,6 +1547,9 @@ impl BeefTxSource for Services {
     }
 }
 
+/// Maximum ancestry recursion depth when building a BEEF from chain lookups.
+const MAX_BEEF_ANCESTRY_DEPTH: usize = 64;
+
 /// Build a valid, proof-bearing BEEF for `txid` from chain-service lookups.
 ///
 /// Mirrors the TypeScript `getBeefForTxid`: walk the input ancestry, stopping each
@@ -1221,7 +1563,7 @@ where
 {
     let mut beef = Beef::new(BEEF_V2);
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-    merge_txid_into_beef(source, txid, &mut beef, &mut visited).await?;
+    merge_txid_into_beef(source, txid, &mut beef, &mut visited, 0).await?;
     if beef.txs.is_empty() {
         return Err(WalletError::Internal(format!(
             "Could not retrieve raw transaction for txid {txid}"
@@ -1236,10 +1578,16 @@ async fn merge_txid_into_beef<S>(
     txid: &str,
     beef: &mut Beef,
     visited: &mut std::collections::HashSet<String>,
+    depth: usize,
 ) -> WalletResult<()>
 where
     S: BeefTxSource + Sync + ?Sized,
 {
+    if depth > MAX_BEEF_ANCESTRY_DEPTH {
+        return Err(WalletError::Internal(format!(
+            "BEEF ancestry recursion depth exceeded {MAX_BEEF_ANCESTRY_DEPTH} at txid {txid}"
+        )));
+    }
     if !visited.insert(txid.to_string()) {
         return Ok(());
     }
@@ -1252,14 +1600,15 @@ where
     let tx = BsvTransaction::from_binary(&mut std::io::Cursor::new(&raw_tx))
         .map_err(|e| WalletError::Internal(format!("Failed to parse transaction {txid}: {e}")))?;
 
-    // A mined transaction is self-proving: attach its BUMP and stop the branch.
+    // A mined transaction is self-proving: attach (or deduplicate) its BUMP and stop the branch.
     if let Some(mp_bytes) = source.source_merkle_path(txid).await? {
         let merkle_path =
             MerklePath::from_binary(&mut std::io::Cursor::new(&mp_bytes)).map_err(|e| {
                 WalletError::Internal(format!("Failed to parse merkle path for {txid}: {e}"))
             })?;
-        let bump_index = beef.bumps.len();
-        beef.bumps.push(merkle_path);
+        let bump_index = beef
+            .merge_bump(&merkle_path)
+            .map_err(|e| WalletError::Internal(format!("Failed to merge bump for {txid}: {e}")))?;
         let beef_tx = BeefTx::from_tx(tx, Some(bump_index)).map_err(|e| {
             WalletError::Internal(format!("Failed to build BeefTx for {txid}: {e}"))
         })?;
@@ -1279,7 +1628,14 @@ where
 
     for input_txid in input_txids {
         if !visited.contains(&input_txid) {
-            Box::pin(merge_txid_into_beef(source, &input_txid, beef, visited)).await?;
+            Box::pin(merge_txid_into_beef(
+                source,
+                &input_txid,
+                beef,
+                visited,
+                depth + 1,
+            ))
+            .await?;
         }
     }
 
@@ -1318,7 +1674,7 @@ mod beef_builder_tests {
         let providers: Vec<String> = services
             .post_beef
             .lock()
-            .await
+            .unwrap()
             .all_services()
             .map(|(_, name)| name.to_string())
             .collect();

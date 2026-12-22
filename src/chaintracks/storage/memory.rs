@@ -361,6 +361,16 @@ impl ChaintracksStorageQuery for MemoryStorage {
         }
     }
 
+    async fn find_header_for_block_hash(&self, hash: &str) -> WalletResult<Option<BlockHeader>> {
+        let inner = self.inner.read().unwrap();
+        if let Some(&id) = inner.hash_to_id.get(hash) {
+            if let Some(live) = inner.headers.get(&id) {
+                return Ok(Some(BlockHeader::from(live.clone())));
+            }
+        }
+        Ok(inner.bulk.values().find(|h| h.hash == hash).cloned())
+    }
+
     async fn find_live_header_for_merkle_root(
         &self,
         merkle_root: &str,
@@ -561,17 +571,45 @@ impl ChaintracksStorageIngest for MemoryStorage {
         }
 
         if becomes_tip {
-            header.is_active = true;
-            header.is_chain_tip = true;
-            result.is_active_tip = true;
-            result.added = true;
-
             // Check if reorg
             let is_reorg = if let Some(ref tip) = old_tip {
                 header.previous_hash != tip.hash
             } else {
                 false
             };
+
+            // Insert header into headers/hash_to_id first (inactive until verified) so
+            // common-ancestor traversal can inspect it without mutating active indexes.
+            header.is_active = false;
+            header.is_chain_tip = false;
+            inner.headers.insert(id, header.clone());
+            inner.hash_to_id.insert(header.hash.clone(), id);
+            result.added = true;
+
+            if is_reorg {
+                if let Some(old_id) = old_tip_id {
+                    let has_ancestor = Self::find_common_ancestor_sync(
+                        self.reorg_height_threshold,
+                        &inner.headers,
+                        &inner.hash_to_id,
+                        old_id,
+                        id,
+                    )
+                    .is_some();
+
+                    if !has_ancestor {
+                        // Fail-closed: refuse to switch tips or deactivate active chain
+                        // when no common ancestor exists within reorg_height_threshold.
+                        result.no_active_ancestor = true;
+                        result.is_active_tip = false;
+                        return Ok(result);
+                    }
+
+                    let (depth, deactivated) = self.handle_reorg(&mut inner, old_id, id);
+                    result.reorg_depth = depth;
+                    result.deactivated_headers = deactivated;
+                }
+            }
 
             // Unmark old tip
             if let Some(ref tip) = old_tip {
@@ -582,23 +620,15 @@ impl ChaintracksStorageIngest for MemoryStorage {
                 result.prior_tip = Some(BlockHeader::from(tip.clone()));
             }
 
-            // Insert the new header into all indexes
-            inner.headers.insert(id, header.clone());
-            inner.hash_to_id.insert(header.hash.clone(), id);
+            // Mark new header active & tip and update active indexes
+            if let Some(h) = inner.headers.get_mut(&id) {
+                h.is_active = true;
+                h.is_chain_tip = true;
+            }
             inner.height_to_id.insert(header.height, id);
             inner.merkle_to_id.insert(header.merkle_root.clone(), id);
-
-            // Handle reorg
-            if is_reorg {
-                if let Some(old_id) = old_tip_id {
-                    let (depth, deactivated) = self.handle_reorg(&mut inner, old_id, id);
-                    result.reorg_depth = depth;
-                    result.deactivated_headers = deactivated;
-                }
-            }
-
-            // Update tip
             inner.tip_id = Some(id);
+            result.is_active_tip = true;
         } else {
             result.added = true;
 
@@ -625,9 +655,17 @@ impl ChaintracksStorageIngest for MemoryStorage {
         let count = to_remove.len() as u32;
         for id in to_remove {
             if let Some(h) = inner.headers.remove(&id) {
-                inner.hash_to_id.remove(&h.hash);
-                inner.height_to_id.remove(&h.height);
-                inner.merkle_to_id.remove(&h.merkle_root);
+                if inner.hash_to_id.get(&h.hash) == Some(&id) {
+                    inner.hash_to_id.remove(&h.hash);
+                }
+                // Only evict height/merkle index entries if they still point to this pruned ID;
+                // never evict active main-chain entries at the same height!
+                if inner.height_to_id.get(&h.height) == Some(&id) {
+                    inner.height_to_id.remove(&h.height);
+                }
+                if inner.merkle_to_id.get(&h.merkle_root) == Some(&id) {
+                    inner.merkle_to_id.remove(&h.merkle_root);
+                }
             }
         }
 
@@ -677,9 +715,15 @@ impl ChaintracksStorageIngest for MemoryStorage {
             .collect();
         for id in to_remove {
             if let Some(h) = inner.headers.remove(&id) {
-                inner.hash_to_id.remove(&h.hash);
-                inner.height_to_id.remove(&h.height);
-                inner.merkle_to_id.remove(&h.merkle_root);
+                if inner.hash_to_id.get(&h.hash) == Some(&id) {
+                    inner.hash_to_id.remove(&h.hash);
+                }
+                if inner.height_to_id.get(&h.height) == Some(&id) {
+                    inner.height_to_id.remove(&h.height);
+                }
+                if inner.merkle_to_id.get(&h.merkle_root) == Some(&id) {
+                    inner.merkle_to_id.remove(&h.merkle_root);
+                }
             }
         }
 
@@ -699,9 +743,15 @@ impl ChaintracksStorageIngest for MemoryStorage {
         let count = to_remove.len() as u32;
         for id in to_remove {
             if let Some(h) = inner.headers.remove(&id) {
-                inner.hash_to_id.remove(&h.hash);
-                inner.height_to_id.remove(&h.height);
-                inner.merkle_to_id.remove(&h.merkle_root);
+                if inner.hash_to_id.get(&h.hash) == Some(&id) {
+                    inner.hash_to_id.remove(&h.hash);
+                }
+                if inner.height_to_id.get(&h.height) == Some(&id) {
+                    inner.height_to_id.remove(&h.height);
+                }
+                if inner.merkle_to_id.get(&h.merkle_root) == Some(&id) {
+                    inner.merkle_to_id.remove(&h.merkle_root);
+                }
             }
         }
 

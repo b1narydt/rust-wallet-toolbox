@@ -14,6 +14,7 @@ use crate::storage::traits::wallet_provider::WalletStorageProvider;
 
 use bsv::transaction::beef::{Beef, BEEF_V2};
 use bsv::transaction::beef_tx::BeefTx;
+use bsv::transaction::chain_tracker::ChainTracker;
 use bsv::transaction::merkle_path::MerklePath;
 use bsv::transaction::transaction::Transaction as BsvTransaction;
 
@@ -57,6 +58,68 @@ pub async fn get_valid_beef_for_txid(
     known_txids: &HashSet<String>,
 ) -> WalletResult<Option<Vec<u8>>> {
     get_valid_beef_for_txid_inner(storage, txid, trust_self, known_txids).await
+}
+
+/// Build a valid BEEF for `txid` and verify every embedded merkle proof root
+/// against `chain_tracker` before returning (Issue #66).
+///
+/// Fails closed with `WalletError::InvalidParameter` if any stored `ProvenTx`
+/// or ancestor `inputBEEF` contains a merkle root rejected by `chain_tracker`
+/// (e.g., an orphaned/reorged block proof).
+pub async fn get_valid_beef_for_txid_verified(
+    storage: &(dyn WalletStorageProvider + Send + Sync),
+    txid: &str,
+    trust_self: TrustSelf,
+    known_txids: &HashSet<String>,
+    chain_tracker: &dyn ChainTracker,
+) -> WalletResult<Option<Vec<u8>>> {
+    let Some(bytes) = get_valid_beef_for_txid_inner(storage, txid, trust_self, known_txids).await?
+    else {
+        return Ok(None);
+    };
+    verify_beef_proofs(&bytes, chain_tracker).await?;
+    Ok(Some(bytes))
+}
+
+/// Verify that every BUMP merkle proof in a serialized BEEF computes a merkle
+/// root accepted by `chain_tracker` at its declared block height.
+pub async fn verify_beef_proofs(
+    beef_bytes: &[u8],
+    chain_tracker: &dyn ChainTracker,
+) -> WalletResult<()> {
+    let mut cursor = Cursor::new(beef_bytes);
+    let beef = Beef::from_binary(&mut cursor).map_err(|e| WalletError::InvalidParameter {
+        parameter: "beef".to_string(),
+        must_be: format!("valid binary BEEF: {e}"),
+    })?;
+
+    for (idx, bump) in beef.bumps.iter().enumerate() {
+        let computed_root = bump
+            .compute_root(None)
+            .map_err(|e| WalletError::InvalidParameter {
+                parameter: "beef.bumps".to_string(),
+                must_be: format!("valid merkle path at bump index {idx}: {e}"),
+            })?;
+        let valid = chain_tracker
+            .is_valid_root_for_height(&computed_root, bump.block_height)
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!(
+                    "ChainTracker error validating BEEF bump {idx} at height {}: {e}",
+                    bump.block_height
+                ))
+            })?;
+        if !valid {
+            return Err(WalletError::InvalidParameter {
+                parameter: "beef.bumps".to_string(),
+                must_be: format!(
+                    "valid merkle root {computed_root} at height {} (rejected by ChainTracker)",
+                    bump.block_height
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// TS-parity hydration entry point — `getBeefForTransaction` (TS
@@ -195,13 +258,15 @@ async fn collect_tx_recursive(
         return Ok(());
     }
 
-    // 2. Not proven -- check Transaction table
+    // 2. Not proven -- check Transaction table.
+    // In TrustSelf::Known mode, skip fetching raw_tx/input_beef blobs (#70).
     let txs = storage
         .find_transactions(&FindTransactionsArgs {
             partial: TransactionPartial {
                 txid: Some(txid.to_string()),
                 ..Default::default()
             },
+            no_raw_tx: trust_self == TrustSelf::Known,
             ..Default::default()
         })
         .await?;
@@ -429,7 +494,8 @@ async fn collect_tx_recursive_reader<S: StorageReader + ?Sized>(
         return Ok(());
     }
 
-    // 2. Check Transaction table
+    // 2. Check Transaction table.
+    // In TrustSelf::Known mode, skip fetching raw_tx/input_beef blobs (#70).
     let txs = storage
         .find_transactions(
             &FindTransactionsArgs {
@@ -437,6 +503,7 @@ async fn collect_tx_recursive_reader<S: StorageReader + ?Sized>(
                     txid: Some(txid.to_string()),
                     ..Default::default()
                 },
+                no_raw_tx: trust_self == TrustSelf::Known,
                 ..Default::default()
             },
             None,

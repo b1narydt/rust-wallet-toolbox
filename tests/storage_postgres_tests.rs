@@ -634,7 +634,7 @@ mod storage_postgres {
             without_script[0]
                 .locking_script
                 .as_ref()
-                .map_or(true, Vec::is_empty),
+                .is_none_or(Vec::is_empty),
             "no_script=true should omit locking_script bytes"
         );
 

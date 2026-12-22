@@ -9,10 +9,14 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::chaintracks::{
-    BlockHeader, BulkIngestor, BulkSyncResult, ChaintracksStorageIngest, HeightRange,
+    validate_block_header_pow, BlockHeader, BulkIngestor, BulkSyncResult, ChaintracksStorageIngest,
+    HeightRange, LiveBlockHeader,
 };
 use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
+
+use base64::Engine as _;
+use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 use super::LEGACY_CDN_URL;
@@ -73,32 +77,18 @@ impl BulkCdnOptions {
 /// Downloads binary header files from Babbage CDN.
 /// Files are organised by height ranges and contain 80 bytes per header.
 pub struct BulkCdnIngestor {
-    // `options`, `client`, and `available_files` are only consumed by the
-    // internal `fetch_file_listing`/`download_file`/`parse_headers`/
-    // `fetch_headers_for_range` helpers (see below). The public
-    // `BulkIngestor` trait impl currently delegates only to `storage`; the
-    // helpers are reachable via tests and via future driver code. Keeping the
-    // full wiring preserves parity with the TS ingestor shape.
-    #[allow(dead_code)]
     options: BulkCdnOptions,
-    #[allow(dead_code)]
     client: reqwest::Client,
     storage: RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>,
     /// Cached file listing from the CDN JSON index.
-    #[allow(dead_code)]
     available_files: RwLock<Option<BulkHeaderFilesInfo>>,
 }
 
-// Helper methods below (`build_url`, `fetch_file_listing`, `download_file`,
-// `parse_headers`, `fetch_headers_for_range`) are kept for parity with the
-// TypeScript CDN ingestor. They are exercised from `#[cfg(test)]` blocks and
-// are expected to be used by future driver code that wires range-based
-// backfill into the `BulkIngestor` trait impl.
-#[allow(dead_code)]
 impl BulkCdnIngestor {
     /// Create a new CDN bulk ingestor from `options`.
     pub fn new(options: BulkCdnOptions) -> WalletResult<Self> {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.timeout_secs))
             .user_agent(&options.user_agent)
             .build()
@@ -126,6 +116,18 @@ impl BulkCdnIngestor {
     fn build_url(&self, resource: &str) -> String {
         let base = self.options.cdn_url.trim_end_matches('/');
         format!("{base}/{resource}")
+    }
+
+    /// Verify a downloaded file's bytes against an expected SHA-256 digest
+    /// (encoded as either lowercase/uppercase hex or standard base64).
+    pub fn verify_file_hash(data: &[u8], expected_hash: &str) -> bool {
+        let digest = Sha256::digest(data);
+        let hex_digest = hex::encode(digest);
+        if expected_hash.eq_ignore_ascii_case(&hex_digest) {
+            return true;
+        }
+        let b64_digest = base64::engine::general_purpose::STANDARD.encode(digest);
+        expected_hash == b64_digest
     }
 
     /// Fetch the JSON file listing from the CDN.
@@ -158,14 +160,16 @@ impl BulkCdnIngestor {
         Ok(info)
     }
 
-    /// Download a binary header file from the CDN.
+    /// Download a binary header file from the CDN, verifying expected size and SHA-256 `file_hash`.
     async fn download_file(&self, file: &BulkHeaderFileInfo) -> WalletResult<Vec<u8>> {
         let source = file.source_url.as_deref().unwrap_or(&self.options.cdn_url);
         let url = format!("{}/{}", source.trim_end_matches('/'), file.file_name);
 
         debug!(
             "Downloading header file: {} (heights {}-{})",
-            file.file_name, file.from_height, file.to_height
+            file.file_name,
+            file.from_height,
+            file.effective_to_height()
         );
 
         let response = self
@@ -189,29 +193,41 @@ impl BulkCdnIngestor {
             .map_err(|e| WalletError::Internal(e.to_string()))?;
         let data = bytes.to_vec();
 
-        // Validate expected size.
-        let expected_size = (file.count as usize) * 80;
-        if data.len() != expected_size {
-            warn!(
-                "File {} size mismatch: expected {} bytes, got {}",
-                file.file_name,
-                expected_size,
-                data.len()
-            );
+        // Validate expected size when `count` is declared.
+        if file.count > 0 {
+            let expected_size = (file.count as usize) * 80;
+            if data.len() != expected_size {
+                return Err(WalletError::Internal(format!(
+                    "File {} size mismatch: expected {} bytes, got {}",
+                    file.file_name,
+                    expected_size,
+                    data.len()
+                )));
+            }
+        }
+
+        // Validate SHA-256 hash when present in manifest.
+        if let Some(ref expected_hash) = file.file_hash {
+            if !expected_hash.is_empty() && !Self::verify_file_hash(&data, expected_hash) {
+                return Err(WalletError::Internal(format!(
+                    "File {} SHA-256 hash verification failed",
+                    file.file_name
+                )));
+            }
         }
 
         debug!(
             "Downloaded {} bytes for heights {}-{}",
             data.len(),
             file.from_height,
-            file.to_height
+            file.effective_to_height()
         );
 
         Ok(data)
     }
 
     /// Parse binary data into `BlockHeader`s, starting at `start_height`.
-    fn parse_headers(&self, data: &[u8], start_height: u32) -> Vec<BlockHeader> {
+    pub fn parse_headers(&self, data: &[u8], start_height: u32) -> Vec<BlockHeader> {
         let mut headers = Vec::with_capacity(data.len() / 80);
 
         for (i, chunk) in data.chunks(80).enumerate() {
@@ -227,19 +243,25 @@ impl BulkCdnIngestor {
         headers
     }
 
-    /// Deserialize a single 80-byte header at the given `height`.
-    fn deserialize_header(&self, data: &[u8], height: u32) -> BlockHeader {
+    /// Deserialize a single 80-byte Bitcoin wire header at the given `height`.
+    ///
+    /// Wire bytes for `previous_hash` (`[4..36]`) and `merkle_root` (`[36..68]`) are
+    /// in internal little-endian byte order and MUST be reversed to big-endian display
+    /// hex to match `BaseBlockHeader::to_bytes()` and `BulkWocIngestor::deserialize_header()`.
+    pub fn deserialize_header(&self, data: &[u8], height: u32) -> BlockHeader {
         // Version (4 bytes, little-endian)
         let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
 
-        // Previous hash (32 bytes raw → hex)
+        // Previous hash (32 bytes internal LE → reversed display hex)
         let mut prev_hash = [0u8; 32];
         prev_hash.copy_from_slice(&data[4..36]);
+        prev_hash.reverse();
         let previous_hash = hex::encode(prev_hash);
 
-        // Merkle root (32 bytes raw → hex)
+        // Merkle root (32 bytes internal LE → reversed display hex)
         let mut merkle = [0u8; 32];
         merkle.copy_from_slice(&data[36..68]);
+        merkle.reverse();
         let merkle_root = hex::encode(merkle);
 
         // Time (4 bytes, little-endian)
@@ -278,10 +300,10 @@ impl BulkCdnIngestor {
         files
             .iter()
             .filter(|f| {
-                if f.chain != chain_str {
+                if !f.chain.is_empty() && f.chain != chain_str {
                     return false;
                 }
-                let file_range = HeightRange::new(f.from_height, f.to_height);
+                let file_range = HeightRange::new(f.from_height, f.effective_to_height());
                 range.overlaps(&file_range)
             })
             .cloned()
@@ -289,7 +311,7 @@ impl BulkCdnIngestor {
     }
 
     /// Ensure the file listing cache is populated, then return headers for `fetch_range`.
-    async fn fetch_headers_for_range(
+    pub async fn fetch_headers_for_range(
         &self,
         fetch_range: &HeightRange,
     ) -> WalletResult<Vec<BlockHeader>> {
@@ -349,9 +371,9 @@ impl BulkCdnIngestor {
             let mut high = 0u32;
 
             for file in &info.files {
-                if file.chain == chain_str {
+                if file.chain.is_empty() || file.chain == chain_str {
                     low = low.min(file.from_height);
-                    high = high.max(file.to_height);
+                    high = high.max(file.effective_to_height());
                 }
             }
 
@@ -362,37 +384,100 @@ impl BulkCdnIngestor {
 
         Ok(None)
     }
+
+    /// Synchronize missing height ranges from CDN files into attached storage.
+    async fn sync_missing_files(&self) -> WalletResult<BulkSyncResult> {
+        let listing = self.fetch_file_listing().await?;
+        *self.available_files.write().await = Some(listing);
+
+        let avail = match self.get_available_range_from_cache().await? {
+            Some(r) => r,
+            None => {
+                return Ok(BulkSyncResult {
+                    live_headers: vec![],
+                    done: true,
+                });
+            }
+        };
+
+        let storage = self.storage.read().await.clone();
+
+        // Compute missing ranges relative to storage (both bulk and live).
+        let mut missing_ranges = vec![avail.clone()];
+        if let Some(ref stor) = storage {
+            let mut covered = stor.get_available_height_ranges().await?;
+            if let Some(live_range) = stor.find_live_height_range().await? {
+                covered.push(live_range);
+            }
+            for cov in covered {
+                missing_ranges = missing_ranges
+                    .into_iter()
+                    .flat_map(|r| r.subtract(&cov))
+                    .collect();
+            }
+        }
+
+        let mut ingested_headers = Vec::new();
+        for range in missing_ranges {
+            let headers = self.fetch_headers_for_range(&range).await?;
+            for header in headers {
+                if !validate_block_header_pow(&header) {
+                    return Err(WalletError::Internal(format!(
+                        "CDN header at height {} ({}) failed Proof-of-Work validation",
+                        header.height, header.hash
+                    )));
+                }
+                if let Some(ref stor) = storage {
+                    let live = LiveBlockHeader {
+                        version: header.version,
+                        previous_hash: header.previous_hash.clone(),
+                        merkle_root: header.merkle_root.clone(),
+                        time: header.time,
+                        bits: header.bits,
+                        nonce: header.nonce,
+                        height: header.height,
+                        hash: header.hash.clone(),
+                        chain_work: String::new(),
+                        is_chain_tip: false,
+                        is_active: false,
+                        header_id: None,
+                        previous_header_id: None,
+                    };
+                    stor.insert_header(live).await?;
+                }
+                ingested_headers.push(header);
+            }
+        }
+
+        Ok(BulkSyncResult {
+            live_headers: ingested_headers,
+            done: true,
+        })
+    }
 }
 
 #[async_trait]
 impl BulkIngestor for BulkCdnIngestor {
-    /// Returns 0 — the CDN doesn't provide a live chain tip height.
+    /// Returns the highest height available in the cached CDN listing, or 0 if not yet fetched.
     async fn get_present_height(&self) -> WalletResult<u32> {
-        Ok(0)
+        Ok(self
+            .get_available_range_from_cache()
+            .await?
+            .map(|r| r.high)
+            .unwrap_or(0))
     }
 
-    /// Performs a synchronization pass.  Returns an empty result with `done = false`
-    /// because the CDN ingestor is driven externally via `fetch_headers`.
-    // TODO(parity #7): CDN ingest + file validation — separate feature. The local
-    // bulk store (migrate_live_to_bulk + bulk fallback reads) is implemented; the
-    // remote CDN download/ingest pipeline, sha256 file-hash validation, and the
-    // production CDN manifest schema are intentionally not built here.
+    /// Synchronize missing bulk headers from the CDN into attached storage,
+    /// validating file SHA-256 hashes and Proof-of-Work.
     async fn synchronize(&self) -> WalletResult<BulkSyncResult> {
-        info!("CDN bulk sync: synchronize() called (no-op; use fetch_headers)");
-        Ok(BulkSyncResult {
-            live_headers: vec![],
-            done: false,
-        })
+        info!("CDN bulk sync: starting synchronize()");
+        self.sync_missing_files().await
     }
 
-    /// Fetch the next batch of headers.  Returns an empty result; callers should
-    /// call the internal `fetch_headers_for_range` helper directly.
+    /// Fetch missing bulk headers from the CDN (delegates to `sync_missing_files`).
     async fn fetch_headers(&self) -> WalletResult<BulkSyncResult> {
-        info!("CDN bulk sync: fetch_headers() called (no-op; use fetch_headers_for_range)");
-        Ok(BulkSyncResult {
-            live_headers: vec![],
-            done: false,
-        })
+        info!("CDN bulk sync: starting fetch_headers()");
+        self.sync_missing_files().await
     }
 
     async fn set_storage(&self, storage: Arc<dyn ChaintracksStorageIngest>) -> WalletResult<()> {

@@ -43,9 +43,23 @@ pub async fn fetch_bsv_exchange_rate(client: &reqwest::Client) -> WalletResult<f
             WalletError::Internal(format!("Failed to fetch BSV exchange rate: {e}"))
         })?;
 
+    if !response.status().is_success() {
+        return Err(WalletError::Internal(format!(
+            "BSV exchange rate request returned HTTP {}",
+            response.status()
+        )));
+    }
+
     let data: WocExchangeRateResponse = response.json().await.map_err(|e| {
         WalletError::Internal(format!("Failed to parse BSV exchange rate response: {e}"))
     })?;
+
+    if !data.rate.is_finite() || data.rate <= 0.0 {
+        return Err(WalletError::Internal(format!(
+            "Invalid BSV exchange rate returned: {}",
+            data.rate
+        )));
+    }
 
     Ok(data.rate)
 }
@@ -93,6 +107,13 @@ async fn fetch_from_exchangeratesapi(
             WalletError::Internal(format!("Failed to fetch fiat exchange rates: {e}"))
         })?;
 
+    if !response.status().is_success() {
+        return Err(WalletError::Internal(format!(
+            "Fiat exchange rate request returned HTTP {}",
+            response.status()
+        )));
+    }
+
     let data: ExchangeRatesIoResponse = response.json().await.map_err(|e| {
         WalletError::Internal(format!("Failed to parse fiat exchange rate response: {e}"))
     })?;
@@ -112,7 +133,7 @@ async fn fetch_from_exchangeratesapi(
         })?
     };
 
-    if usd_per_base <= 0.0 {
+    if !usd_per_base.is_finite() || usd_per_base <= 0.0 {
         return Err(WalletError::BadRequest(
             "Invalid USD rate from exchangeratesapi".to_string(),
         ));
@@ -132,6 +153,12 @@ async fn fetch_from_exchangeratesapi(
                 WalletError::BadRequest(format!("exchangeratesapi missing rate for '{currency}'"))
             })?
         };
+
+        if !cur_per_base.is_finite() || cur_per_base <= 0.0 {
+            return Err(WalletError::BadRequest(format!(
+                "Invalid rate for '{currency}' from exchangeratesapi: {cur_per_base}"
+            )));
+        }
 
         rates.insert(currency.clone(), cur_per_base / usd_per_base);
     }

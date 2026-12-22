@@ -7,13 +7,24 @@ pub mod dev_console;
 pub mod persona;
 pub mod twilio;
 
+use std::sync::OnceLock;
+
 use crate::error::WalletError;
-use crate::wab_client::types::{CompleteAuthResponse, StartAuthResponse};
+use crate::wab_client::types::{CompleteAuthResponse, StartAuthResponse, WabResponse};
+use crate::wab_client::{build_wab_http_client, read_validated_json, validate_wab_server_url};
 use async_trait::async_trait;
 
 pub use dev_console::DevConsoleInteractor;
 pub use persona::PersonaIDInteractor;
 pub use twilio::TwilioPhoneInteractor;
+
+fn shared_interactor_client() -> Result<&'static reqwest::Client, WalletError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| build_wab_http_client().map_err(|e| e.to_string())) {
+        Ok(c) => Ok(c),
+        Err(msg) => Err(WalletError::Internal(msg.clone())),
+    }
+}
 
 /// Trait for client-side authentication method interactors.
 ///
@@ -44,23 +55,29 @@ pub trait AuthMethodInteractor: Send + Sync {
 
 /// Shared HTTP helper for auth interactors.
 ///
-/// POSTs to `{server_url}{path}` with a JSON body containing the method type,
-/// presentation key, and payload. Deserializes the response as type `T`.
-pub(crate) async fn post_auth_request<T: serde::de::DeserializeOwned>(
+/// Validates `server_url` (HTTPS for remote hosts, HTTP only for loopback),
+/// POSTs to `{server_url}{path}` using a shared timeout-configured HTTP client,
+/// bounds the response body size, checks HTTP status, and validates the
+/// deserialized response schema.
+pub(crate) async fn post_auth_request<T>(
     server_url: &str,
     path: &str,
     method_type: &str,
     presentation_key: &str,
     payload: &serde_json::Value,
-) -> Result<T, WalletError> {
-    let url = format!("{}{}", server_url.trim_end_matches('/'), path);
+) -> Result<T, WalletError>
+where
+    T: serde::de::DeserializeOwned + WabResponse,
+{
+    let base = validate_wab_server_url(server_url)?;
+    let url = format!("{base}{path}");
     let body = serde_json::json!({
         "methodType": method_type,
         "presentationKey": presentation_key,
         "payload": payload,
     });
 
-    let client = reqwest::Client::new();
+    let client = shared_interactor_client()?;
     let response = client
         .post(&url)
         .json(&body)
@@ -68,18 +85,7 @@ pub(crate) async fn post_auth_request<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| WalletError::Internal(format!("HTTP request to {url} failed: {e}")))?;
 
-    if !response.status().is_success() {
-        return Err(WalletError::Internal(format!(
-            "HTTP {} from {}",
-            response.status(),
-            url
-        )));
-    }
-
-    response
-        .json::<T>()
-        .await
-        .map_err(|e| WalletError::Internal(format!("Failed to parse response from {url}: {e}")))
+    read_validated_json(response, &url).await
 }
 
 #[cfg(test)]

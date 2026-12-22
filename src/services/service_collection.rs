@@ -5,6 +5,7 @@
 //! (per-provider success/failure/error counts), and provider reordering.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
@@ -16,8 +17,8 @@ use crate::error::WalletError;
 
 /// A named service provider entry in the collection.
 struct NamedService<T: ?Sized> {
-    name: String,
-    service: Box<T>,
+    name: Arc<str>,
+    service: Arc<T>,
 }
 
 /// Generic collection of service providers with round-robin failover
@@ -56,8 +57,13 @@ impl<T: ?Sized> ServiceCollection<T> {
 
     /// Add a provider to the collection.
     pub fn add(&mut self, name: &str, service: Box<T>) {
+        self.add_arc(name, Arc::from(service));
+    }
+
+    /// Add a shared `Arc<T>` provider to the collection.
+    pub fn add_arc(&mut self, name: &str, service: Arc<T>) {
         self.services.push(NamedService {
-            name: name.to_string(),
+            name: Arc::from(name),
             service,
         });
     }
@@ -79,6 +85,39 @@ impl<T: ?Sized> ServiceCollection<T> {
         }
         let entry = &self.services[self.index];
         Some((&*entry.service, &entry.name))
+    }
+
+    /// Returns a cloned `Arc` handle to the current provider and its name.
+    pub fn current_service_arc(&self) -> Option<(Arc<T>, Arc<str>)> {
+        if self.services.is_empty() {
+            return None;
+        }
+        let entry = &self.services[self.index];
+        Some((Arc::clone(&entry.service), Arc::clone(&entry.name)))
+    }
+
+    /// Snapshot all providers in round-robin call order starting from the current cursor.
+    ///
+    /// Allows callers to drop the collection lock before awaiting network I/O.
+    pub fn call_order(&self) -> Vec<(Arc<T>, Arc<str>)> {
+        let len = self.services.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut order = Vec::with_capacity(len);
+        for offset in 0..len {
+            let entry = &self.services[(self.index + offset) % len];
+            order.push((Arc::clone(&entry.service), Arc::clone(&entry.name)));
+        }
+        order
+    }
+
+    /// Snapshot all providers in registration/priority order as cloned `Arc` handles.
+    pub fn all_services_arc(&self) -> Vec<(Arc<T>, Arc<str>)> {
+        self.services
+            .iter()
+            .map(|entry| (Arc::clone(&entry.service), Arc::clone(&entry.name)))
+            .collect()
     }
 
     /// Returns the service name of this collection.
@@ -106,16 +145,31 @@ impl<T: ?Sized> ServiceCollection<T> {
     pub fn all_services(&self) -> impl Iterator<Item = (&T, &str)> {
         self.services
             .iter()
-            .map(|entry| (&*entry.service, entry.name.as_str()))
+            .map(|entry| (&*entry.service, entry.name.as_ref()))
     }
 
     /// Move a named provider to the end of the list, preserving others' order.
     /// Used to de-prioritize a failing provider.
+    ///
+    /// Adjusts `self.index` so the cursor continues pointing to the next
+    /// healthy provider without skipping an entry or landing back on the moved one.
     pub fn move_service_to_last(&mut self, provider_name: &str) {
-        if let Some(pos) = self.services.iter().position(|s| s.name == provider_name) {
+        if let Some(pos) = self
+            .services
+            .iter()
+            .position(|s| s.name.as_ref() == provider_name)
+        {
+            let last_idx = self.services.len().saturating_sub(1);
             let entry = self.services.remove(pos);
             self.services.push(entry);
-            // Reset index to 0 so next call starts from the new front
+
+            if pos < self.index {
+                self.index -= 1;
+            } else if pos == self.index && pos == last_idx {
+                self.index = 0;
+            }
+            // If pos == self.index && pos < last_idx, the next provider shifted
+            // into self.index, so self.index already points to the next provider.
             if self.index >= self.services.len() {
                 self.index = 0;
             }
@@ -126,9 +180,12 @@ impl<T: ?Sized> ServiceCollection<T> {
     pub fn add_service_call_success(
         &mut self,
         provider: &str,
-        call: ServiceCall,
-        _result: Option<String>,
+        mut call: ServiceCall,
+        result: Option<String>,
     ) {
+        if call.result.is_none() {
+            call.result = result;
+        }
         let h = self.ensure_provider_history(provider);
         h.calls.insert(0, call);
         h.calls.truncate(MAX_CALL_HISTORY);

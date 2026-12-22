@@ -36,9 +36,9 @@ use crate::storage::action_types::{
 use crate::storage::find_args::{
     CertificatePartial, FindCertificateFieldsArgs, FindCertificatesArgs, FindMonitorEventsArgs,
     FindOutputBasketsArgs, FindOutputsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs,
-    FindSettingsArgs, FindSyncStatesArgs, FindTransactionsArgs, OutputPartial, ProvenTxPartial,
-    ProvenTxReqPartial, PurgeParams, SettingsPartial, SyncStatePartial, TransactionPartial,
-    UserPartial,
+    FindSettingsArgs, FindSyncStatesArgs, FindTransactionsArgs, OutputBasketPartial, OutputPartial,
+    ProvenTxPartial, ProvenTxReqPartial, PurgeParams, SettingsPartial, SyncStatePartial,
+    TransactionPartial, UserPartial,
 };
 use crate::storage::sync::get_sync_chunk::{GetSyncChunkArgs, SyncChunkOffsets};
 use crate::storage::sync::request_args::{RequestSyncChunkArgs, SyncChunkOffset};
@@ -48,8 +48,8 @@ use crate::storage::traits::provider::StorageProvider;
 use crate::storage::traits::reader::StorageReader;
 use crate::storage::traits::reader_writer::StorageReaderWriter;
 use crate::storage::traits::scope::resolve_user_scope;
+use crate::storage::verify_one_or_none;
 use crate::storage::TrxToken;
-use crate::storage::{verify_one, verify_one_or_none};
 use crate::tables::{
     Certificate, CertificateField, MonitorEvent, Output, OutputBasket, ProvenTx, ProvenTxReq,
     Settings, SyncState, Transaction, User,
@@ -928,31 +928,88 @@ impl<T: StorageProvider> WalletStorageProvider for T {
     ) -> WalletResult<i64> {
         let scope = resolve_user_scope(self, auth).await?;
         let certifier_hex = args.certifier.to_der_hex();
-        let cert_type_str = String::from_utf8_lossy(args.cert_type.bytes()).to_string();
-        let cert_type_str = cert_type_str.trim_end_matches('\0').to_string();
-        let serial_number_str = String::from_utf8_lossy(&args.serial_number.0)
-            .trim_end_matches('\0')
-            .to_string();
+        let cert_type_b64 =
+            base64::engine::general_purpose::STANDARD.encode(args.cert_type.bytes());
+        let serial_number_b64 =
+            base64::engine::general_purpose::STANDARD.encode(args.serial_number.0);
 
-        // Only the caller's own certificate is eligible: a foreign user's
-        // matching (certifier, serial, type) triple looks like "not found".
-        let cert = verify_one(
-            StorageReader::find_certificates(
-                self,
-                &FindCertificatesArgs {
-                    partial: CertificatePartial {
-                        user_id: Some(scope.user_id()),
-                        certifier: Some(certifier_hex),
-                        serial_number: Some(serial_number_str),
-                        cert_type: Some(cert_type_str),
-                        ..Default::default()
-                    },
+        // Only the caller's own non-deleted certificate is eligible: a foreign
+        // user's matching (certifier, serial, type) triple looks like "not found".
+        let mut certs = StorageReader::find_certificates(
+            self,
+            &FindCertificatesArgs {
+                partial: CertificatePartial {
+                    user_id: Some(scope.user_id()),
+                    certifier: Some(certifier_hex.clone()),
+                    serial_number: Some(serial_number_b64.clone()),
+                    cert_type: Some(cert_type_b64.clone()),
+                    is_deleted: Some(false),
                     ..Default::default()
                 },
-                None,
-            )
-            .await?,
-        )?;
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+        // Backwards-compatible fallback for rows seeded with raw trimmed UTF-8
+        // instead of canonical BRC-100 base64 encoding.
+        if certs.is_empty() {
+            let trimmed_type = args
+                .cert_type
+                .bytes()
+                .iter()
+                .rposition(|&b| b != 0)
+                .map(|idx| &args.cert_type.bytes()[..=idx])
+                .unwrap_or(&[]);
+            let trimmed_serial = args
+                .serial_number
+                .0
+                .iter()
+                .rposition(|&b| b != 0)
+                .map(|idx| &args.serial_number.0[..=idx])
+                .unwrap_or(&[]);
+            if let (Ok(type_utf8), Ok(serial_utf8)) = (
+                std::str::from_utf8(trimmed_type),
+                std::str::from_utf8(trimmed_serial),
+            ) {
+                if !type_utf8.is_empty()
+                    && !serial_utf8.is_empty()
+                    && (type_utf8 != cert_type_b64 || serial_utf8 != serial_number_b64)
+                {
+                    certs = StorageReader::find_certificates(
+                        self,
+                        &FindCertificatesArgs {
+                            partial: CertificatePartial {
+                                user_id: Some(scope.user_id()),
+                                certifier: Some(certifier_hex),
+                                serial_number: Some(serial_utf8.to_string()),
+                                cert_type: Some(type_utf8.to_string()),
+                                is_deleted: Some(false),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        if certs.is_empty() {
+            return Err(WalletError::InvalidParameter {
+                parameter: "certificate".to_string(),
+                must_be: "an existing non-deleted certificate owned by the user".to_string(),
+            });
+        }
+        if certs.len() > 1 {
+            return Err(WalletError::Internal(format!(
+                "relinquish_certificate: expected 1 certificate, found {}",
+                certs.len()
+            )));
+        }
+        let cert = certs.into_iter().next().unwrap();
 
         StorageReaderWriter::update_certificate(
             self,
@@ -991,11 +1048,12 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             })?;
         let txid = parts[1].to_string();
 
-        // Only the caller's own output is eligible: a foreign user's row at
-        // the same outpoint looks like "not found" (TS StorageProvider.ts:761
-        // scopes this find by auth.userId).
-        let output = verify_one(
-            StorageReader::find_outputs(
+        let trx = StorageReaderWriter::begin_transaction(self).await?;
+        let res: WalletResult<i64> = async {
+            // Only the caller's own output is eligible: a foreign user's row at
+            // the same outpoint looks like "not found" (TS StorageProvider.ts:1662
+            // scopes this find by auth.userId).
+            let outputs = StorageReader::find_outputs(
                 self,
                 &FindOutputsArgs {
                     partial: OutputPartial {
@@ -1006,23 +1064,86 @@ impl<T: StorageProvider> WalletStorageProvider for T {
                     },
                     ..Default::default()
                 },
-                None,
+                Some(&trx),
             )
-            .await?,
-        )?;
+            .await?;
 
-        StorageReaderWriter::update_output(
-            self,
-            output.output_id,
-            &OutputPartial {
-                basket_id: Some(0), // 0 = no basket
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
+            if outputs.is_empty() {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "output".to_string(),
+                    must_be: "an existing output owned by the user".to_string(),
+                });
+            }
+            if outputs.len() > 1 {
+                return Err(WalletError::Internal(format!(
+                    "relinquish_output: expected 1 output, found {}",
+                    outputs.len()
+                )));
+            }
+            let output = outputs.into_iter().next().unwrap();
 
-        Ok(1)
+            // Verify args.basket exists (not deleted) for this user and matches
+            // the output's current basket_id (prevents cross-basket bypass).
+            let baskets = StorageReader::find_output_baskets(
+                self,
+                &FindOutputBasketsArgs {
+                    partial: OutputBasketPartial {
+                        user_id: Some(scope.user_id()),
+                        name: Some(args.basket.clone()),
+                        is_deleted: Some(false),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(&trx),
+            )
+            .await?;
+
+            let basket =
+                baskets
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| WalletError::InvalidParameter {
+                        parameter: "basket".to_string(),
+                        must_be: format!(
+                            "an existing basket owned by the user (got '{}')",
+                            args.basket
+                        ),
+                    })?;
+
+            if output.basket_id != Some(basket.basket_id) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "basket".to_string(),
+                    must_be: "the basket currently containing the specified output".to_string(),
+                });
+            }
+
+            StorageReaderWriter::update_output(
+                self,
+                output.output_id,
+                &OutputPartial {
+                    basket_id: None,
+                    clear_basket_id: true,
+                    ..Default::default()
+                },
+                Some(&trx),
+            )
+            .await?;
+
+            Ok(1)
+        }
+        .await;
+
+        match res {
+            Ok(n) => {
+                StorageReaderWriter::commit_transaction(self, trx).await?;
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = StorageReaderWriter::rollback_transaction(self, trx).await;
+                Err(e)
+            }
+        }
     }
 
     async fn find_or_insert_sync_state_auth(
@@ -1140,6 +1261,17 @@ impl<T: StorageProvider> WalletStorageProvider for T {
                 ),
             });
         }
+        if let Some(ref chunk_user) = chunk.user {
+            if chunk_user.identity_key != args.identity_key {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "syncChunk.user.identityKey".to_string(),
+                    must_be: format!(
+                        "the requested identityKey {} (chunk.user had {})",
+                        args.identity_key, chunk_user.identity_key
+                    ),
+                });
+            }
+        }
 
         // Determine if the chunk carried any *entity* rows. A round is complete
         // only when the reader has no more entity rows for the fixed `since`
@@ -1180,64 +1312,71 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             && chunk.commissions.as_ref().is_some_and(|v| v.is_empty())
             && chunk.proven_tx_reqs.as_ref().is_some_and(|v| v.is_empty());
 
-        // Load the persisted SyncMap for this storage pair BEFORE merging so the
-        // foreign->local idMap, per-entity counts (pagination offsets) and
-        // max_updated_at accumulate across every chunk and every run. TS parity:
-        // EntitySyncState.fromStorage parses the stored syncMap (EntitySyncState.ts:51)
-        // and processSyncChunk writes it back (line 411). Rebuilding a fresh
-        // SyncMap each chunk discards cross-chunk FK mappings and offsets.
-        let (user, _) =
-            StorageReaderWriter::find_or_insert_user(self, &chunk.user_identity_key, None).await?;
-        let existing = verify_one_or_none(
-            StorageReader::find_sync_states(
+        // Execute entity merge and SyncState persistence atomically inside a
+        // single DB transaction so a mid-chunk failure rolls back all partial
+        // inserts/updates and keeps SyncState offsets/idMap consistent.
+        let trx = StorageReaderWriter::begin_transaction(self).await?;
+        let res: WalletResult<ProcessSyncChunkResult> = async {
+            // Load the persisted SyncMap for this storage pair BEFORE merging so the
+            // foreign->local idMap, per-entity counts (pagination offsets) and
+            // max_updated_at accumulate across every chunk and every run. TS parity:
+            // EntitySyncState.fromStorage parses the stored syncMap (EntitySyncState.ts:51)
+            // and processSyncChunk writes it back (line 411). Rebuilding a fresh
+            // SyncMap each chunk discards cross-chunk FK mappings and offsets.
+            let (user, _) = StorageReaderWriter::find_or_insert_user(
                 self,
-                &FindSyncStatesArgs {
-                    partial: SyncStatePartial {
-                        user_id: Some(user.user_id),
-                        storage_identity_key: Some(args.from_storage_identity_key.clone()),
+                &chunk.user_identity_key,
+                Some(&trx),
+            )
+            .await?;
+            let existing = verify_one_or_none(
+                StorageReader::find_sync_states(
+                    self,
+                    &FindSyncStatesArgs {
+                        partial: SyncStatePartial {
+                            user_id: Some(user.user_id),
+                            storage_identity_key: Some(args.from_storage_identity_key.clone()),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    ..Default::default()
-                },
-                None,
+                    Some(&trx),
+                )
+                .await?,
+            )?;
+
+            let mut sync_map = match existing.as_ref() {
+                Some(state) if !state.sync_map.is_empty() && state.sync_map != "{}" => {
+                    serde_json::from_str(&state.sync_map).map_err(|e| {
+                        WalletError::Internal(format!("failed to parse persisted sync_map: {e}"))
+                    })?
+                }
+                _ => SyncMap::new(),
+            };
+
+            let mut result = crate::storage::sync::process_sync_chunk::process_sync_chunk(
+                self,
+                chunk.clone(),
+                &mut sync_map,
+                Some(&trx),
             )
-            .await?,
-        )?;
+            .await?;
 
-        let mut sync_map = match existing.as_ref() {
-            Some(state) if !state.sync_map.is_empty() && state.sync_map != "{}" => {
-                serde_json::from_str(&state.sync_map).map_err(|e| {
-                    WalletError::Internal(format!("failed to parse persisted sync_map: {e}"))
-                })?
+            // An empty chunk means the reader has no more rows for the current window:
+            // the sync round is complete.
+            result.done = chunk_is_empty;
+
+            // The round high-watermark is the maximum updated_at accumulated across
+            // every chunk of this round (carried per-entity in the persisted syncMap),
+            // folded together with the user record's timestamp when one was present
+            // (TS EntitySyncState.ts:387).
+            let mut round_max = sync_map_max_updated_at(&sync_map);
+            if let Some(chunk_user) = &chunk.user {
+                round_max =
+                    Some(round_max.map_or(chunk_user.updated_at, |m| m.max(chunk_user.updated_at)));
             }
-            _ => SyncMap::new(),
-        };
+            result.max_updated_at = round_max;
 
-        let mut result = crate::storage::sync::process_sync_chunk::process_sync_chunk(
-            self,
-            chunk.clone(),
-            &mut sync_map,
-            None,
-        )
-        .await?;
-
-        // An empty chunk means the reader has no more rows for the current window:
-        // the sync round is complete.
-        result.done = chunk_is_empty;
-
-        // The round high-watermark is the maximum updated_at accumulated across
-        // every chunk of this round (carried per-entity in the persisted syncMap),
-        // folded together with the user record's timestamp when one was present
-        // (TS EntitySyncState.ts:387).
-        let mut round_max = sync_map_max_updated_at(&sync_map);
-        if let Some(chunk_user) = &chunk.user {
-            round_max =
-                Some(round_max.map_or(chunk_user.updated_at, |m| m.max(chunk_user.updated_at)));
-        }
-        result.max_updated_at = round_max;
-
-        // Persist the updated SyncState so the next iteration resumes correctly.
-        if let Some(state) = existing {
             // Window/offset bookkeeping (TS EntitySyncState.ts:394-411):
             // - Within a round, keep `since` (== `when`) FIXED and let per-entity
             //   counts accumulate as pagination offsets.
@@ -1258,20 +1397,61 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             let new_sync_map_json = serde_json::to_string(&sync_map)
                 .map_err(|e| WalletError::Internal(format!("failed to serialize sync_map: {e}")))?;
 
-            StorageReaderWriter::update_sync_state(
-                self,
-                state.sync_state_id,
-                &SyncStatePartial {
-                    sync_map: Some(new_sync_map_json),
+            // Persist the updated SyncState (auto-creating it if absent) so the
+            // next iteration resumes with the accumulated idMap and offsets.
+            if let Some(state) = existing {
+                StorageReaderWriter::update_sync_state(
+                    self,
+                    state.sync_state_id,
+                    &SyncStatePartial {
+                        sync_map: Some(new_sync_map_json),
+                        when: when_update,
+                        ..Default::default()
+                    },
+                    Some(&trx),
+                )
+                .await?;
+            } else {
+                let ref_num = {
+                    use rand::RngCore;
+                    let mut bytes = [0u8; 12];
+                    rand::thread_rng().fill_bytes(&mut bytes);
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                };
+                let now = chrono::Utc::now().naive_utc();
+                let new_state = SyncState {
+                    created_at: now,
+                    updated_at: now,
+                    sync_state_id: 0,
+                    user_id: user.user_id,
+                    storage_identity_key: args.from_storage_identity_key.clone(),
+                    storage_name: args.from_storage_identity_key.clone(),
+                    status: SyncStatus::Unknown,
+                    init: false,
+                    ref_num,
+                    sync_map: new_sync_map_json,
                     when: when_update,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
-        }
+                    satoshis: None,
+                    error_local: None,
+                    error_other: None,
+                };
+                StorageReaderWriter::insert_sync_state(self, &new_state, Some(&trx)).await?;
+            }
 
-        Ok(result)
+            Ok(result)
+        }
+        .await;
+
+        match res {
+            Ok(result) => {
+                StorageReaderWriter::commit_transaction(self, trx).await?;
+                Ok(result)
+            }
+            Err(e) => {
+                let _ = StorageReaderWriter::rollback_transaction(self, trx).await;
+                Err(e)
+            }
+        }
     }
 
     // Low-level CRUD delegation -- blanket impl

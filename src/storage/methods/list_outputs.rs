@@ -359,6 +359,7 @@ pub async fn list_outputs(
                     partial: OutputBasketPartial {
                         user_id: Some(user_id),
                         name: Some(basket_name.clone()),
+                        is_deleted: Some(false),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -378,12 +379,18 @@ pub async fn list_outputs(
         basket_id = Some(baskets[0].basket_id);
     }
 
-    // Resolve tag names to tag IDs
-    let tags = &args.tags;
+    // Deduplicate tag names before resolving to tag IDs so duplicate inputs
+    // don't break "all" mode length checks.
+    let mut unique_tags: Vec<String> = Vec::with_capacity(args.tags.len());
+    for tag in &args.tags {
+        if !unique_tags.contains(tag) {
+            unique_tags.push(tag.clone());
+        }
+    }
     let mut tag_ids: Vec<i64> = Vec::new();
 
-    if !tags.is_empty() {
-        for tag in tags {
+    if !unique_tags.is_empty() {
+        for tag in &unique_tags {
             let found = storage
                 .find_output_tags(
                     &FindOutputTagsArgs {
@@ -399,13 +406,15 @@ pub async fn list_outputs(
                 )
                 .await?;
             for ot in found {
-                tag_ids.push(ot.output_tag_id);
+                if !tag_ids.contains(&ot.output_tag_id) {
+                    tag_ids.push(ot.output_tag_id);
+                }
             }
         }
     }
 
-    // Short-circuit: "all" mode requires all tags present
-    if is_query_mode_all && tag_ids.len() < tags.len() {
+    // Short-circuit: "all" mode requires all unique tags present
+    if is_query_mode_all && tag_ids.len() < unique_tags.len() {
         return Ok(ListOutputsResult {
             total_outputs: 0,
             beef: None,
@@ -414,7 +423,7 @@ pub async fn list_outputs(
     }
 
     // Short-circuit: "any" mode with no matching tags
-    if !is_query_mode_all && tag_ids.is_empty() && !tags.is_empty() {
+    if !is_query_mode_all && tag_ids.is_empty() && !unique_tags.is_empty() {
         return Ok(ListOutputsResult {
             total_outputs: 0,
             beef: None,
@@ -422,7 +431,13 @@ pub async fn list_outputs(
         });
     }
 
-    // Build the base output query
+    let sql_tag_ids = if unique_tags.is_empty() {
+        None
+    } else {
+        Some(tag_ids.clone())
+    };
+
+    // Build the output query with pre-pagination SQL tag filtering
     let find_args = FindOutputsArgs {
         partial: OutputPartial {
             user_id: Some(user_id),
@@ -431,52 +446,20 @@ pub async fn list_outputs(
             ..Default::default()
         },
         tx_status: Some(TX_STATUS_ALLOWED.to_vec()),
+        tag_ids: sql_tag_ids.clone(),
+        tag_query_mode_all: is_query_mode_all,
         paged: Some(Paged { limit, offset }),
         no_script: !include_locking_scripts,
         ..Default::default()
     };
 
-    let all_outputs = storage.find_outputs(&find_args, trx).await?;
+    let filtered_outputs: Vec<Output> = storage.find_outputs(&find_args, trx).await?;
 
-    // Filter by tags if needed (post-query filtering)
-    let filtered_outputs: Vec<Output> = if tag_ids.is_empty() {
-        all_outputs
-    } else {
-        let mut result = Vec::new();
-        for o in all_outputs {
-            let maps = storage
-                .find_output_tag_maps(
-                    &FindOutputTagMapsArgs {
-                        partial: OutputTagMapPartial {
-                            output_id: Some(o.output_id),
-                            is_deleted: Some(false),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    trx,
-                )
-                .await?;
-
-            let matching_count = maps
-                .iter()
-                .filter(|m| tag_ids.contains(&m.output_tag_id))
-                .count();
-
-            if is_query_mode_all {
-                if matching_count >= tag_ids.len() {
-                    result.push(o);
-                }
-            } else if matching_count > 0 {
-                result.push(o);
-            }
-        }
-        result
-    };
-
-    // Get total count for pagination
-    let total_outputs = if filtered_outputs.len() < limit as usize {
+    // Get total count for pagination (avoid returning `offset` on empty out-of-range pages).
+    let total_outputs = if !filtered_outputs.is_empty() && filtered_outputs.len() < limit as usize {
         (offset as u32) + filtered_outputs.len() as u32
+    } else if filtered_outputs.is_empty() && offset == 0 {
+        0
     } else {
         let count_args = FindOutputsArgs {
             partial: OutputPartial {
@@ -486,6 +469,8 @@ pub async fn list_outputs(
                 ..Default::default()
             },
             tx_status: Some(TX_STATUS_ALLOWED.to_vec()),
+            tag_ids: sql_tag_ids,
+            tag_query_mode_all: is_query_mode_all,
             no_script: true,
             ..Default::default()
         };

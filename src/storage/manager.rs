@@ -541,8 +541,9 @@ impl WalletStorageManager {
     /// returns `WERR_NOT_ACTIVE`.
     pub async fn get_auth(&self, must_be_active: bool) -> WalletResult<AuthId> {
         if must_be_active && !self.is_available() {
-            // Auto-initialize if not yet available (same pattern as acquire_reader)
-            self.make_available().await?;
+            return Err(WalletError::NotActive(
+                "Storage manager is not available — call make_available() first".to_string(),
+            ));
         }
 
         let state = self.state.lock().await;
@@ -1048,6 +1049,13 @@ impl WalletStorageManager {
     // -----------------------------------------------------------------------
 
     pub async fn find_or_insert_user(&self, identity_key: &str) -> WalletResult<(User, bool)> {
+        if identity_key != self.identity_key {
+            return Err(WalletError::Unauthorized(format!(
+                "find_or_insert_user: identity_key '{}' does not match manager identity_key '{}'",
+                identity_key, self.identity_key
+            )));
+        }
+
         let active = self.get_active().await?;
         let result = active.find_or_insert_user(identity_key).await?;
 
@@ -1068,6 +1076,12 @@ impl WalletStorageManager {
     }
 
     pub async fn get_sync_chunk(&self, args: &RequestSyncChunkArgs) -> WalletResult<SyncChunk> {
+        if args.identity_key != self.identity_key {
+            return Err(WalletError::Unauthorized(format!(
+                "get_sync_chunk: identity_key '{}' does not match manager identity_key '{}'",
+                args.identity_key, self.identity_key
+            )));
+        }
         let active = self.get_active().await?;
         active.get_sync_chunk(args).await
     }
@@ -1077,6 +1091,27 @@ impl WalletStorageManager {
         args: &RequestSyncChunkArgs,
         chunk: &SyncChunk,
     ) -> WalletResult<ProcessSyncChunkResult> {
+        if args.identity_key != self.identity_key || chunk.user_identity_key != self.identity_key {
+            return Err(WalletError::Unauthorized(
+                "process_sync_chunk: identity_key does not match manager identity_key".to_string(),
+            ));
+        }
+        if let Some(ref chunk_user) = chunk.user {
+            if chunk_user.identity_key != self.identity_key {
+                return Err(WalletError::Unauthorized(
+                    "process_sync_chunk: chunk.user.identity_key does not match manager identity_key"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Ok(services) = self.get_services_ref().await {
+            let chain_tracker = services.get_chain_tracker().await?;
+            crate::storage::sync::process_sync_chunk::validate_sync_chunk_proofs(
+                chunk,
+                chain_tracker.as_ref(),
+            )
+            .await?;
+        }
         let active = self.get_active().await?;
         active.process_sync_chunk(args, chunk).await
     }
@@ -1491,15 +1526,84 @@ impl WalletStorageManager {
             }
         };
 
-        // Check if proof data is unchanged.
+        // Decode the BUMP merkle path, extract the leaf index, compute the root,
+        // and verify against both the header and the ChainTracker (P0-4).
+        let mut cursor = std::io::Cursor::new(&merkle_path_bytes);
+        let decoded_mp = match bsv::transaction::merkle_path::MerklePath::from_binary(&mut cursor) {
+            Ok(mp) => mp,
+            Err(_) => {
+                return Ok(ReproveProvenResult {
+                    updated: None,
+                    unchanged: false,
+                    unavailable: true,
+                });
+            }
+        };
+
+        let computed_root = match decoded_mp.compute_root(Some(&ptx.txid)) {
+            Ok(root) => root,
+            Err(_) => {
+                return Ok(ReproveProvenResult {
+                    updated: None,
+                    unchanged: false,
+                    unavailable: true,
+                });
+            }
+        };
+
         let height = header.height as i32;
         let block_hash = header.hash.clone();
         let merkle_root = header.merkle_root.clone();
 
+        if !merkle_root.is_empty() && !computed_root.eq_ignore_ascii_case(&merkle_root) {
+            return Ok(ReproveProvenResult {
+                updated: None,
+                unchanged: false,
+                unavailable: true,
+            });
+        }
+
+        let chain_tracker = services.get_chain_tracker().await?;
+        let root_valid = chain_tracker
+            .is_valid_root_for_height(&computed_root, header.height)
+            .await
+            .map_err(|e| {
+                WalletError::Internal(format!("ChainTracker error in reprove_proven: {e}"))
+            })?;
+        if !root_valid {
+            return Ok(ReproveProvenResult {
+                updated: None,
+                unchanged: false,
+                unavailable: true,
+            });
+        }
+
+        let index = decoded_mp
+            .path
+            .first()
+            .and_then(|lvl0| {
+                lvl0.iter()
+                    .find(|leaf| {
+                        leaf.hash
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&ptx.txid))
+                    })
+                    .map(|leaf| leaf.offset as i32)
+            })
+            .unwrap_or(ptx.index);
+
+        let final_merkle_root = if merkle_root.is_empty() {
+            computed_root
+        } else {
+            merkle_root
+        };
+
+        // Check if proof data is unchanged across all 5 proof fields.
         if ptx.height == height
             && ptx.block_hash == block_hash
-            && ptx.merkle_root == merkle_root
+            && ptx.merkle_root == final_merkle_root
             && ptx.merkle_path == merkle_path_bytes
+            && ptx.index == index
         {
             return Ok(ReproveProvenResult {
                 updated: None,
@@ -1508,28 +1612,28 @@ impl WalletStorageManager {
             });
         }
 
-        // Build the updated record.
+        // Build the updated record with all 5 proof fields.
         let mut updated_ptx = ptx.clone();
         updated_ptx.height = height;
         updated_ptx.block_hash = block_hash.clone();
-        updated_ptx.merkle_root = merkle_root.clone();
+        updated_ptx.merkle_root = final_merkle_root.clone();
         updated_ptx.merkle_path = merkle_path_bytes;
-        // index comes from the chain tracker header if available; fall back to existing.
-        // (TS updates index via MerklePath.index — we leave it unchanged unless we have
-        // the actual index from a decoded path, which requires the bsv library. Acceptable
-        // for now: reprove_header primarily needs height + block_hash updated.)
+        updated_ptx.index = index;
 
         let log_update = format!(
-            "reproved txid={} old_block={} new_block={} height={}",
-            ptx.txid, ptx.block_hash, block_hash, height
+            "reproved txid={} old_block={} new_block={} height={} index={}",
+            ptx.txid, ptx.block_hash, block_hash, height, index
         );
 
-        // Persist update unless caller requested dry-run mode.
+        // Persist all 5 proof fields atomically unless caller requested dry-run mode.
         if !no_update {
             let active = self.get_active().await?;
             let partial = ProvenTxPartial {
                 height: Some(updated_ptx.height),
+                index: Some(i64::from(updated_ptx.index)),
                 block_hash: Some(updated_ptx.block_hash.clone()),
+                merkle_root: Some(updated_ptx.merkle_root.clone()),
+                merkle_path: Some(updated_ptx.merkle_path.clone()),
                 ..Default::default()
             };
             active.update_proven_tx(ptx.proven_tx_id, &partial).await?;
@@ -1590,7 +1694,10 @@ impl WalletStorageManager {
             } else if let Some(ru) = result.updated {
                 let partial = ProvenTxPartial {
                     height: Some(ru.update.height),
+                    index: Some(i64::from(ru.update.index)),
                     block_hash: Some(ru.update.block_hash.clone()),
+                    merkle_root: Some(ru.update.merkle_root.clone()),
+                    merkle_path: Some(ru.update.merkle_path.clone()),
                     ..Default::default()
                 };
                 updates_to_persist.push((ptx.proven_tx_id, partial, ru.update));
@@ -1670,6 +1777,14 @@ impl WalletStorageManager {
             prev_request_key = Some(request_key);
 
             let chunk = reader.get_sync_chunk(&args).await?;
+            if let Ok(services) = self.get_services_ref().await {
+                let chain_tracker = services.get_chain_tracker().await?;
+                crate::storage::sync::process_sync_chunk::validate_sync_chunk_proofs(
+                    &chunk,
+                    chain_tracker.as_ref(),
+                )
+                .await?;
+            }
             let r = writer.process_sync_chunk(&args, &chunk).await?;
 
             total_inserts += r.inserts;
@@ -1810,6 +1925,15 @@ impl WalletStorageManager {
                 (&mut chunk.user, &writer_active_storage)
             {
                 chunk_user.active_storage = writer_as.clone();
+            }
+
+            if let Ok(services) = self.get_services_ref().await {
+                let chain_tracker = services.get_chain_tracker().await?;
+                crate::storage::sync::process_sync_chunk::validate_sync_chunk_proofs(
+                    &chunk,
+                    chain_tracker.as_ref(),
+                )
+                .await?;
             }
 
             let r = writer.process_sync_chunk(&args, &chunk).await?;
@@ -2045,6 +2169,12 @@ impl WalletStorageManager {
             // at re-partition step, NOT make_available().
             let _guards = self.acquire_sync().await?;
 
+            // Re-check under sync_lock to avoid pre-lock TOCTOU races (P2-9).
+            let locked_active_sik = self.get_active_store().await?;
+            if locked_active_sik == storage_identity_key && self.is_active_enabled().await {
+                return Ok(format!("{storage_identity_key} unchanged\n"));
+            }
+
             let mut log = String::new();
 
             // Step 4: Conflict resolution — merge each conflicting active into the new active
@@ -2185,17 +2315,10 @@ impl WalletStorageManager {
                 log.push('\n');
             }
 
-            // Step 7: Propagate state to all other stores via sync_to_writer
-            // First update in-memory user.active_storage cache for all stores
-            {
-                let state = self.state.lock().await;
-                for store in &state.stores {
-                    let mut user_guard = store.user.lock().await;
-                    if let Some(ref mut u) = *user_guard {
-                        u.active_storage = storage_identity_key.to_string();
-                    }
-                }
-            }
+            // Step 7: Propagate state to all other stores via sync_to_writer.
+            // Do NOT mutate in-memory user.active_storage across stores before
+            // propagation completes — Step 8 do_make_available() reloads each
+            // store's authoritative user record once propagation succeeds (P2-9).
 
             // Collect list of (store_arc, store_settings) for stores != backup_source
             let backup_source_sik = backup_source_settings.storage_identity_key.clone();

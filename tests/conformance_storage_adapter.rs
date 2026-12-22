@@ -622,10 +622,11 @@ where
             }
         }
         ("POST", "/storage/v1/outputs/relinquish") => {
-            // Both the TS and Rust providers ignore `basket`; the corpus
-            // omits it. Default it Go-style so the crate's own outpoint
-            // validation (not serde) decides vectors 17/18.
-            let merged = overlay(json!({ "basket": "" }), &body);
+            // The older corpus omits `basket`, while TS StorageProvider.ts
+            // (and now Rust) verifies the output belongs to the named basket.
+            // Default to the seeded `"default"` basket so vector 17 exercises
+            // the full relinquish path and vector 18 tests outpoint validation.
+            let merged = overlay(json!({ "basket": "default" }), &body);
             let args: RelinquishOutputArgs = match serde_json::from_value(merged) {
                 Ok(a) => a,
                 Err(e) => {

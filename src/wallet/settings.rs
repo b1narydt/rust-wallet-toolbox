@@ -95,8 +95,7 @@ pub fn default_settings() -> WalletSettings {
             trusted_certifiers: vec![
                 TrustedCertifier {
                     name: "Metanet Trust Services".to_string(),
-                    description: "Registry for protocols, baskets, and certificates types"
-                        .to_string(),
+                    description: "Registry for protocols, baskets, and certs".to_string(),
                     icon_url: Some("https://bsvblockchain.org/favicon.ico".to_string()),
                     identity_key:
                         "03daf815fe38f83da0ad83b5bedc520aa488aef5cbc93a93c67a7fe60406cbffe8"
@@ -106,8 +105,7 @@ pub fn default_settings() -> WalletSettings {
                 },
                 TrustedCertifier {
                     name: "SocialCert".to_string(),
-                    description: "Certifies social media handles, phone numbers and emails"
-                        .to_string(),
+                    description: "Certifies social handles, phones, and emails".to_string(),
                     icon_url: Some("https://socialcert.net/favicon.ico".to_string()),
                     trust: 3,
                     identity_key:

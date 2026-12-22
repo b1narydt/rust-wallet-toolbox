@@ -102,6 +102,7 @@ impl LivePollingIngestor {
     /// Create a new polling live ingestor
     pub fn new(options: LivePollingOptions) -> WalletResult<Self> {
         let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.timeout_secs))
             .user_agent(&options.user_agent);
 
@@ -144,7 +145,9 @@ impl LivePollingIngestor {
     fn api_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_API_URL_MAIN,
-            Chain::Test => WOC_API_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_API_URL_TEST
+            }
         }
     }
 
@@ -242,31 +245,54 @@ impl LivePollingIngestor {
 
         // Find new headers not in last batch
         let last = self.last_headers.read().await;
-        let new_headers: Vec<WocGetHeadersHeader> = headers
+        let mut new_headers: Vec<WocGetHeadersHeader> = headers
             .iter()
             .filter(|h| !last.iter().any(|lh| lh.hash == h.hash))
             .cloned()
             .collect();
         drop(last);
 
+        // Process oldest-to-newest so parents are inserted before children.
+        new_headers.sort_by_key(|h| h.height);
+
         let count = new_headers.len();
+        let storage = self.storage.read().await.clone();
 
         if count > 0 {
-            let mut live = live_headers.write().await;
-
             for woc_header in &new_headers {
                 let header = woc_header_to_block_header(woc_header);
+                if !crate::chaintracks::validate_block_header_pow(&header) {
+                    warn!(
+                        "LivePollingIngestor skipping header at height {} ({}): failed PoW validation",
+                        header.height, header.hash
+                    );
+                    continue;
+                }
+
                 info!(
                     "New block detected: height={}, hash={}",
                     header.height,
-                    &header.hash[..16]
+                    &header.hash[..header.hash.len().min(16)]
                 );
 
+                // Persist into attached storage if configured
+                let live_header = block_header_to_live_header(header.clone());
+                if let Some(ref stor) = storage {
+                    if let Err(e) = stor.insert_header(live_header.clone()).await {
+                        warn!(
+                            "LivePollingIngestor failed to insert header height={}: {}",
+                            header.height, e
+                        );
+                    }
+                }
+
                 // Add to live headers (newest first)
-                live.insert(0, header.clone());
+                {
+                    let mut live = live_headers.write().await;
+                    live.insert(0, header);
+                }
 
                 // Broadcast to subscribers
-                let live_header = block_header_to_live_header(header);
                 let _ = self.sender.send(live_header);
             }
         }

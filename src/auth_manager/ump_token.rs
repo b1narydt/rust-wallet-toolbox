@@ -4,9 +4,17 @@
 //! PushDrop UTXO that stores encrypted key material for multi-factor
 //! authentication (password + presentation key + recovery key).
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 use tracing::warn;
 
+use bsv::primitives::hash::sha256;
+use bsv::primitives::private_key::PrivateKey;
+use bsv::primitives::public_key::PublicKey;
+use bsv::primitives::random::random_bytes;
+use bsv::primitives::signature::Signature;
+use bsv::primitives::symmetric_key::SymmetricKey;
 use bsv::script::locking_script::LockingScript;
 use bsv::script::templates::push_drop::{decode as decode_push_drop, LockPosition, PushDrop};
 use bsv::wallet::interfaces::{
@@ -15,11 +23,9 @@ use bsv::wallet::interfaces::{
 };
 use bsv::wallet::types::{Counterparty, CounterpartyType, Protocol};
 
-use bsv::primitives::hash::sha256;
-use bsv::primitives::random::random_bytes;
-use bsv::primitives::symmetric_key::SymmetricKey;
-
-use crate::auth_manager::cwi_logic::{derive_password_key, xor_keys};
+use crate::auth_manager::cwi_logic::{
+    derive_password_key, validate_password_kdf, wrap_key_with_privileged_key, xor_keys,
+};
 use crate::WalletError;
 
 /// Admin basket name for UMP tokens (matching TS constant).
@@ -202,32 +208,204 @@ fn build_kdf_params_json(kdf: &PasswordKdf) -> String {
     json
 }
 
-/// Look up a UMP token via wallet's list_outputs using a presentation key hash.
+/// Maximum size of any single PushDrop field in a UMP token (1 MiB).
+const MAX_UMP_FIELD_BYTES: usize = 1024 * 1024;
+/// Maximum total payload size across all PushDrop fields in a UMP token (4 MiB).
+const MAX_UMP_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Abstraction for storing and looking up UMP tokens (e.g., via overlay services
+/// or an in-memory store for testing/local environments).
+#[async_trait]
+pub trait UMPTokenInteractor: Send + Sync {
+    /// Look up an existing UMP token by hex-encoded SHA-256 hash of the presentation key.
+    async fn find_by_presentation_key_hash(
+        &self,
+        presentation_key_hash: &str,
+    ) -> Result<Option<UMPToken>, WalletError>;
+
+    /// Look up an existing UMP token by hex-encoded SHA-256 hash of the recovery key.
+    async fn find_by_recovery_key_hash(
+        &self,
+        recovery_key_hash: &str,
+    ) -> Result<Option<UMPToken>, WalletError>;
+
+    /// Publish (store/update) a UMP token.
+    async fn publish_ump_token(&self, token: &UMPToken) -> Result<(), WalletError>;
+}
+
+/// Thread-safe in-memory [`UMPTokenInteractor`] suitable for testing and local
+/// session persistence.
+#[derive(Default)]
+pub struct InMemoryUMPTokenInteractor {
+    tokens: RwLock<Vec<UMPToken>>,
+}
+
+impl InMemoryUMPTokenInteractor {
+    /// Create an empty in-memory UMP token store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create an in-memory store pre-populated with existing UMP tokens.
+    pub fn with_tokens(tokens: Vec<UMPToken>) -> Self {
+        Self {
+            tokens: RwLock::new(tokens),
+        }
+    }
+
+    /// Return the number of stored UMP tokens.
+    pub async fn len(&self) -> usize {
+        self.tokens.read().await.len()
+    }
+
+    /// Return whether the store is empty.
+    pub async fn is_empty(&self) -> bool {
+        self.tokens.read().await.is_empty()
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[async_trait]
+impl UMPTokenInteractor for InMemoryUMPTokenInteractor {
+    async fn find_by_presentation_key_hash(
+        &self,
+        presentation_key_hash: &str,
+    ) -> Result<Option<UMPToken>, WalletError> {
+        let target = presentation_key_hash.to_ascii_lowercase();
+        let guard = self.tokens.read().await;
+        Ok(guard
+            .iter()
+            .rev()
+            .find(|t| bytes_to_hex(&t.presentation_hash) == target)
+            .cloned())
+    }
+
+    async fn find_by_recovery_key_hash(
+        &self,
+        recovery_key_hash: &str,
+    ) -> Result<Option<UMPToken>, WalletError> {
+        let target = recovery_key_hash.to_ascii_lowercase();
+        let guard = self.tokens.read().await;
+        Ok(guard
+            .iter()
+            .rev()
+            .find(|t| bytes_to_hex(&t.recovery_hash) == target)
+            .cloned())
+    }
+
+    async fn publish_ump_token(&self, token: &UMPToken) -> Result<(), WalletError> {
+        if let Some(ref kdf) = token.password_kdf {
+            validate_password_kdf(kdf)?;
+        }
+        let mut guard = self.tokens.write().await;
+        guard.push(token.clone());
+        Ok(())
+    }
+}
+
+/// Strictly decode and cryptographically authenticate a UMP token PushDrop
+/// locking script.
+///
+/// Enforces:
+/// 1. Strict PushDrop decoding (no unauthenticated length-prefixed fallback).
+/// 2. Field count & size bounds (11/12/14/15 data fields + 1 trailing DER sig).
+/// 3. Optional `expected_pubkey` equality against `pd.locking_public_key`.
+/// 4. Trailing field is a valid DER ECDSA signature over `data_fields.concat()`
+///    by `pd.locking_public_key`.
+/// 5. Strict UMP field & KDF parameter validation.
+pub fn decode_authenticated_ump_script(
+    script_bytes: &[u8],
+    expected_pubkey: Option<&PublicKey>,
+) -> Result<UMPToken, WalletError> {
+    let locking_script = LockingScript::from_binary(script_bytes);
+    let pd = decode_push_drop(&locking_script)
+        .map_err(|e| WalletError::Internal(format!("UMP token is not a valid PushDrop: {e}")))?;
+
+    if pd.fields.len() < 12 || pd.fields.len() > 16 {
+        return Err(WalletError::Internal(format!(
+            "Signed UMP PushDrop token must have 12..=16 fields (including signature), got {}",
+            pd.fields.len()
+        )));
+    }
+
+    let mut total_bytes = 0usize;
+    for field in &pd.fields {
+        if field.len() > MAX_UMP_FIELD_BYTES {
+            return Err(WalletError::Internal(
+                "UMP PushDrop field exceeds maximum allowed byte size".to_string(),
+            ));
+        }
+        total_bytes = total_bytes.checked_add(field.len()).ok_or_else(|| {
+            WalletError::Internal("UMP PushDrop total payload size overflow".to_string())
+        })?;
+        if total_bytes > MAX_UMP_TOTAL_BYTES {
+            return Err(WalletError::Internal(
+                "UMP PushDrop total payload exceeds maximum allowed size".to_string(),
+            ));
+        }
+    }
+
+    if let Some(want_pk) = expected_pubkey {
+        if pd.locking_public_key.to_der() != want_pk.to_der() {
+            return Err(WalletError::Internal(
+                "UMP PushDrop locking public key does not match expected wallet key".to_string(),
+            ));
+        }
+    }
+
+    let data_count = pd.fields.len() - 1;
+    let data_fields = &pd.fields[..data_count];
+    let sig_bytes = &pd.fields[data_count];
+    let sig = Signature::from_der(sig_bytes).map_err(|e| {
+        WalletError::Internal(format!(
+            "UMP PushDrop trailing signature is invalid DER: {e}"
+        ))
+    })?;
+
+    let mut signed_payload = Vec::new();
+    for f in data_fields {
+        signed_payload.extend_from_slice(f);
+    }
+
+    let sig_ok = pd
+        .locking_public_key
+        .verify(&signed_payload, &sig)
+        .unwrap_or(false);
+    if !sig_ok {
+        return Err(WalletError::Internal(
+            "UMP PushDrop ECDSA signature verification failed".to_string(),
+        ));
+    }
+
+    decode_ump_token_fields(data_fields)
+}
+
+/// Look up a UMP token via wallet's `list_outputs` using a presentation key hash.
 ///
 /// Queries the `admin user management token` basket with a tag filter matching
-/// the presentation key hash. If an output is found, its locking script is
-/// decoded as a PushDrop to extract UMP token fields.
-///
-/// Returns `None` for new users who have no UMP token on-chain.
-///
-/// # Arguments
-/// * `wallet` - Wallet for making output queries
-/// * `presentation_key_hash` - Hex-encoded SHA-256 hash of the presentation key
+/// the presentation key hash, strictly authenticates the PushDrop script and
+/// its ECDSA signature, verifies `presentation_hash` matches the requested hash,
+/// and validates KDF parameters. Never falls back to unauthenticated
+/// length-prefixed blobs.
 pub async fn lookup_ump_token(
     wallet: &(dyn WalletInterface + Send + Sync),
     presentation_key_hash: &str,
 ) -> Result<Option<UMPToken>, WalletError> {
+    let expected_hash = presentation_key_hash.to_ascii_lowercase();
     let result = wallet
         .list_outputs(
             ListOutputsArgs {
                 basket: UMP_BASKET.to_string(),
-                tags: vec![format!("presentationHash {}", presentation_key_hash)],
+                tags: vec![format!("presentationHash {}", expected_hash)],
                 tag_query_mode: Some(QueryMode::All),
                 include: Some(OutputInclude::LockingScripts),
                 include_custom_instructions: Some(false).into(),
                 include_tags: Some(false).into(),
                 include_labels: Some(false).into(),
-                limit: Some(1),
+                limit: Some(10),
                 offset: None,
                 seek_permission: Some(false).into(),
             },
@@ -236,116 +414,47 @@ pub async fn lookup_ump_token(
         .await
         .map_err(|e| WalletError::Internal(format!("UMP token lookup failed: {e}")))?;
 
-    if result.outputs.is_empty() {
-        return Ok(None);
-    }
+    for output in &result.outputs {
+        let Some(ref script_bytes) = output.locking_script else {
+            warn!("UMP token output has no locking script, skipping");
+            continue;
+        };
 
-    let output = &result.outputs[0];
-    let script_bytes = match &output.locking_script {
-        Some(s) => s.clone(),
-        None => {
-            warn!("UMP token output has no locking script, treating as not found");
-            return Ok(None);
-        }
-    };
-
-    // Parse the locking script as PushDrop to extract fields.
-    let locking_script = LockingScript::from_binary(&script_bytes);
-    match decode_push_drop(&locking_script) {
-        Ok(pd) => match decode_ump_token_fields(&pd.fields) {
+        match decode_authenticated_ump_script(script_bytes, None) {
             Ok(mut token) => {
+                if bytes_to_hex(&token.presentation_hash) != expected_hash {
+                    warn!("UMP token presentation_hash mismatch against lookup tag, rejecting");
+                    continue;
+                }
                 token.current_outpoint = Some(output.outpoint.clone());
-                Ok(Some(token))
+                return Ok(Some(token));
             }
             Err(e) => {
-                warn!("Failed to decode UMP token fields: {}", e);
-                Ok(None)
-            }
-        },
-        Err(e) => {
-            // PushDrop parsing failed -- may be length-prefixed format from
-            // older code path. Try length-prefixed fallback.
-            warn!(
-                "PushDrop decode failed ({}), trying length-prefixed fallback",
-                e
-            );
-            match parse_length_prefixed_fields(&script_bytes) {
-                Some(fields) if fields.len() >= 11 => match decode_ump_token_fields(&fields) {
-                    Ok(mut token) => {
-                        token.current_outpoint = Some(output.outpoint.clone());
-                        Ok(Some(token))
-                    }
-                    Err(e2) => {
-                        warn!("Length-prefixed decode also failed: {}", e2);
-                        Ok(None)
-                    }
-                },
-                _ => {
-                    warn!("UMP token script could not be parsed in any format");
-                    Ok(None)
-                }
+                warn!("Rejecting invalid/unauthenticated UMP token output: {e}");
             }
         }
     }
+
+    Ok(None)
 }
 
-/// Parse length-prefixed fields from a byte buffer (fallback for non-PushDrop scripts).
+/// Create a new UMP token as a signed PushDrop UTXO on-chain.
 ///
-/// Format: repeated [u32 LE length][field bytes].
-fn parse_length_prefixed_fields(data: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut fields = Vec::new();
-    let mut pos = 0;
-    while pos + 4 <= data.len() {
-        let len =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if pos + len > data.len() {
-            return None;
-        }
-        fields.push(data[pos..pos + len].to_vec());
-        pos += len;
-    }
-    if fields.is_empty() {
-        None
-    } else {
-        Some(fields)
-    }
-}
-
-/// Create a new UMP token as a PushDrop UTXO on-chain.
-///
-/// Encodes UMP token fields into a PushDrop locking script, then calls
-/// `wallet.create_action()` to publish the output in the admin basket with
-/// the presentation hash as a tag for lookup.
-///
-/// # Arguments
-/// * `wallet` - Wallet to create the action with
-/// * `token` - The UMP token data to encode in the PushDrop output
-/// * `admin_originator` - Admin domain for the protocol key derivation
+/// Validates KDF parameters, encodes UMP token fields into a PushDrop locking
+/// script with `include_signature = true` (appending a DER ECDSA signature over
+/// all data fields by the wallet-derived locking key), and publishes the output
+/// in the admin basket with the presentation hash as a lookup tag.
 pub async fn create_ump_token(
     wallet: &(dyn WalletInterface + Send + Sync),
     token: &UMPToken,
     admin_originator: &str,
 ) -> Result<(), WalletError> {
-    let fields = encode_ump_token_fields(token);
+    if let Some(ref kdf) = token.password_kdf {
+        validate_password_kdf(kdf)?;
+    }
 
-    // Lock to a key the WALLET derives under the UMP protocol, keyed on the
-    // presentation hash — so the holder of the wallet can actually spend (i.e.
-    // update or revoke) the token later.
-    //
-    // This previously called `PrivateKey::from_random()` and threw the key away.
-    // The comment claimed it was "a deterministic key derived from the presentation
-    // hash so the token can be spent later"; it was neither derived nor retained,
-    // so every UMP token ever minted was locked to a random key nobody holds and is
-    // PERMANENTLY UNSPENDABLE. The old `PushDrop::lock()` demanded a raw PrivateKey
-    // that `WalletInterface` cannot expose, and this was the workaround.
-    // bsv-sdk 0.3 makes PushDrop wallet-driven, so the real derivation is now
-    // expressible.
-    let key_id: String = token
-        .presentation_hash
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let fields = encode_ump_token_fields(token);
+    let key_id = bytes_to_hex(&token.presentation_hash);
 
     let locking_script = PushDrop::new(wallet, Some(admin_originator.to_string()))
         .lock(
@@ -360,21 +469,9 @@ pub async fn create_ump_token(
                 public_key: None,
             },
             false,
-            // include_signature = FALSE, deliberately, unlike most PushDrop callers.
-            //
-            // The UMP field layout is positional and open-ended: `decode_ump_token_fields`
-            // reads `fields[11]` as the OPTIONAL `profiles_encrypted`. A token without
-            // profiles has 11 fields, so an appended signature would land at index 11
-            // and be silently misread as profiles data. Every UMP token already on
-            // chain was minted without one (the old lock never appended a signature),
-            // so 11/12 is the established wire layout.
-            //
-            // Spending is still gated: the script's OP_CHECKSIG binds it to the
-            // wallet-derived key above. The signature field is a data attestation, not
-            // the spend guard — dropping it costs nothing here and keeps the wire
-            // stable. If UMP ever needs one, the field list must become
-            // self-describing first.
-            false,
+            // Sign the token data fields with the locking key so readers can
+            // cryptographically authenticate the UMP token payload.
+            true,
             LockPosition::Before,
         )
         .await
@@ -382,13 +479,6 @@ pub async fn create_ump_token(
             WalletError::Internal(format!("Failed to create UMP token locking script: {e}"))
         })?;
     let script_bytes = locking_script.to_binary();
-
-    // Build a tag from the presentation hash for lookup.
-    let presentation_hash_hex: String = token
-        .presentation_hash
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
 
     wallet
         .create_action(
@@ -402,7 +492,7 @@ pub async fn create_ump_token(
                     output_description: "UMP token PushDrop output".to_string(),
                     basket: Some(UMP_BASKET.to_string()),
                     custom_instructions: None,
-                    tags: Some(vec![format!("presentationHash {}", presentation_hash_hex)]),
+                    tags: Some(vec![format!("presentationHash {}", key_id)]),
                 }]),
                 lock_time: None,
                 version: None,
@@ -421,13 +511,34 @@ pub async fn create_ump_token(
     Ok(())
 }
 
-/// Decode PushDrop script chunks into a UMPToken struct.
+/// Strictly parse an optional `u32` JSON integer field (rejecting non-integers,
+/// negative numbers, and `u32` overflow).
+fn parse_optional_u32_json(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u32>, WalletError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                WalletError::Internal(format!(
+                    "UMP KDF param {key:?} must be a non-negative integer"
+                ))
+            })?;
+            let narrowed = u32::try_from(n).map_err(|_| {
+                WalletError::Internal(format!("UMP KDF param {key:?} overflows u32: {n}"))
+            })?;
+            Ok(Some(narrowed))
+        }
+    }
+}
+
+/// Decode PushDrop data fields (excluding any trailing signature) into a `UMPToken`.
 ///
-/// Expects at least 11 fields in the standard UMP token order.
-/// Field 11 (profiles_encrypted) is optional.
-///
-/// # Arguments
-/// * `fields` - Ordered byte array fields extracted from a PushDrop script
+/// Accepts strictly 11 (legacy without profiles), 12 (legacy with profiles),
+/// 14 (v3 without profiles), or 15 (v3 with profiles) data fields. For v3 tokens,
+/// strictly parses and validates `password_kdf` against DoS/downgrade bounds
+/// (never silently downgrading malformed v3 KDF metadata to legacy PBKDF2).
 pub fn decode_ump_token_fields(fields: &[Vec<u8>]) -> Result<UMPToken, WalletError> {
     if fields.len() < 11 {
         return Err(WalletError::Internal(format!(
@@ -435,20 +546,36 @@ pub fn decode_ump_token_fields(fields: &[Vec<u8>]) -> Result<UMPToken, WalletErr
             fields.len()
         )));
     }
+    if !matches!(fields.len(), 11 | 12 | 14 | 15) {
+        return Err(WalletError::Internal(format!(
+            "UMP token has unsupported field count {} (expected 11, 12, 14, or 15)",
+            fields.len()
+        )));
+    }
 
     // v3 metadata detection mirrors TS `parseLookupAnswer`: the single-byte
-    // version field (value 3) sits at index 12 when profilesEncrypted is present,
-    // otherwise at index 11.
-    let has_v3_with_profiles =
-        fields.len() >= 15 && fields[12].len() == 1 && fields[12][0] == UMP_VERSION_V3;
-    let has_v3_without_profiles =
-        fields.len() >= 14 && fields[11].len() == 1 && fields[11][0] == UMP_VERSION_V3;
-    let kdf_version_index = if has_v3_with_profiles {
-        Some(12)
-    } else if has_v3_without_profiles {
-        Some(11)
-    } else {
-        None
+    // version field (value 3) sits at index 12 when profilesEncrypted is present
+    // (15 fields), or at index 11 when profilesEncrypted is absent (14 fields).
+    let (has_profiles_field, kdf_version_index) = match fields.len() {
+        11 => (false, None),
+        12 => (true, None),
+        14 => {
+            if fields[11].len() != 1 || fields[11][0] != UMP_VERSION_V3 {
+                return Err(WalletError::Internal(
+                    "14-field UMP token must carry version=3 at field index 11".to_string(),
+                ));
+            }
+            (false, Some(11))
+        }
+        15 => {
+            if fields[12].len() != 1 || fields[12][0] != UMP_VERSION_V3 {
+                return Err(WalletError::Internal(
+                    "15-field UMP token must carry version=3 at field index 12".to_string(),
+                ));
+            }
+            (true, Some(12))
+        }
+        _ => unreachable!(),
     };
 
     let mut token = UMPToken {
@@ -469,46 +596,44 @@ pub fn decode_ump_token_fields(fields: &[Vec<u8>]) -> Result<UMPToken, WalletErr
         current_outpoint: None,
     };
 
-    // profilesEncrypted (index 11) is present unless index 11 is actually the v3
-    // version byte (the without-profiles layout).
-    let has_profiles_field =
-        has_v3_with_profiles || (!has_v3_without_profiles && fields.get(11).is_some());
-    if has_profiles_field {
-        if let Some(profiles) = fields.get(11) {
-            if !profiles.is_empty() {
-                token.profiles_encrypted = Some(profiles.clone());
-            }
-        }
+    if has_profiles_field && !fields[11].is_empty() {
+        token.profiles_encrypted = Some(fields[11].clone());
     }
 
     if let Some(vi) = kdf_version_index {
         token.ump_version = Some(fields[vi][0]);
-        if let (Some(algorithm_field), Some(params_field)) =
-            (fields.get(vi + 1), fields.get(vi + 2))
-        {
-            let algorithm = String::from_utf8_lossy(algorithm_field).to_string();
-            if let Ok(params) = serde_json::from_slice::<serde_json::Value>(params_field) {
-                token.password_kdf = Some(PasswordKdf {
-                    algorithm,
-                    iterations: params
-                        .get("iterations")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32,
-                    memory_kib: params
-                        .get("memoryKiB")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
-                    parallelism: params
-                        .get("parallelism")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
-                    hash_length: params
-                        .get("hashLength")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as u32),
-                });
-            }
-        }
+        let algorithm_field = &fields[vi + 1];
+        let params_field = &fields[vi + 2];
+
+        let algorithm = std::str::from_utf8(algorithm_field)
+            .map_err(|_| {
+                WalletError::Internal("UMP v3 KDF algorithm field is not valid UTF-8".to_string())
+            })?
+            .to_string();
+
+        let params_val: serde_json::Value = serde_json::from_slice(params_field).map_err(|e| {
+            WalletError::Internal(format!("UMP v3 KDF params field is invalid JSON: {e}"))
+        })?;
+        let obj = params_val.as_object().ok_or_else(|| {
+            WalletError::Internal("UMP v3 KDF params must be a JSON object".to_string())
+        })?;
+
+        let iterations = parse_optional_u32_json(obj, "iterations")?.ok_or_else(|| {
+            WalletError::Internal("UMP v3 KDF params missing required 'iterations'".to_string())
+        })?;
+        let memory_kib = parse_optional_u32_json(obj, "memoryKiB")?;
+        let parallelism = parse_optional_u32_json(obj, "parallelism")?;
+        let hash_length = parse_optional_u32_json(obj, "hashLength")?;
+
+        let kdf = PasswordKdf {
+            algorithm,
+            iterations,
+            memory_kib,
+            parallelism,
+            hash_length,
+        };
+        validate_password_kdf(&kdf)?;
+        token.password_kdf = Some(kdf);
     }
 
     Ok(token)
@@ -516,17 +641,15 @@ pub fn decode_ump_token_fields(fields: &[Vec<u8>]) -> Result<UMPToken, WalletErr
 
 /// Build a new-user UMP v3 token bound to a presentation key + password.
 ///
-/// Ports the TS `handleNewUserPassword` key schedule: a random root primary key is
-/// encrypted under `SymmetricKey(XOR(presentationKey, passwordKey))` (plus the
-/// recovery/privileged variants), so the root can be recovered only with the
-/// password factor — never from the presentation key alone. `password_key` is
-/// derived from `kdf` (Argon2id for v3, PBKDF2 for legacy).
-///
-/// Note: the three `*_key_encrypted` fields are wrapped here with the root
-/// privileged key via `SymmetricKey`. TS wraps them through the BRC-2
-/// `PrivilegedKeyManager` ("admin key wrapping"), which is not yet ported; those
-/// fields feed only the recovery/privileged flows (out of scope for the WAB/UMP
-/// root-derivation parity), so a symmetric wrap keeps the token well-formed.
+/// Ports the TS `handleNewUserPassword` key schedule:
+/// - Validates `kdf` bounds via [`validate_password_kdf`].
+/// - Generates valid secp256k1 32-byte `root_primary_key` and `root_privileged_key`.
+/// - Encrypts `root_primary_key` and `root_privileged_key` under the multi-factor
+///   XOR symmetric keys so the root can be recovered only with the password (or
+///   recovery) factor.
+/// - Wraps `presentation_key_encrypted`, `password_key_encrypted`, and
+///   `recovery_key_encrypted` via BRC-2 `ProtoWallet` key derivation
+///   (`[2, "admin key wrapping"]`, `key_id = "1"`, `Self_`) using `root_privileged_key`.
 pub fn build_new_user_ump_token(
     presentation_key: &[u8],
     password: &[u8],
@@ -538,6 +661,7 @@ pub fn build_new_user_ump_token(
             presentation_key.len()
         )));
     }
+    validate_password_kdf(kdf)?;
 
     let recovery_key = random_bytes(32);
     let password_salt = random_bytes(32);
@@ -548,14 +672,17 @@ pub fn build_new_user_ump_token(
             password_key.len()
         )));
     }
-    let root_primary_key = random_bytes(32);
-    let root_privileged_key = random_bytes(32);
+    let root_primary_key = PrivateKey::from_random()
+        .map_err(|e| WalletError::Internal(format!("Failed to generate root primary key: {e}")))?
+        .to_bytes();
+    let root_privileged_key = PrivateKey::from_random()
+        .map_err(|e| WalletError::Internal(format!("Failed to generate root privileged key: {e}")))?
+        .to_bytes();
 
     let presentation_password = sym_key(&xor_keys(presentation_key, &password_key))?;
     let presentation_recovery = sym_key(&xor_keys(presentation_key, &recovery_key))?;
     let recovery_password = sym_key(&xor_keys(&recovery_key, &password_key))?;
     let primary_password = sym_key(&xor_keys(&root_primary_key, &password_key))?;
-    let privileged_wrap = sym_key(&root_privileged_key)?;
 
     let enc = |sym: &SymmetricKey, pt: &[u8]| -> Result<Vec<u8>, WalletError> {
         sym.encrypt(pt)
@@ -571,9 +698,12 @@ pub fn build_new_user_ump_token(
         presentation_recovery_privileged: enc(&presentation_recovery, &root_privileged_key)?,
         presentation_hash: sha256(presentation_key).to_vec(),
         recovery_hash: sha256(&recovery_key).to_vec(),
-        presentation_key_encrypted: enc(&privileged_wrap, presentation_key)?,
-        password_key_encrypted: enc(&privileged_wrap, &password_key)?,
-        recovery_key_encrypted: enc(&privileged_wrap, &recovery_key)?,
+        presentation_key_encrypted: wrap_key_with_privileged_key(
+            &root_privileged_key,
+            presentation_key,
+        )?,
+        password_key_encrypted: wrap_key_with_privileged_key(&root_privileged_key, &password_key)?,
+        recovery_key_encrypted: wrap_key_with_privileged_key(&root_privileged_key, &recovery_key)?,
         profiles_encrypted: None,
         ump_version: Some(UMP_VERSION_V3),
         password_kdf: Some(kdf.clone()),
@@ -697,7 +827,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pushdrop_encode_decode_roundtrip() {
-        // Verify that encoding as PushDrop and decoding recovers fields.
+        // Verify that encoding as a signed PushDrop and authenticating recovers fields.
         let token = UMPToken {
             password_salt: vec![0xAA; 16],
             password_presentation_primary: vec![0xBB; 32],
@@ -718,9 +848,6 @@ mod tests {
 
         let fields = encode_ump_token_fields(&token);
 
-        // Lock the way production does: through a wallet, and WITHOUT the appended
-        // signature field (see `create_ump_token` — an extra field would land at
-        // index 11 and be misread as `profiles_encrypted`).
         let w = bsv::wallet::proto_wallet::ProtoWallet::new(
             bsv::primitives::private_key::PrivateKey::from_bytes(&[0x44u8; 32]).unwrap(),
         );
@@ -737,51 +864,71 @@ mod tests {
                     public_key: None,
                 },
                 false,
-                false,
+                true,
                 LockPosition::Before,
             )
             .await
             .expect("PushDrop lock should succeed");
 
-        let decoded_pd = decode_push_drop(&script).expect("PushDrop decode should succeed");
-        assert_eq!(
-            decoded_pd.fields.len(),
-            fields.len(),
-            "no signature field: an 11-field token must decode as 11, or `profiles_encrypted` \
-             would pick up the signature"
-        );
-        for (i, (original, decoded)) in fields.iter().zip(decoded_pd.fields.iter()).enumerate() {
-            assert_eq!(original, decoded, "field {i} mismatch");
-        }
-
-        let decoded_token =
-            decode_ump_token_fields(&decoded_pd.fields).expect("UMP token decode should succeed");
+        let decoded_token = decode_authenticated_ump_script(&script.to_binary(), None)
+            .expect("Authenticated UMP PushDrop decode should succeed");
         assert_eq!(decoded_token.password_salt, token.password_salt);
         assert_eq!(decoded_token.presentation_hash, token.presentation_hash);
+        assert!(
+            decoded_token.profiles_encrypted.is_none(),
+            "trailing DER signature must be stripped and not misread as profiles_encrypted"
+        );
+
+        // Unsigned PushDrop script (include_signature = false) MUST be rejected.
+        let unsigned_script = PushDrop::new(&w, None)
+            .lock(
+                fields,
+                Protocol {
+                    security_level: UMP_PROTOCOL_SECURITY_LEVEL,
+                    protocol: UMP_PROTOCOL_NAME.to_string(),
+                },
+                "test-key-id",
+                Counterparty {
+                    counterparty_type: CounterpartyType::Self_,
+                    public_key: None,
+                },
+                false,
+                false,
+                LockPosition::Before,
+            )
+            .await
+            .unwrap();
+        assert!(
+            decode_authenticated_ump_script(&unsigned_script.to_binary(), None).is_err(),
+            "unsigned PushDrop UMP script must be rejected"
+        );
     }
 
     #[test]
-    fn test_parse_length_prefixed_fields() {
-        // Build length-prefixed data manually.
-        let field1 = vec![0x01, 0x02, 0x03];
-        let field2 = vec![0x04, 0x05];
-        let mut data = Vec::new();
-        data.extend_from_slice(&(field1.len() as u32).to_le_bytes());
-        data.extend_from_slice(&field1);
-        data.extend_from_slice(&(field2.len() as u32).to_le_bytes());
-        data.extend_from_slice(&field2);
+    fn test_decode_ump_rejects_oom_and_downgrade_kdf_params() {
+        let mut fields: Vec<Vec<u8>> = (0..11).map(|i| vec![i as u8; 16]).collect();
+        fields.push(vec![UMP_VERSION_V3]);
+        fields.push(KDF_ALGORITHM_ARGON2ID.as_bytes().to_vec());
+        fields.push(
+            br#"{"iterations":7,"memoryKiB":10000000,"parallelism":1,"hashLength":32}"#.to_vec(),
+        );
+        assert!(
+            decode_ump_token_fields(&fields).is_err(),
+            "10 GiB Argon2id memoryKiB must be rejected"
+        );
 
-        let fields = parse_length_prefixed_fields(&data).expect("should parse");
-        assert_eq!(fields.len(), 2);
-        assert_eq!(fields[0], field1);
-        assert_eq!(fields[1], field2);
-    }
+        fields[13] =
+            br#"{"iterations":0,"memoryKiB":65536,"parallelism":1,"hashLength":32}"#.to_vec();
+        assert!(
+            decode_ump_token_fields(&fields).is_err(),
+            "iterations=0 downgrade must be rejected"
+        );
 
-    #[test]
-    fn test_parse_length_prefixed_fields_truncated() {
-        let data = vec![0x05, 0x00, 0x00, 0x00, 0x01, 0x02]; // claims 5 bytes, only has 2
-        let result = parse_length_prefixed_fields(&data);
-        assert!(result.is_none());
+        fields[13] = b"not valid json".to_vec();
+        assert!(
+            decode_ump_token_fields(&fields).is_err(),
+            "malformed v3 KDF JSON must fail closed rather than downgrade to PBKDF2"
+        );
     }
 
     #[test]
@@ -793,7 +940,9 @@ mod tests {
 
     #[test]
     fn test_v3_ump_token_argon2id_roundtrip_ts_params() {
-        use super::super::cwi_logic::derive_root_primary_key;
+        use super::super::cwi_logic::{
+            derive_root_primary_key, derive_root_privileged_key, unwrap_key_with_privileged_key,
+        };
 
         // TS-matching Argon2id defaults (7 iters, 128 MiB, parallelism 1, 32-byte key).
         let kdf = PasswordKdf::argon2id_default();
@@ -839,10 +988,17 @@ mod tests {
             "{\"iterations\":7,\"memoryKiB\":131072,\"parallelism\":1,\"hashLength\":32}"
         );
 
-        // The root primary key recovers only via presentation key + password
-        // through the Argon2id KDF path.
+        // The root primary & privileged keys recover via presentation key + password
+        // through the Argon2id KDF path, and presentation_key_encrypted unwraps via BRC-2.
         let root = derive_root_primary_key(&token, &presentation_key, password)
             .expect("root must recover with presentation key + password");
         assert_eq!(root.len(), 32);
+        let priv_key = derive_root_privileged_key(&token, &root, password)
+            .expect("privileged key must recover with root + password");
+        assert_eq!(priv_key.len(), 32);
+        let unwrapped_pres =
+            unwrap_key_with_privileged_key(&priv_key, &token.presentation_key_encrypted)
+                .expect("BRC-2 admin key wrapping unwrap must recover presentation key");
+        assert_eq!(unwrapped_pres, presentation_key);
     }
 }

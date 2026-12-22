@@ -10,7 +10,7 @@ use std::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::chaintracks::{
-    add_work, calculate_work, is_more_work, BlockHeader, ChaintracksStorage,
+    add_work, calculate_work, is_more_work, BaseBlockHeader, BlockHeader, ChaintracksStorage,
     ChaintracksStorageIngest, ChaintracksStorageQuery, HeightRange, InsertHeaderResult,
     LiveBlockHeader,
 };
@@ -71,14 +71,25 @@ impl SqliteStorage {
     /// header reads and writes queue instead of failing with SQLITE_BUSY
     /// (the pool holds multiple connections that can all write).
     async fn connect_pool(database_url: &str) -> WalletResult<Pool<Sqlite>> {
-        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
         use std::str::FromStr;
 
-        let opts = SqliteConnectOptions::from_str(database_url)?
-            .journal_mode(SqliteJournalMode::Wal)
+        let is_memory = database_url.contains(":memory:");
+        let mut opts = SqliteConnectOptions::from_str(database_url)?
             .busy_timeout(std::time::Duration::from_secs(30))
             .create_if_missing(true);
-        Ok(SqlitePool::connect_with(opts).await?)
+        if !is_memory {
+            opts = opts.journal_mode(SqliteJournalMode::Wal);
+        }
+        let pool = if is_memory {
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await?
+        } else {
+            SqlitePool::connect_with(opts).await?
+        };
+        Ok(pool)
     }
 
     /// Open in-memory database (for testing)
@@ -174,12 +185,17 @@ impl SqliteStorage {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_bulk_headers_hash ON chaintracks_bulk_headers(hash)",
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
     }
 
-    /// Serialize the six raw header fields into the canonical 80-byte layout,
-    /// matching the byte order used by the live-header path so live and bulk
-    /// bytes are interchangeable within this backend.
+    /// Serialize the six raw header fields into the canonical 80-byte Bitcoin wire layout
+    /// (with `previous_hash` and `merkle_root` reversed to internal little-endian order).
     fn header_fields_to_bytes(
         version: u32,
         previous_hash: &str,
@@ -188,22 +204,15 @@ impl SqliteStorage {
         bits: u32,
         nonce: u32,
     ) -> [u8; 80] {
-        let mut buf = [0u8; 80];
-        buf[0..4].copy_from_slice(&version.to_le_bytes());
-        if let Ok(prev) = hex::decode(previous_hash) {
-            if prev.len() == 32 {
-                buf[4..36].copy_from_slice(&prev);
-            }
+        BaseBlockHeader {
+            version,
+            previous_hash: previous_hash.to_string(),
+            merkle_root: merkle_root.to_string(),
+            time,
+            bits,
+            nonce,
         }
-        if let Ok(merkle) = hex::decode(merkle_root) {
-            if merkle.len() == 32 {
-                buf[36..68].copy_from_slice(&merkle);
-            }
-        }
-        buf[68..72].copy_from_slice(&time.to_le_bytes());
-        buf[72..76].copy_from_slice(&bits.to_le_bytes());
-        buf[76..80].copy_from_slice(&nonce.to_le_bytes());
-        buf
+        .to_bytes()
     }
 
     /// Map a database row to LiveBlockHeader
@@ -256,35 +265,122 @@ impl SqliteStorage {
         Ok(row.map(|r| Self::row_to_header(&r)))
     }
 
-    /// Set the chain tip (clears old tip, sets new tip)
-    async fn set_tip(&self, header_id: i64) -> WalletResult<()> {
-        // Clear old tip
-        sqlx::query("UPDATE chaintracks_live_headers SET is_chain_tip = 0 WHERE is_chain_tip = 1")
-            .execute(&self.pool)
-            .await?;
+    /// Fetch the parent header of `header` inside an active SQLite transaction.
+    async fn fetch_parent_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        header: &LiveBlockHeader,
+    ) -> WalletResult<Option<LiveBlockHeader>> {
+        if let Some(prev_id) = header.previous_header_id {
+            let row = sqlx::query("SELECT * FROM chaintracks_live_headers WHERE header_id = ?")
+                .bind(prev_id as i64)
+                .fetch_optional(&mut **tx)
+                .await?;
+            if let Some(r) = row {
+                return Ok(Some(Self::row_to_header(&r)));
+            }
+        }
+        if header.previous_hash != "0".repeat(64) && !header.previous_hash.is_empty() {
+            let row = sqlx::query("SELECT * FROM chaintracks_live_headers WHERE hash = ?")
+                .bind(&header.previous_hash)
+                .fetch_optional(&mut **tx)
+                .await?;
+            return Ok(row.map(|r| Self::row_to_header(&r)));
+        }
+        Ok(None)
+    }
 
-        // Set new tip
-        sqlx::query("UPDATE chaintracks_live_headers SET is_chain_tip = 1 WHERE header_id = ?")
-            .bind(header_id)
-            .execute(&self.pool)
-            .await?;
+    /// Find the common ancestor of two live headers inside an active SQLite transaction.
+    async fn find_common_ancestor_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        header1: &LiveBlockHeader,
+        header2: &LiveBlockHeader,
+    ) -> WalletResult<Option<LiveBlockHeader>> {
+        let mut h1 = Some(header1.clone());
+        let mut h2 = Some(header2.clone());
+
+        let mut steps: u32 = 0;
+        let max_steps = self.reorg_height_threshold.saturating_mul(2).max(1);
+
+        while let (Some(ref a), Some(ref b)) = (&h1, &h2) {
+            if a.hash == b.hash {
+                return Ok(h1);
+            }
+            steps += 1;
+            if steps > max_steps {
+                return Ok(None);
+            }
+
+            match a.height.cmp(&b.height) {
+                std::cmp::Ordering::Greater => {
+                    h1 = Self::fetch_parent_tx(tx, a).await?;
+                }
+                std::cmp::Ordering::Less => {
+                    h2 = Self::fetch_parent_tx(tx, b).await?;
+                }
+                std::cmp::Ordering::Equal => {
+                    h1 = Self::fetch_parent_tx(tx, a).await?;
+                    h2 = Self::fetch_parent_tx(tx, b).await?;
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Set the chain tip inside an active SQLite transaction (clears old tip, sets new tip active).
+    async fn set_tip_tx(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        header_id: i64,
+    ) -> WalletResult<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE chaintracks_live_headers SET is_chain_tip = 0, updated_at = ? WHERE is_chain_tip = 1",
+        )
+        .bind(&now)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE chaintracks_live_headers SET is_chain_tip = 1, is_active = 1, updated_at = ? WHERE header_id = ?",
+        )
+        .bind(&now)
+        .bind(header_id)
+        .execute(&mut **tx)
+        .await?;
 
         Ok(())
     }
 
-    /// Handle a chain reorganization
-    async fn handle_reorg(
+    /// Handle a chain reorganization atomically inside `tx`.
+    ///
+    /// Precondition: `new_tip` has already been inserted with `is_active = 0` so it
+    /// is never selected or deactivated as part of the old active chain.
+    ///
+    /// Returns `Ok(None)` if no common ancestor is found (caller must abort tip switch
+    /// without deactivating the active chain). Returns `Ok(Some(deactivated))` on success.
+    async fn handle_reorg_tx(
         &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         new_tip: &LiveBlockHeader,
         old_tip: &LiveBlockHeader,
-    ) -> WalletResult<Vec<LiveBlockHeader>> {
+    ) -> WalletResult<Option<Vec<LiveBlockHeader>>> {
+        let ancestor = match self.find_common_ancestor_tx(tx, new_tip, old_tip).await? {
+            Some(a) => a,
+            None => {
+                warn!(
+                    "Reorg aborted: no common ancestor found between old tip {} (h={}) and candidate {} (h={})",
+                    old_tip.hash, old_tip.height, new_tip.hash, new_tip.height
+                );
+                return Ok(None);
+            }
+        };
+        let ancestor_height = ancestor.height;
+        let now = Utc::now().to_rfc3339();
         let mut deactivated = Vec::new();
 
-        // Find common ancestor
-        let ancestor = self.find_common_ancestor(new_tip, old_tip).await?;
-        let ancestor_height = ancestor.as_ref().map(|a| a.height).unwrap_or(0);
-
-        // Deactivate old chain from tip down to ancestor
+        // Deactivate old active chain strictly above ancestor_height.
+        // Because new_tip was inserted with is_active = 0, it will never appear here.
         let old_chain_rows = sqlx::query(
             r#"
             SELECT * FROM chaintracks_live_headers
@@ -293,43 +389,41 @@ impl SqliteStorage {
             "#,
         )
         .bind(ancestor_height as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await?;
 
         for row in old_chain_rows {
             let header = Self::row_to_header(&row);
+            if header.header_id == new_tip.header_id {
+                continue;
+            }
             deactivated.push(header.clone());
 
-            sqlx::query("UPDATE chaintracks_live_headers SET is_active = 0 WHERE header_id = ?")
-                .bind(header.header_id.map(|v| v as i64))
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE chaintracks_live_headers SET is_active = 0, is_chain_tip = 0, updated_at = ? WHERE header_id = ?",
+            )
+            .bind(&now)
+            .bind(header.header_id.map(|v| v as i64))
+            .execute(&mut **tx)
+            .await?;
         }
 
-        // Activate new chain from new_tip down to ancestor
-        // Walk back from new_tip following previous_header_id
+        // Activate new chain from new_tip down to ancestor (exclusive).
         let mut current = Some(new_tip.clone());
         while let Some(header) = current {
-            if header.height <= ancestor_height {
+            if header.height <= ancestor_height || header.hash == ancestor.hash {
                 break;
             }
 
-            sqlx::query("UPDATE chaintracks_live_headers SET is_active = 1 WHERE header_id = ?")
-                .bind(header.header_id.map(|v| v as i64))
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE chaintracks_live_headers SET is_active = 1, updated_at = ? WHERE header_id = ?",
+            )
+            .bind(&now)
+            .bind(header.header_id.map(|v| v as i64))
+            .execute(&mut **tx)
+            .await?;
 
-            // Get previous header
-            if let Some(prev_id) = header.previous_header_id {
-                let row = sqlx::query("SELECT * FROM chaintracks_live_headers WHERE header_id = ?")
-                    .bind(prev_id as i64)
-                    .fetch_optional(&self.pool)
-                    .await?;
-
-                current = row.map(|r| Self::row_to_header(&r));
-            } else {
-                current = None;
-            }
+            current = Self::fetch_parent_tx(tx, &header).await?;
         }
 
         info!(
@@ -338,7 +432,7 @@ impl SqliteStorage {
             new_tip.height
         );
 
-        Ok(deactivated)
+        Ok(Some(deactivated))
     }
 
     /// Get live header count
@@ -774,6 +868,17 @@ impl ChaintracksStorageQuery for SqliteStorage {
         Ok(row.map(|r| Self::row_to_header(&r)))
     }
 
+    async fn find_header_for_block_hash(&self, hash: &str) -> WalletResult<Option<BlockHeader>> {
+        if let Some(live) = self.find_live_header_for_block_hash(hash).await? {
+            return Ok(Some(BlockHeader::from(live)));
+        }
+        let bulk = sqlx::query("SELECT * FROM chaintracks_bulk_headers WHERE hash = ? LIMIT 1")
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(bulk.map(|r| Self::bulk_row_to_header(&r)))
+    }
+
     async fn find_live_header_for_merkle_root(
         &self,
         merkle_root: &str,
@@ -1003,9 +1108,15 @@ impl ChaintracksStorageQuery for SqliteStorage {
 #[async_trait]
 impl ChaintracksStorageIngest for SqliteStorage {
     async fn insert_header(&self, mut header: LiveBlockHeader) -> WalletResult<InsertHeaderResult> {
-        // Check for duplicate
-        let existing = self.find_live_header_for_block_hash(&header.hash).await?;
+        let mut tx = self.pool.begin().await?;
+
+        // Check for duplicate inside transaction
+        let existing = sqlx::query("SELECT 1 FROM chaintracks_live_headers WHERE hash = ? LIMIT 1")
+            .bind(&header.hash)
+            .fetch_optional(&mut *tx)
+            .await?;
         if existing.is_some() {
+            tx.rollback().await?;
             return Ok(InsertHeaderResult {
                 added: false,
                 dupe: true,
@@ -1013,10 +1124,13 @@ impl ChaintracksStorageIngest for SqliteStorage {
             });
         }
 
-        // Find previous header
-        let previous_header = if header.previous_hash != "0".repeat(64) {
-            self.find_live_header_for_block_hash(&header.previous_hash)
-                .await?
+        // Find previous header inside transaction
+        let previous_header = if header.height > 0 || header.previous_hash != "0".repeat(64) {
+            let row = sqlx::query("SELECT * FROM chaintracks_live_headers WHERE hash = ?")
+                .bind(&header.previous_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+            row.map(|r| Self::row_to_header(&r))
         } else {
             None
         };
@@ -1035,8 +1149,17 @@ impl ChaintracksStorageIngest for SqliteStorage {
             .as_ref()
             .and_then(|h| h.header_id.map(|v| v as i64));
 
-        // Get current tip
-        let current_tip = self.get_tip().await?;
+        // Get current tip inside transaction
+        let current_tip = sqlx::query(
+            r#"
+            SELECT * FROM chaintracks_live_headers
+            WHERE is_chain_tip = 1
+            LIMIT 1
+            "#,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|r| Self::row_to_header(&r));
 
         // Determine if this becomes the new tip. Fork choice is by cumulative
         // work, not height (TS `isMoreWork(chainWork, priorTip.chainWork)`).
@@ -1045,7 +1168,9 @@ impl ChaintracksStorageIngest for SqliteStorage {
             Some(tip) => is_more_work(&header.chain_work, &tip.chain_work),
         };
 
-        // Insert the header
+        // Insert the header with is_active = 0, is_chain_tip = 0 BEFORE handle_reorg_tx so
+        // reorg deactivation queries (`WHERE is_active = 1 AND height > ancestor`) NEVER match
+        // or deactivate the newly inserted tip.
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
             r#"
@@ -1054,14 +1179,12 @@ impl ChaintracksStorageIngest for SqliteStorage {
                 hash, chain_work, version, merkle_root, time, bits, nonce,
                 created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(previous_header_id_i64)
         .bind(&header.previous_hash)
         .bind(header.height as i64)
-        .bind(if becomes_tip { 1 } else { 0 })
-        .bind(if becomes_tip { 1 } else { 0 })
         .bind(&header.hash)
         .bind(&header.chain_work)
         .bind(header.version as i64)
@@ -1071,7 +1194,7 @@ impl ChaintracksStorageIngest for SqliteStorage {
         .bind(header.nonce as i64)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         let header_id = result.last_insert_rowid();
@@ -1082,33 +1205,42 @@ impl ChaintracksStorageIngest for SqliteStorage {
             added: true,
             no_prev: previous_header.is_none() && header.height > 0,
             no_tip: current_tip.is_none(),
-            is_active_tip: becomes_tip,
+            is_active_tip: false,
             ..Default::default()
         };
 
-        // Handle chain tip changes
+        // Handle chain tip changes atomically within the same transaction
         if becomes_tip {
-            // Check for reorg
+            let mut reorg_aborted = false;
+
             if let Some(ref tip) = current_tip {
                 if header.previous_hash != tip.hash {
                     // This is a reorg
-                    let deactivated = self.handle_reorg(&header, tip).await?;
-                    insert_result.reorg_depth = deactivated.len() as u32;
-                    insert_result.deactivated_headers =
-                        deactivated.into_iter().map(BlockHeader::from).collect();
+                    match self.handle_reorg_tx(&mut tx, &header, tip).await? {
+                        Some(deactivated) => {
+                            insert_result.reorg_depth = deactivated.len() as u32;
+                            insert_result.deactivated_headers =
+                                deactivated.into_iter().map(BlockHeader::from).collect();
+                            insert_result.prior_tip = Some(BlockHeader::from(tip.clone()));
+                        }
+                        None => {
+                            // Fail-closed: no common ancestor found; keep existing tip intact.
+                            insert_result.no_active_ancestor = true;
+                            reorg_aborted = true;
+                        }
+                    }
+                } else {
                     insert_result.prior_tip = Some(BlockHeader::from(tip.clone()));
                 }
             }
 
-            // Set this as the new tip
-            self.set_tip(header_id).await?;
-
-            // Ensure the header is marked active
-            sqlx::query("UPDATE chaintracks_live_headers SET is_active = 1 WHERE header_id = ?")
-                .bind(header_id)
-                .execute(&self.pool)
-                .await?;
+            if !reorg_aborted {
+                Self::set_tip_tx(&mut tx, header_id).await?;
+                insert_result.is_active_tip = true;
+            }
         }
+
+        tx.commit().await?;
 
         debug!(
             "Inserted header at height {} with hash {}",

@@ -5,22 +5,289 @@
 //! - wallet-toolbox/src/storage/methods/attemptToPostReqsToNetwork.ts
 //! - wallet-toolbox/src/monitor/tasks/TaskCheckForProofs.ts (getProofs)
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bsv::transaction::beef::{Beef, BEEF_V2};
 use bsv::transaction::transaction::Transaction as BsvTransaction;
+use sha2::{Digest, Sha256};
 
-use crate::error::WalletResult;
+use crate::error::{WalletError, WalletResult};
+use crate::services::services::{validate_canonical_merkle_path, VerifiedMerkleProof};
 use crate::services::traits::WalletServices;
-use crate::services::types::GetMerklePathResult;
-use crate::status::ProvenTxReqStatus;
+use crate::services::types::{BlockHeader, GetMerklePathResult};
+use crate::status::{ProvenTxReqStatus, TransactionStatus};
 use crate::storage::beef::{get_valid_beef_for_txid, TrustSelf};
-use crate::storage::find_args::ProvenTxReqPartial;
+use crate::storage::find_args::{FindTransactionsArgs, ProvenTxReqPartial, TransactionPartial};
 use crate::storage::manager::WalletStorageManager;
 use crate::tables::{MonitorEvent, ProvenTx, ProvenTxReq};
 use crate::types::Chain;
+
+/// Compute the big-endian display txid (double-SHA256 reversed) of a raw transaction.
+pub fn compute_raw_tx_txid(raw_tx: &[u8]) -> String {
+    let first = Sha256::digest(raw_tx);
+    let mut second = Sha256::digest(first).to_vec();
+    second.reverse();
+    hex::encode(second)
+}
+
+/// Validate a Merkle path against `txid`, the returned `BlockHeader`, and the
+/// canonical `ChainTracker` (when available).
+///
+/// Always checks:
+/// - `merkle_path_bytes` parses as a valid BUMP `MerklePath`
+/// - `txid` is present at level 0 and extracts its true leaf `index`
+/// - `merkle_path.block_height == header.height`
+/// - `merkle_path.compute_root(txid) == header.merkle_root`
+/// - If `services.get_chain_tracker()` returns a tracker, verifies
+///   `is_valid_root_for_height(root, height) == Ok(true)`. If `get_chain_tracker()`
+///   fails with a non-`NotImplemented` error, fails closed.
+pub async fn validate_proof_against_services(
+    services: &dyn WalletServices,
+    txid: &str,
+    merkle_path_bytes: &[u8],
+    header: &BlockHeader,
+) -> Result<VerifiedMerkleProof, String> {
+    struct HeaderOnlyChainTracker;
+
+    #[async_trait::async_trait]
+    impl bsv::transaction::chain_tracker::ChainTracker for HeaderOnlyChainTracker {
+        async fn is_valid_root_for_height(
+            &self,
+            _root: &str,
+            _height: u32,
+        ) -> Result<bool, bsv::transaction::TransactionError> {
+            // `validate_canonical_merkle_path` already verified height & merkle_root
+            // equality against `header`; this fallback is only used when a mock
+            // WalletServices explicitly returns `WalletError::NotImplemented`.
+            Ok(true)
+        }
+    }
+
+    match services.get_chain_tracker().await {
+        Ok(ct) => {
+            validate_canonical_merkle_path(txid, merkle_path_bytes, Some(header), ct.as_ref())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Err(WalletError::NotImplemented(_)) => {
+            let fallback = HeaderOnlyChainTracker;
+            validate_canonical_merkle_path(txid, merkle_path_bytes, Some(header), &fallback)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(format!(
+            "chain tracker unavailable for canonical proof verification: {e}"
+        )),
+    }
+}
+
+/// Sort a batch of `ProvenTxReq` items topologically so that any unconfirmed parent
+/// transaction in the batch is broadcast strictly before any child transaction that
+/// spends one of its outputs (Go `#973`/`#1009`). Preserves original FIFO order
+/// among independent transactions.
+pub fn sort_reqs_topologically(reqs: Vec<ProvenTxReq>) -> Vec<ProvenTxReq> {
+    let n = reqs.len();
+    if n <= 1 {
+        return reqs;
+    }
+
+    let mut txid_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (idx, req) in reqs.iter().enumerate() {
+        txid_to_idx.entry(req.txid.as_str()).or_insert(idx);
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+
+    for (child_idx, req) in reqs.iter().enumerate() {
+        if req.raw_tx.is_empty() {
+            continue;
+        }
+        let Ok(tx) = BsvTransaction::from_binary(&mut Cursor::new(&req.raw_tx)) else {
+            continue;
+        };
+        let mut parents_seen: HashSet<usize> = HashSet::new();
+        for input in &tx.inputs {
+            if let Some(ref src_txid) = input.source_txid {
+                if let Some(&parent_idx) = txid_to_idx.get(src_txid.as_str()) {
+                    if parent_idx != child_idx && parents_seen.insert(parent_idx) {
+                        adj[parent_idx].push(child_idx);
+                        in_degree[child_idx] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(idx));
+        }
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    while let Some(Reverse(u)) = heap.pop() {
+        order.push(u);
+        for &v in &adj[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                heap.push(Reverse(v));
+            }
+        }
+    }
+
+    // Fallback for any cyclic / corrupt entries: append remaining in original order.
+    if order.len() < n {
+        let emitted: HashSet<usize> = order.iter().copied().collect();
+        for idx in 0..n {
+            if !emitted.contains(&idx) {
+                order.push(idx);
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<ProvenTxReq>> = reqs.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
+}
+
+/// Extract referenced `transactionIds` from a `ProvenTxReq::notify` JSON payload.
+pub fn extract_notify_transaction_ids(notify: &str) -> Vec<i64> {
+    serde_json::from_str::<serde_json::Value>(notify)
+        .ok()
+        .and_then(|v| {
+            v.get("transactionIds")
+                .and_then(|arr| arr.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+        })
+        .unwrap_or_default()
+}
+
+/// Cascade a terminal req failure (`Invalid` or `DoubleSpend`) to all associated
+/// `transactions` rows and safely restore consumed inputs:
+/// - For `is_double_spend == false` (`Invalid`): restores all consumed inputs.
+/// - For `is_double_spend == true` (`DoubleSpend`): restores only inputs still
+///   confirmed unspent on-chain via `restore_unspent_inputs_only` (fail-closed).
+pub async fn fail_txs_for_req(
+    storage: &WalletStorageManager,
+    services: Option<&dyn WalletServices>,
+    req: &ProvenTxReq,
+    is_double_spend: bool,
+    log: &mut String,
+) {
+    let mut tx_ids: Vec<i64> = extract_notify_transaction_ids(&req.notify);
+
+    if let Ok(found) = storage
+        .find_transactions(&FindTransactionsArgs {
+            partial: TransactionPartial {
+                txid: Some(req.txid.clone()),
+                ..Default::default()
+            },
+            no_raw_tx: true,
+            ..Default::default()
+        })
+        .await
+    {
+        for tx in found {
+            if !tx_ids.contains(&tx.transaction_id) {
+                tx_ids.push(tx.transaction_id);
+            }
+        }
+    }
+
+    for tx_id in tx_ids {
+        if let Err(e) = storage
+            .update_transaction(
+                tx_id,
+                &TransactionPartial {
+                    status: Some(TransactionStatus::Failed),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            log.push_str(&format!(
+                "  req {} txid {}: warn update_transaction(id={}, Failed) failed: {}\n",
+                req.proven_tx_req_id, req.txid, tx_id, e
+            ));
+            continue;
+        }
+
+        if is_double_spend {
+            if let Some(svc) = services {
+                let restored = restore_unspent_inputs_only(storage, svc, tx_id, log).await;
+                log.push_str(&format!(
+                    "  req {} txid {}: doubleSpend tx id={} — restored {} still-unspent input(s)\n",
+                    req.proven_tx_req_id, req.txid, tx_id, restored
+                ));
+            }
+        } else if let Err(e) = storage.restore_consumed_inputs(tx_id).await {
+            log.push_str(&format!(
+                "  req {} txid {}: warn restore_consumed_inputs(id={}): {}\n",
+                req.proven_tx_req_id, req.txid, tx_id, e
+            ));
+        }
+    }
+}
+
+/// Outcome of confirming a broadcaster-reported double-spend across providers (`#34` F4b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoubleSpendConfirmation {
+    /// At least one provider confirmed the transaction is on-chain (`mined` or `known`).
+    OnChain,
+    /// All required confirmation queries succeeded and reported `unknown`.
+    ConfirmedUnknown,
+    /// Provider errors prevented reaching consensus; keep `Sending` and retry later.
+    Inconclusive,
+}
+
+/// Re-query `services.get_status_for_txids` up to `required_confirmations` times
+/// (rotating providers via `use_next = attempt > 0`) to confirm whether a
+/// double-spend-flagged transaction is genuinely absent from the network.
+pub async fn confirm_double_spend(
+    services: &dyn WalletServices,
+    txid: &str,
+    required_confirmations: usize,
+) -> DoubleSpendConfirmation {
+    let target = required_confirmations.max(1);
+    let txids = [txid.to_string()];
+    let mut unknown_confirmations = 0usize;
+
+    for attempt in 0..target {
+        let use_next = attempt > 0;
+        let res = services.get_status_for_txids(&txids, use_next).await;
+        if res.status != "success" {
+            return DoubleSpendConfirmation::Inconclusive;
+        }
+        let matching = res
+            .results
+            .iter()
+            .find(|r| r.txid.eq_ignore_ascii_case(txid));
+        match matching.map(|r| r.status.as_str()) {
+            Some("mined") | Some("known") => {
+                return DoubleSpendConfirmation::OnChain;
+            }
+            Some("unknown") => {
+                unknown_confirmations += 1;
+            }
+            _ => {
+                return DoubleSpendConfirmation::Inconclusive;
+            }
+        }
+    }
+
+    if unknown_confirmations >= target {
+        DoubleSpendConfirmation::ConfirmedUnknown
+    } else {
+        DoubleSpendConfirmation::Inconclusive
+    }
+}
 
 /// Returns the current epoch time in milliseconds.
 pub fn now_msecs() -> u64 {
@@ -446,11 +713,32 @@ pub async fn attempt_to_post_reqs_to_network(
         }
 
         // Determine aggregate status and update req.
-        // Priority: success > double-spend > orphan (transient) > invalid > service-error
+        // Priority: success > double-spend (verified 3x) > orphan (transient) > invalid > service-error
         let (new_req_status, post_status) = if success_count > 0 && double_spend_count == 0 {
             (ProvenTxReqStatus::Unmined, PostReqStatus::Success)
         } else if double_spend_count > 0 {
-            (ProvenTxReqStatus::DoubleSpend, PostReqStatus::DoubleSpend)
+            // Confirm double-spend with 3x re-queries across providers (#34 F4b)
+            // so a transient or false-positive double-spend report from one
+            // broadcaster cannot falsely fail an on-chain transaction.
+            match confirm_double_spend(services, &req.txid, 3).await {
+                DoubleSpendConfirmation::OnChain => {
+                    result.log.push_str(&format!(
+                        "  req {} txid {}: confirm_double_spend found tx on-chain — rescuing as unmined\n",
+                        req.proven_tx_req_id, req.txid
+                    ));
+                    (ProvenTxReqStatus::Unmined, PostReqStatus::Success)
+                }
+                DoubleSpendConfirmation::ConfirmedUnknown => {
+                    (ProvenTxReqStatus::DoubleSpend, PostReqStatus::DoubleSpend)
+                }
+                DoubleSpendConfirmation::Inconclusive => {
+                    result.log.push_str(&format!(
+                        "  req {} txid {}: confirm_double_spend inconclusive — keeping sending for retry\n",
+                        req.proven_tx_req_id, req.txid
+                    ));
+                    (ProvenTxReqStatus::Sending, PostReqStatus::ServiceError)
+                }
+            }
         } else if orphan_count > 0 {
             // Orphan mempool is transient — parent tx not yet propagated.
             // Keep as Sending so TaskSendWaiting retries.
@@ -700,6 +988,28 @@ pub async fn get_proofs(
             }
         }
 
+        // Validate raw_tx hashes to req.txid when raw_tx is present (P0-2).
+        if !req.raw_tx.is_empty() {
+            let computed = compute_raw_tx_txid(&req.raw_tx);
+            if !computed.eq_ignore_ascii_case(&req.txid) {
+                result.log.push_str(&format!(
+                    "raw_tx hash mismatch (computed={computed}, expected={}) — marking invalid\n",
+                    req.txid
+                ));
+                let update = ProvenTxReqPartial {
+                    status: Some(ProvenTxReqStatus::Invalid),
+                    notified: Some(false),
+                    ..Default::default()
+                };
+                let _ = storage
+                    .update_proven_tx_req(req.proven_tx_req_id, &update)
+                    .await;
+                fail_txs_for_req(storage, Some(services), req, false, &mut result.log).await;
+                result.invalid.push(req.clone());
+                continue;
+            }
+        }
+
         // Attempt limit → the proof-timeout circuit (F2, parity audit
         // 2026-07-24; TS TaskCheckForProofs + EntityProvenTxReq.applyProofTimeout).
         // A tx that WAS broadcast but never mined (dropped from the mempool) is
@@ -737,16 +1047,41 @@ pub async fn get_proofs(
                     let _ = storage
                         .update_proven_tx_req(req.proven_tx_req_id, &update)
                         .await;
+                    // Cascade tx failure and restore locked inputs so funds are not stranded.
+                    fail_txs_for_req(storage, Some(services), req, false, &mut result.log).await;
                     result.invalid.push(req.clone());
                 }
             }
             continue;
         }
 
-        // Call services to get merkle path
-        let gmpr: GetMerklePathResult = services.get_merkle_path(&req.txid, false).await;
+        // Call services to get merkle path, verifying canonically against ChainTracker (P0-2).
+        // If the primary provider returns an invalid/non-canonical proof, retry once with
+        // `use_next = true` to fail over to the next provider.
+        let mut verified_proof: Option<(Vec<u8>, BlockHeader, VerifiedMerkleProof)> = None;
+        for attempt_idx in 0..2 {
+            let use_next = attempt_idx > 0;
+            let gmpr: GetMerklePathResult = services.get_merkle_path(&req.txid, use_next).await;
+            let (Some(merkle_path), Some(header)) = (gmpr.merkle_path, gmpr.header) else {
+                break;
+            };
 
-        if let (Some(merkle_path), Some(header)) = (&gmpr.merkle_path, &gmpr.header) {
+            match validate_proof_against_services(services, &req.txid, &merkle_path, &header).await
+            {
+                Ok(verified) => {
+                    verified_proof = Some((merkle_path, header, verified));
+                    break;
+                }
+                Err(reason) => {
+                    result.log.push_str(&format!(
+                        "rejected non-canonical proof (attempt {}): {reason}; ",
+                        attempt_idx + 1
+                    ));
+                }
+            }
+        }
+
+        if let Some((merkle_path, header, verified)) = verified_proof {
             // Skip proofs from bleeding-edge blocks to avoid reorg risk
             if let Some(max_height) = max_acceptable_height {
                 if header.height > max_height {
@@ -758,19 +1093,19 @@ pub async fn get_proofs(
                 }
             }
 
-            // Proof found -- create ProvenTx and update req
+            // Proof verified -- create ProvenTx with real leaf index and update req
             let now = chrono::Utc::now().naive_utc();
             let proven_tx = ProvenTx {
                 created_at: now,
                 updated_at: now,
                 proven_tx_id: 0,
                 txid: req.txid.clone(),
-                height: header.height as i32,
-                index: 0, // Index from merkle path (simplified)
-                merkle_path: merkle_path.clone(),
+                height: verified.block_height as i32,
+                index: verified.index as i32,
+                merkle_path,
                 raw_tx: req.raw_tx.clone(),
                 block_hash: header.hash.clone(),
-                merkle_root: header.merkle_root.clone(),
+                merkle_root: verified.merkle_root.clone(),
             };
 
             match storage
@@ -779,8 +1114,8 @@ pub async fn get_proofs(
             {
                 Ok(_proven_tx_id) => {
                     result.log.push_str(&format!(
-                        "proven at height {} block {}\n",
-                        header.height, header.hash
+                        "proven at height {} index {} block {}\n",
+                        verified.block_height, verified.index, header.hash
                     ));
                     result.proven.push(req.clone());
                 }
@@ -827,7 +1162,7 @@ pub async fn get_proofs(
 /// exists to stop). Any per-input uncertainty (no script, no txid, lookup
 /// error) leaves that input consumed — fail-closed; a later pass can restore.
 /// Returns how many inputs were restored.
-async fn restore_unspent_inputs_only(
+pub async fn restore_unspent_inputs_only(
     storage: &WalletStorageManager,
     services: &dyn WalletServices,
     tx_id: i64,
