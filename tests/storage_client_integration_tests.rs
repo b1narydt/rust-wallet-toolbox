@@ -71,7 +71,7 @@ mod storage_client_integration {
     fn make_client() -> StorageClient<WalletArc<ProtoWallet>> {
         let root_key = test_root_key();
         let proto = WalletArc::new(ProtoWallet::new(root_key));
-        StorageClient::new(proto, STAGING_ENDPOINT)
+        StorageClient::try_new(proto, STAGING_ENDPOINT).expect("valid staging storage URL")
     }
 
     /// Derive the compressed public key DER hex (identity key) from a PrivateKey.
@@ -102,8 +102,9 @@ mod storage_client_integration {
         // Wire a StorageClient as a backup provider through the manager.
         // WalletArc wraps ProtoWallet in Arc so it satisfies W: Clone (required by AuthFetch).
         let proto = WalletArc::new(ProtoWallet::new(root_key));
-        let client =
-            Arc::new(StorageClient::new(proto, STAGING_ENDPOINT)) as Arc<dyn WalletStorageProvider>;
+        let client = Arc::new(
+            StorageClient::try_new(proto, STAGING_ENDPOINT).expect("valid staging storage URL"),
+        ) as Arc<dyn WalletStorageProvider>;
 
         setup
             .storage
@@ -421,8 +422,9 @@ mod storage_client_integration {
         // calls make_available internally, so this proves BRC-31 auth works with
         // a different key than BSV_TEST_ROOT_KEY.
         let proto = WalletArc::new(ProtoWallet::new(funded_key));
-        let client =
-            Arc::new(StorageClient::new(proto, STAGING_ENDPOINT)) as Arc<dyn WalletStorageProvider>;
+        let client = Arc::new(
+            StorageClient::try_new(proto, STAGING_ENDPOINT).expect("valid staging storage URL"),
+        ) as Arc<dyn WalletStorageProvider>;
         setup
             .storage
             .add_wallet_storage_provider(client)

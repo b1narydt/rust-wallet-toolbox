@@ -82,6 +82,45 @@ struct PendingAction {
     p_module_hooks: Vec<(String, PermissionRequest)>,
     /// Creation timestamp for bounded TTL eviction.
     created_at: std::time::Instant,
+    /// Guards against concurrent duplicate `sign_action` calls passing
+    /// validation simultaneously (P2-NEW-3).
+    in_flight: bool,
+}
+
+/// RAII guard that resets `PendingAction::in_flight` if a `sign_action` call
+/// errors, panics, or is cancelled before completion.
+struct PendingSignInFlightGuard {
+    pending_actions: Arc<AsyncMutex<HashMap<Vec<u8>, PendingAction>>>,
+    reference: Vec<u8>,
+    armed: bool,
+}
+
+impl PendingSignInFlightGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSignInFlightGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.pending_actions.try_lock() {
+            if let Some(entry) = map.get_mut(&self.reference) {
+                entry.in_flight = false;
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending_actions = Arc::clone(&self.pending_actions);
+            let reference = std::mem::take(&mut self.reference);
+            handle.spawn(async move {
+                let mut map = pending_actions.lock().await;
+                if let Some(entry) = map.get_mut(&reference) {
+                    entry.in_flight = false;
+                }
+            });
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -110,7 +149,7 @@ pub struct WalletPermissionsManager {
     /// creation to prevent concurrent race conditions past monthly limits (P0-05).
     spending_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Pending signable actions bound by reference -> originator + template (P0-06).
-    pending_actions: AsyncMutex<HashMap<Vec<u8>, PendingAction>>,
+    pending_actions: Arc<AsyncMutex<HashMap<Vec<u8>, PendingAction>>>,
 }
 
 impl WalletPermissionsManager {
@@ -133,7 +172,7 @@ impl WalletPermissionsManager {
             callbacks: None,
             cache: cache::PermissionCache::new(),
             spending_locks: AsyncMutex::new(HashMap::new()),
-            pending_actions: AsyncMutex::new(HashMap::new()),
+            pending_actions: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -1016,6 +1055,7 @@ impl WalletInterface for WalletPermissionsManager {
                         requested_outputs,
                         p_module_hooks: p_hooks.clone(),
                         created_at: now,
+                        in_flight: false,
                     },
                 );
             }
@@ -1035,15 +1075,33 @@ impl WalletInterface for WalletPermissionsManager {
         let canonical_orig = require_canonical_originator(originator)?;
         let is_admin = self.is_admin(Some(&canonical_orig));
 
-        // Validate originator and clone metadata without removing yet so
-        // retryable sign_action errors (e.g. bad unlocking script, transient
-        // RPC error) leave the pending action intact for retry or explicit abort.
-        let pending = {
-            let map = self.pending_actions.lock().await;
+        // Validate originator, reject concurrent duplicate sign_action calls,
+        // and mark in_flight while keeping the entry intact so retryable
+        // inner errors leave the pending action available for retry or abort.
+        let (pending, mut in_flight_guard) = {
+            let mut map = self.pending_actions.lock().await;
             if is_admin {
-                map.get(&args.reference).cloned()
+                if let Some(entry) = map.get_mut(&args.reference) {
+                    if entry.in_flight {
+                        return Err(bsv::wallet::error::WalletError::Protocol {
+                            code: 4,
+                            message: "Pending sign_action is already in flight".to_string(),
+                        });
+                    }
+                    entry.in_flight = true;
+                    (
+                        Some(entry.clone()),
+                        Some(PendingSignInFlightGuard {
+                            pending_actions: Arc::clone(&self.pending_actions),
+                            reference: args.reference.clone(),
+                            armed: true,
+                        }),
+                    )
+                } else {
+                    (None, None)
+                }
             } else {
-                let entry = map.get(&args.reference).ok_or_else(|| {
+                let entry = map.get_mut(&args.reference).ok_or_else(|| {
                     bsv::wallet::error::WalletError::Protocol {
                         code: 4,
                         message: "Unauthorized sign_action: unknown pending action reference"
@@ -1058,18 +1116,47 @@ impl WalletInterface for WalletPermissionsManager {
                         ),
                     });
                 }
-                Some(entry.clone())
+                if entry.in_flight {
+                    return Err(bsv::wallet::error::WalletError::Protocol {
+                        code: 4,
+                        message: "Pending sign_action is already in flight".to_string(),
+                    });
+                }
+                entry.in_flight = true;
+                (
+                    Some(entry.clone()),
+                    Some(PendingSignInFlightGuard {
+                        pending_actions: Arc::clone(&self.pending_actions),
+                        reference: args.reference.clone(),
+                        armed: true,
+                    }),
+                )
             }
         };
 
         let reference = args.reference.clone();
-        let result = self.inner.sign_action(args, Some(&canonical_orig)).await?;
+        let result = match self.inner.sign_action(args, Some(&canonical_orig)).await {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(mut guard) = in_flight_guard.take() {
+                    let mut map = self.pending_actions.lock().await;
+                    if let Some(entry) = map.get_mut(&reference) {
+                        entry.in_flight = false;
+                    }
+                    guard.disarm();
+                }
+                return Err(err);
+            }
+        };
 
-        // Signing succeeded — remove the tracked pending action now.
+        // Signing succeeded — remove the tracked pending action now and disarm guard.
         {
             let mut map = self.pending_actions.lock().await;
             map.remove(&reference);
             crate::utility::maybe_shrink_map(&mut map);
+        }
+        if let Some(mut guard) = in_flight_guard.take() {
+            guard.disarm();
         }
 
         if let Some(ref p) = pending {

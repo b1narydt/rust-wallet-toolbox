@@ -1303,6 +1303,7 @@ mod wt_core_signer_parity_tests {
             block_height: None,
             merkle_root: None,
             key: None,
+            ..Default::default()
         };
         assert!(matches!(
             wallet_error_from_object(generic_code_7),
@@ -1338,6 +1339,7 @@ mod wt_core_signer_parity_tests {
             block_height: None,
             merkle_root: None,
             key: None,
+            ..Default::default()
         };
         assert!(matches!(
             wallet_error_from_object(generic_code_5),

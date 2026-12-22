@@ -523,7 +523,24 @@ mod sqlite_impl {
                     .await?;
 
                 let (proven_tx_id, is_new) = if let Some(ep) = existing.into_iter().next() {
-                    (ep.proven_tx_id, false)
+                    if ep.merkle_path.is_empty() && !proven_tx.merkle_path.is_empty() {
+                        self.update_proven_tx_impl(
+                            ep.proven_tx_id,
+                            &ProvenTxPartial {
+                                height: Some(proven_tx.height),
+                                index: Some(proven_tx.index as i64),
+                                block_hash: Some(proven_tx.block_hash.clone()),
+                                merkle_root: Some(proven_tx.merkle_root.clone()),
+                                merkle_path: Some(proven_tx.merkle_path.clone()),
+                                ..Default::default()
+                            },
+                            trx_ref,
+                        )
+                        .await?;
+                        (ep.proven_tx_id, true)
+                    } else {
+                        (ep.proven_tx_id, false)
+                    }
                 } else {
                     (self.insert_proven_tx_impl(proven_tx, trx_ref).await?, true)
                 };
@@ -721,7 +738,7 @@ mod sqlite_impl {
 
                 let mut deleted_failed_txs = 0u64;
                 if !failed_tx_ids.is_empty() {
-                    let mut db_tx = self.write_pool.begin().await?;
+                    let mut db_tx = self.write_pool.begin_with("BEGIN IMMEDIATE").await?;
                     for (tx_id,) in failed_tx_ids {
                         let still_failed: Option<(i64,)> = sqlx::query_as(
                             "SELECT transactionId FROM transactions \
@@ -881,7 +898,7 @@ mod sqlite_impl {
                     .collect();
 
                 let mut deleted_transactions = 0u64;
-                let mut db_tx = self.write_pool.begin().await?;
+                let mut db_tx = self.write_pool.begin_with("BEGIN IMMEDIATE").await?;
                 for transaction_id in transaction_ids {
                     let still_purgeable: Option<(i64,)> = sqlx::query_as(
                         "SELECT t.transactionId FROM transactions t \
@@ -961,14 +978,25 @@ mod sqlite_impl {
                 let cutoff = fmt_sqlite(
                     now - chrono::Duration::milliseconds(params.purge_monitor_events_age as i64),
                 );
-                let sql = "DELETE FROM monitor_events WHERE created_at < ?";
-                let result = sqlx::query(sql)
+                let result = sqlx::query("DELETE FROM monitor_events WHERE created_at < ?")
                     .bind(&cutoff)
                     .execute(&self.write_pool)
                     .await?;
+                // Also sweep abandoned PendingSignActionOptions checkpoints on a tighter 24h TTL.
+                let pending_ttl_ms = params.purge_monitor_events_age.min(86_400_000);
+                let pending_cutoff =
+                    fmt_sqlite(now - chrono::Duration::milliseconds(pending_ttl_ms as i64));
+                let pending_res = sqlx::query(
+                    "DELETE FROM monitor_events \
+                     WHERE event LIKE 'PendingSignActionOptions:%' AND created_at < ?",
+                )
+                .bind(&pending_cutoff)
+                .execute(&self.write_pool)
+                .await?;
                 summary.push(format!(
-                    "purged {} old monitor events",
-                    result.rows_affected()
+                    "purged {} old monitor events ({} expired pending sign options)",
+                    result.rows_affected(),
+                    pending_res.rows_affected()
                 ));
             }
 
@@ -1746,7 +1774,24 @@ macro_rules! impl_storage_rw_and_provider {
                             .await?;
 
                         let (proven_tx_id, is_new) = if let Some(ep) = existing.into_iter().next() {
-                            (ep.proven_tx_id, false)
+                            if ep.merkle_path.is_empty() && !proven_tx.merkle_path.is_empty() {
+                                self.update_proven_tx_impl(
+                                    ep.proven_tx_id,
+                                    &ProvenTxPartial {
+                                        height: Some(proven_tx.height),
+                                        index: Some(proven_tx.index as i64),
+                                        block_hash: Some(proven_tx.block_hash.clone()),
+                                        merkle_root: Some(proven_tx.merkle_root.clone()),
+                                        merkle_path: Some(proven_tx.merkle_path.clone()),
+                                        ..Default::default()
+                                    },
+                                    trx_ref,
+                                )
+                                .await?;
+                                (ep.proven_tx_id, true)
+                            } else {
+                                (ep.proven_tx_id, false)
+                            }
                         } else {
                             (self.insert_proven_tx_impl(proven_tx, trx_ref).await?, true)
                         };
@@ -1927,7 +1972,7 @@ macro_rules! impl_storage_rw_and_provider {
                         if !failed_tx_ids.is_empty() {
                             let mut db_tx = self.write_pool.begin().await?;
                             let check_failed_sql = format!(
-                                "SELECT {} FROM transactions WHERE {} = {p1} AND {} = 'failed' AND {} < {p2}",
+                                "SELECT {} FROM transactions WHERE {} = {p1} AND {} = 'failed' AND {} < {p2} FOR UPDATE",
                                 qc("transactionId"),
                                 qc("transactionId"),
                                 qc("status"),
@@ -2121,7 +2166,8 @@ macro_rules! impl_storage_rw_and_provider {
                         let check_spent_sql = format!(
                             "SELECT t.{tx_id} FROM transactions t \
                              WHERE t.{tx_id} = {p1} AND t.{status} = 'completed' AND t.{upd} < {p2} \
-                               AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.{tx_id} = t.{tx_id} AND o.{spendable} = {p3})",
+                               AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.{tx_id} = t.{tx_id} AND o.{spendable} = {p3}) \
+                             FOR UPDATE",
                             tx_id = qc("transactionId"),
                             status = qc("status"),
                             upd = qc("updated_at"),
@@ -2234,9 +2280,23 @@ macro_rules! impl_storage_rw_and_provider {
                             .bind(cutoff)
                             .execute(&self.write_pool)
                             .await?;
+                        // Also sweep abandoned PendingSignActionOptions checkpoints on a tighter 24h TTL.
+                        let pending_ttl_ms = params.purge_monitor_events_age.min(86_400_000);
+                        let pending_cutoff =
+                            now - chrono::Duration::milliseconds(pending_ttl_ms as i64);
+                        let pending_sql = format!(
+                            "DELETE FROM monitor_events WHERE {} LIKE 'PendingSignActionOptions:%' AND {} < {p1}",
+                            qc("event"),
+                            qc("created_at")
+                        );
+                        let pending_res = sqlx::query(&pending_sql)
+                            .bind(pending_cutoff)
+                            .execute(&self.write_pool)
+                            .await?;
                         summary.push(format!(
-                            "purged {} old monitor events",
-                            result.rows_affected()
+                            "purged {} old monitor events ({} expired pending sign options)",
+                            result.rows_affected(),
+                            pending_res.rows_affected()
                         ));
                     }
 

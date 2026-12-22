@@ -45,6 +45,17 @@ pub struct InvalidMerkleRootError {
     pub txid: Option<String>,
 }
 
+/// Detailed payload for [`WalletError::OutputNotFound`] (`WERR_OUTPUT_NOT_FOUND`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputNotFoundError {
+    /// Human-readable description of why the output could not be found.
+    pub message: String,
+    /// Outpoint string (`txid.vout`) that was requested.
+    pub outpoint: String,
+    /// Basket name requested, if applicable.
+    pub basket: Option<String>,
+}
+
 /// Unified error type for all wallet operations.
 ///
 /// Each variant maps to a WERR error code from the TypeScript wallet-toolbox.
@@ -124,6 +135,14 @@ pub enum WalletError {
     #[error("WERR_INVALID_MERKLE_ROOT: {}", .0.message)]
     InvalidMerkleRoot(Box<InvalidMerkleRootError>),
 
+    /// Requested output was not found for the caller / basket (`WERR_OUTPUT_NOT_FOUND`).
+    #[error("WERR_OUTPUT_NOT_FOUND: {}", .0.message)]
+    OutputNotFound(Box<OutputNotFoundError>),
+
+    /// UTXO status verification across chain services was inconclusive (`WERR_UTXO_REVIEW_INCONCLUSIVE`).
+    #[error("WERR_UTXO_REVIEW_INCONCLUSIVE: {0}")]
+    UtxoReviewInconclusive(String),
+
     /// A database error from sqlx.
     #[error("WERR_INTERNAL: {0}")]
     Sqlx(#[from] sqlx::Error),
@@ -142,6 +161,14 @@ pub enum WalletError {
 const _: () = assert!(std::mem::size_of::<WalletError>() <= 64);
 
 impl WalletError {
+    /// Returns `true` when this error represents a missing/not-found resource
+    /// (e.g. `relinquishOutput` targeting a nonexistent, already-relinquished,
+    /// wrong-basket, or foreign-owned output).
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::OutputNotFound(_))
+    }
+
     /// Returns the WERR string code for wire serialization.
     #[must_use]
     pub fn code(&self) -> &'static str {
@@ -160,6 +187,8 @@ impl WalletError {
             Self::InvalidPublicKey { .. } => "WERR_INVALID_PUBLIC_KEY",
             Self::ReviewActions(_) => "WERR_REVIEW_ACTIONS",
             Self::InvalidMerkleRoot(_) => "WERR_INVALID_MERKLE_ROOT",
+            Self::OutputNotFound(_) => "WERR_OUTPUT_NOT_FOUND",
+            Self::UtxoReviewInconclusive(_) => "WERR_UTXO_REVIEW_INCONCLUSIVE",
         }
     }
 
@@ -185,6 +214,8 @@ impl WalletError {
             block_height: None,
             merkle_root: None,
             key: None,
+            outpoint: None,
+            basket: None,
         };
 
         match self {
@@ -221,6 +252,10 @@ impl WalletError {
                 obj.block_height = Some(err.block_height);
                 obj.merkle_root = Some(err.merkle_root.clone());
                 obj.txid = err.txid.clone();
+            }
+            Self::OutputNotFound(err) => {
+                obj.outpoint = Some(err.outpoint.clone());
+                obj.basket = err.basket.clone();
             }
             _ => {}
         }
@@ -316,12 +351,20 @@ pub fn wallet_error_from_object(obj: WalletErrorObject) -> WalletError {
                 txid: obj.txid,
             }))
         }
+        "WERR_OUTPUT_NOT_FOUND" => WalletError::OutputNotFound(Box::new(OutputNotFoundError {
+            message: strip_werr_prefix(&obj.message, "WERR_OUTPUT_NOT_FOUND").to_string(),
+            outpoint: obj.outpoint.unwrap_or_default(),
+            basket: obj.basket,
+        })),
+        "WERR_UTXO_REVIEW_INCONCLUSIVE" => WalletError::UtxoReviewInconclusive(
+            strip_werr_prefix(&obj.message, "WERR_UTXO_REVIEW_INCONCLUSIVE").to_string(),
+        ),
         _ => WalletError::Internal(strip_werr_prefix(&obj.message, "WERR_INTERNAL").to_string()),
     }
 }
 
 /// JSON wire format for wallet errors, matching the TypeScript `WalletError.toJson()` output.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletErrorObject {
     /// Always `true` to indicate an error response.
@@ -369,6 +412,12 @@ pub struct WalletErrorObject {
     /// The invalid key value for WERR_INVALID_PUBLIC_KEY.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Outpoint string (`txid.vout`) for WERR_OUTPUT_NOT_FOUND.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outpoint: Option<String>,
+    /// Basket name for WERR_OUTPUT_NOT_FOUND.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basket: Option<String>,
 }
 
 #[cfg(test)]

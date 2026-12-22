@@ -60,6 +60,22 @@ pub trait PermissionsModule: Send + Sync {
         result: serde_json::Value,
         originator: &str,
     ) -> Result<serde_json::Value, WalletError>;
+
+    /// Optional unified TS 2.15.1-compatible `handleRequest` hook allowing a
+    /// module to inspect/transform a request envelope (`method`, `args`,
+    /// `originator`) or short-circuit with a custom JSON response.
+    ///
+    /// Returning `Ok(None)` (the default) falls through to the standard
+    /// `on_request` / inner-wallet / `on_response` lifecycle.
+    async fn handle_request(
+        &self,
+        _method: &str,
+        _request: &PermissionRequest,
+        _args: &serde_json::Value,
+        _originator: &str,
+    ) -> Result<Option<serde_json::Value>, WalletError> {
+        Ok(None)
+    }
 }
 
 const BRC263_MAX_SEMVER_BYTES: usize = 8;

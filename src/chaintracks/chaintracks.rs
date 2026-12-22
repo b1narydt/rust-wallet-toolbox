@@ -592,9 +592,16 @@ impl Chaintracks {
                         .live_height_threshold
                         .saturating_add(options.bulk_migration_chunk_size);
                     if span >= trigger_span {
-                        let _ = stor
+                        if let Err(e) = stor
                             .migrate_live_to_bulk(options.bulk_migration_chunk_size)
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                "Auto live-to-bulk migration failed (chunk_size={}): {}",
+                                options.bulk_migration_chunk_size,
+                                e
+                            );
+                        }
                     }
                 }
             }
@@ -757,7 +764,14 @@ impl Chaintracks {
                         {
                             let mut lh = live_headers_cache.write().await;
                             if !initial_live.is_empty() {
-                                *lh = initial_live;
+                                let mut seen: std::collections::HashSet<(u32, String)> =
+                                    lh.iter().map(|h| (h.height, h.hash.clone())).collect();
+                                for header in initial_live {
+                                    if seen.insert((header.height, header.hash.clone())) {
+                                        lh.push(header);
+                                    }
+                                }
+                                lh.sort_by_key(|h| h.height);
                             }
                             if lh.len() > MAX_LIVE_HEADER_CACHE {
                                 let excess = lh.len() - MAX_LIVE_HEADER_CACHE;

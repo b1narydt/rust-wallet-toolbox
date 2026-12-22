@@ -475,10 +475,15 @@ pub struct ProvenTxPartial {
 pub struct FindProvenTxsArgs {
     /// Column equality filters.
     pub partial: ProvenTxPartial,
+    /// Filter by transaction IDs using `txid IN (...)`. An empty vector matches nothing.
+    pub txids: Option<Vec<String>>,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
     pub paged: Option<Paged>,
+    /// If true, omit the `raw_tx` blob column (returning an empty `Vec<u8>`) to avoid
+    /// transferring large raw transaction payloads when only metadata or proofs are needed.
+    pub no_raw_tx: bool,
 }
 
 // ---------------------------------------------------------------------------

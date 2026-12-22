@@ -127,7 +127,7 @@ pub(crate) fn contiguous_ranges(heights: impl Iterator<Item = u32>) -> Vec<Heigh
 /// digest and are uniformly random. Non-hex synthetic test hashes fall back to
 /// FNV-1a 64-bit.
 fn bulk_hash_prefix_key(hash: &str) -> u64 {
-    if hash.len() == 64 {
+    if hash.len() == 64 && hash.is_ascii() {
         if let Ok(v) = u64::from_str_radix(&hash[48..64], 16) {
             return v;
         }

@@ -1072,10 +1072,13 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             .await?;
 
             if outputs.is_empty() {
-                return Err(WalletError::InvalidParameter {
-                    parameter: "output".to_string(),
-                    must_be: "an existing output owned by the user".to_string(),
-                });
+                return Err(WalletError::OutputNotFound(Box::new(
+                    crate::error::OutputNotFoundError {
+                        message: format!("Output '{outpoint_str}' was not found for this user"),
+                        outpoint: outpoint_str.clone(),
+                        basket: Some(args.basket.clone()),
+                    },
+                )));
             }
             if outputs.len() > 1 {
                 return Err(WalletError::Internal(format!(
@@ -1102,23 +1105,28 @@ impl<T: StorageProvider> WalletStorageProvider for T {
             )
             .await?;
 
-            let basket =
-                baskets
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| WalletError::InvalidParameter {
-                        parameter: "basket".to_string(),
-                        must_be: format!(
-                            "an existing basket owned by the user (got '{}')",
-                            args.basket
-                        ),
-                    })?;
+            let basket = baskets.into_iter().next().ok_or_else(|| {
+                WalletError::OutputNotFound(Box::new(crate::error::OutputNotFoundError {
+                    message: format!(
+                        "Output '{outpoint_str}' was not found in basket '{}'",
+                        args.basket
+                    ),
+                    outpoint: outpoint_str.clone(),
+                    basket: Some(args.basket.clone()),
+                }))
+            })?;
 
             if output.basket_id != Some(basket.basket_id) {
-                return Err(WalletError::InvalidParameter {
-                    parameter: "basket".to_string(),
-                    must_be: "the basket currently containing the specified output".to_string(),
-                });
+                return Err(WalletError::OutputNotFound(Box::new(
+                    crate::error::OutputNotFoundError {
+                        message: format!(
+                            "Output '{outpoint_str}' is not in basket '{}'",
+                            args.basket
+                        ),
+                        outpoint: outpoint_str.clone(),
+                        basket: Some(args.basket.clone()),
+                    },
+                )));
             }
 
             StorageReaderWriter::update_output(

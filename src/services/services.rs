@@ -1142,7 +1142,7 @@ impl WalletServices for Services {
         match classify_utxo_status(&result) {
             OutputUtxoVerdict::Unspent => Ok(true),
             OutputUtxoVerdict::Spent => Ok(false),
-            OutputUtxoVerdict::Unknown => Err(WalletError::Internal(format!(
+            OutputUtxoVerdict::Unknown => Err(WalletError::UtxoReviewInconclusive(format!(
                 "Inconclusive UTXO status for {outpoint}: {}",
                 result.error.unwrap_or_else(|| format!(
                     "provider '{}' returned status '{}'",

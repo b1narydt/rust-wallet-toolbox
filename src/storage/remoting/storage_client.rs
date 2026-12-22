@@ -87,10 +87,10 @@ pub fn normalize_storage_endpoint_url(url: &str) -> WalletResult<String> {
             must_be: "a non-empty HTTPS storage endpoint URL".to_string(),
         });
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.contains('\\') {
         return Err(WalletError::InvalidParameter {
             parameter: "endpointUrl".to_string(),
-            must_be: "a valid URL without control or whitespace characters".to_string(),
+            must_be: "a valid URL without control, whitespace, or backslash characters".to_string(),
         });
     }
     if trimmed.contains('?') || trimmed.contains('#') {
@@ -150,14 +150,16 @@ pub fn normalize_storage_endpoint_url(url: &str) -> WalletResult<String> {
     };
 
     let host_lower = host.to_ascii_lowercase();
-    let is_loopback =
-        host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "[::1]";
+    let is_loopback = host_lower == "localhost"
+        || (host_lower.ends_with(".localhost") && host_lower.len() > ".localhost".len())
+        || host_lower == "127.0.0.1"
+        || host_lower == "[::1]";
 
     if !is_https && !is_loopback {
         return Err(WalletError::InvalidParameter {
             parameter: "endpointUrl".to_string(),
             must_be: format!(
-                "https:// for non-loopback host '{host}' (plaintext http:// is only allowed for localhost/127.0.0.1/[::1])"
+                "https:// for non-loopback host '{host}' (plaintext http:// is only allowed for localhost/*.localhost/127.0.0.1/[::1])"
             ),
         });
     }
@@ -307,12 +309,12 @@ pub struct UpdateProvenTxReqWithNewProvenTxResult {
 /// `is_available` is a cheap sync check (reads an `AtomicBool`).
 /// `get_settings` returns the cached value or errors if not yet fetched.
 pub struct StorageClient<W: WalletInterface + Clone + Send + Sync + 'static> {
-    /// BRC-31 authenticated HTTP client wrapped in an `RwLock<Option<_>>`.
-    /// Concurrent RPC calls take a shared read lock (since `AuthFetch::fetch`
-    /// takes `&self`), while `destroy()` takes a write lock and sets this to
-    /// `None` so any `Arc` cycle through `W` (e.g. `WalletArc<Wallet>`) is
-    /// deterministically broken.
-    auth_fetch: RwLock<Option<AuthFetch<W>>>,
+    /// BRC-31 authenticated HTTP client wrapped in `RwLock<Option<Arc<_>>>`.
+    /// Concurrent RPC calls clone the `Arc` under a brief read lock and drop
+    /// the guard BEFORE awaiting network I/O, so `destroy()` never stalls
+    /// behind an in-flight request timeout and deterministically breaks any
+    /// `Arc` cycle through `W` (P1-NEW-3).
+    auth_fetch: RwLock<Option<std::sync::Arc<AuthFetch<W>>>>,
     /// URL of the remote storage server RPC endpoint.
     endpoint_url: String,
     /// Client transport and validation options.
@@ -332,10 +334,14 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     /// Note: Endpoint HTTPS validation is enforced on every RPC call even if
     /// constructed via `new`; prefer [`Self::try_new`] or
     /// [`Self::try_new_with_options`] to validate the URL eagerly at construction.
+    #[deprecated(
+        since = "0.8.0",
+        note = "Use StorageClient::try_new or StorageClient::try_new_with_options for eager HTTPS endpoint validation"
+    )]
     #[must_use]
     pub fn new(wallet: W, endpoint_url: impl Into<String>) -> Self {
         StorageClient {
-            auth_fetch: RwLock::new(Some(AuthFetch::new(wallet))),
+            auth_fetch: RwLock::new(Some(std::sync::Arc::new(AuthFetch::new(wallet)))),
             endpoint_url: endpoint_url.into(),
             options: StorageClientOptions::default(),
             next_id: AtomicU64::new(1),
@@ -360,7 +366,7 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let raw = endpoint_url.into();
         let normalized = normalize_storage_endpoint_url(&raw)?;
         Ok(StorageClient {
-            auth_fetch: RwLock::new(Some(AuthFetch::new(wallet))),
+            auth_fetch: RwLock::new(Some(std::sync::Arc::new(AuthFetch::new(wallet)))),
             endpoint_url: normalized,
             options,
             next_id: AtomicU64::new(1),
@@ -417,11 +423,13 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
 
     /// Send a JSON-RPC 2.0 request and return the raw optional `"result"` value.
     async fn rpc_call_raw(&self, method: &str, params: Vec<Value>) -> WalletResult<Option<Value>> {
-        let auth_guard = self.auth_fetch.read().await;
-        let auth_fetch = auth_guard.as_ref().ok_or_else(|| {
-            WalletError::InvalidOperation("StorageClient has been destroyed".to_string())
-        })?;
-        self.rpc_call_raw_with_client(auth_fetch, method, params, self.options.request_timeout)
+        let auth_fetch = {
+            let auth_guard = self.auth_fetch.read().await;
+            auth_guard.as_ref().cloned().ok_or_else(|| {
+                WalletError::InvalidOperation("StorageClient has been destroyed".to_string())
+            })?
+        };
+        self.rpc_call_raw_with_client(&auth_fetch, method, params, self.options.request_timeout)
             .await
     }
 
@@ -528,6 +536,19 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
             return Err(WalletError::Internal(
                 "remote storage makeAvailable returned empty storageIdentityKey".to_string(),
             ));
+        }
+
+        if !matches!(
+            settings.dbtype.as_str(),
+            "SQLite" | "MySQL" | "Postgres" | "IndexedDB"
+        ) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "dbtype".to_string(),
+                must_be: format!(
+                    "one of 'SQLite', 'MySQL', 'Postgres', or 'IndexedDB' (server returned '{}')",
+                    settings.dbtype
+                ),
+            });
         }
 
         if let Some(ref expected_chain) = self.options.expected_chain {
@@ -987,19 +1008,7 @@ mod tests {
                 is_error: true,
                 name: name.to_string(),
                 message: msg.to_string(),
-                code: None,
-                parameter: None,
-                total_satoshis_needed: None,
-                more_satoshis_needed: None,
-                review_action_results: None,
-                send_with_results: None,
-                txid: None,
-                tx: None,
-                no_send_change: None,
-                block_hash: None,
-                block_height: None,
-                merkle_root: None,
-                key: None,
+                ..Default::default()
             }
         }
 
@@ -1008,19 +1017,8 @@ mod tests {
                 is_error: true,
                 name: name.to_string(),
                 message: msg.to_string(),
-                code: None,
                 parameter: Some(param.to_string()),
-                total_satoshis_needed: None,
-                more_satoshis_needed: None,
-                review_action_results: None,
-                send_with_results: None,
-                txid: None,
-                tx: None,
-                no_send_change: None,
-                block_hash: None,
-                block_height: None,
-                merkle_root: None,
-                key: None,
+                ..Default::default()
             }
         }
 
@@ -1072,24 +1070,41 @@ mod tests {
             is_error: true,
             name: "WERR_INSUFFICIENT_FUNDS".to_string(),
             message: "need more".to_string(),
-            code: None,
-            parameter: None,
             total_satoshis_needed: Some(1000),
             more_satoshis_needed: Some(500),
-            review_action_results: None,
-            send_with_results: None,
-            txid: None,
-            tx: None,
-            no_send_change: None,
-            block_hash: None,
-            block_height: None,
-            merkle_root: None,
-            key: None,
+            ..Default::default()
         });
         assert!(
             matches!(err, WalletError::InsufficientFunds { message, total_satoshis_needed, more_satoshis_needed }
                 if message == "need more" && total_satoshis_needed == 1000 && more_satoshis_needed == 500)
         );
+
+        // WERR_OUTPUT_NOT_FOUND
+        let err = wallet_error_from_object(WalletErrorObject {
+            is_error: true,
+            name: "WERR_OUTPUT_NOT_FOUND".to_string(),
+            message: "missing output".to_string(),
+            outpoint: Some("aa.0".to_string()),
+            basket: Some("tokens".to_string()),
+            ..Default::default()
+        });
+        assert!(matches!(
+            err,
+            WalletError::OutputNotFound(ref inner)
+                if inner.message == "missing output"
+                    && inner.outpoint == "aa.0"
+                    && inner.basket.as_deref() == Some("tokens")
+        ));
+
+        // WERR_UTXO_REVIEW_INCONCLUSIVE
+        let err = wallet_error_from_object(make_obj(
+            "WERR_UTXO_REVIEW_INCONCLUSIVE",
+            "provider unknown",
+        ));
+        assert!(matches!(
+            err,
+            WalletError::UtxoReviewInconclusive(ref m) if m == "provider unknown"
+        ));
 
         // WERR_BROADCAST_UNAVAILABLE
         let err = wallet_error_from_object(make_obj("WERR_BROADCAST_UNAVAILABLE", "down"));

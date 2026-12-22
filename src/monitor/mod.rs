@@ -343,11 +343,12 @@ pub(crate) fn push_deactivated_header(queue: &mut Vec<DeactivatedHeader>, item: 
             // Explicit retry backoff from TaskReorg supersedes prior timestamp.
             existing.tries = item.tries;
             existing.when_msecs = item.when_msecs;
-        } else {
-            // Re-observation (e.g., periodic recent-height sweep) must NEVER
+        } else if item.tries == existing.tries {
+            // Same-try re-observation (e.g., periodic recent-height sweep) must NEVER
             // postpone aging of an already-queued deactivated header.
             existing.when_msecs = existing.when_msecs.min(item.when_msecs);
         }
+        // item.tries < existing.tries: stale re-observation while already backed off; ignore.
         return;
     }
     queue.push(item);
@@ -598,13 +599,12 @@ impl Monitor {
     /// Takes `&self` so callers holding `Arc<Monitor>` (including `Wallet::destroy`)
     /// can cleanly stop the background loop (F-01).
     pub async fn stop_tasks(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        self.stop_notify.notify_waiters();
-        let handle = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let handle = {
+            let mut jh = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
+            self.running.store(false, Ordering::SeqCst);
+            self.stop_notify.notify_waiters();
+            jh.take()
+        };
         if let Some(mut h) = handle {
             if tokio::time::timeout(std::time::Duration::from_secs(5), &mut h)
                 .await
@@ -940,12 +940,13 @@ impl MonitorBuilder {
         self
     }
 
-    /// Use default tasks preset (single-user with sync) — 16 tasks.
+    /// Use default tasks preset (single-user with sync) — 14 scheduled tasks + 2 on-demand `other_tasks`.
     ///
-    /// Wires: TaskClock, TaskMonitorCallHistory, TaskNewHeader, TaskSendWaiting,
+    /// Scheduled: TaskClock, TaskMonitorCallHistory, TaskNewHeader, TaskSendWaiting,
     /// TaskCheckForProofs, TaskCheckNoSends, TaskFailAbandoned, TaskUnFail,
     /// TaskReviewStatus, TaskReviewDoubleSpends, TaskReviewProvenTxs,
-    /// TaskReviewUtxos, TaskReorg, TaskArcSse, TaskSyncWhenIdle, TaskPurge.
+    /// TaskReorg, TaskArcSse, TaskSyncWhenIdle.
+    /// On-demand (`other_tasks`, invocable via `run_task`): TaskReviewUtxos, TaskPurge.
     /// (TaskMineBlock exists but is wired by NO preset.)
     pub fn default_tasks(mut self) -> Self {
         self.default_tasks = true;
@@ -953,7 +954,7 @@ impl MonitorBuilder {
     }
 
     /// Use multi-user tasks preset (without sync) — the default preset minus
-    /// TaskArcSse and TaskSyncWhenIdle (14 tasks).
+    /// TaskArcSse and TaskSyncWhenIdle (12 scheduled tasks + 2 on-demand `other_tasks`).
     pub fn multi_user_tasks(mut self) -> Self {
         self.multi_user_tasks = true;
         self
@@ -1034,8 +1035,9 @@ impl MonitorBuilder {
             _ => self.options.unproven_attempts_limit_test,
         };
 
-        // Build task list based on preset.
+        // Build task lists based on preset.
         let mut tasks: Vec<Box<dyn WalletMonitorTask>> = Vec::new();
+        let mut other_tasks: Vec<Box<dyn WalletMonitorTask>> = Vec::new();
 
         if self.default_tasks || self.multi_user_tasks {
             // -- Plan 03 tasks --
@@ -1108,9 +1110,6 @@ impl MonitorBuilder {
                     services.clone(),
                 ),
             ));
-            tasks.push(Box::new(tasks::task_review_utxos::TaskReviewUtxos::new(
-                make_storage(&storage),
-            )));
             tasks.push(Box::new(tasks::task_reorg::TaskReorg::new(
                 make_storage(&storage),
                 services.clone(),
@@ -1133,8 +1132,12 @@ impl MonitorBuilder {
                 tasks.push(Box::new(tasks::task_sync_when_idle::TaskSyncWhenIdle::new()));
             }
 
-            // TaskPurge: present in presets with long interval (TS comments it out in default)
-            tasks.push(Box::new(tasks::task_purge::TaskPurge::new(
+            // On-demand / non-default tasks (TS parity: ReviewUtxos and Purge are in
+            // `_otherTasks`, invocable via `run_task()` rather than scheduled automatically).
+            other_tasks.push(Box::new(tasks::task_review_utxos::TaskReviewUtxos::new(
+                make_storage(&storage),
+            )));
+            other_tasks.push(Box::new(tasks::task_purge::TaskPurge::new(
                 make_storage(&storage),
                 default_purge_params(),
             )));
@@ -1143,6 +1146,7 @@ impl MonitorBuilder {
         // Remove tasks by name
         for name in &self.removed_task_names {
             tasks.retain(|t| t.name() != name.as_str());
+            other_tasks.retain(|t| t.name() != name.as_str());
         }
 
         // Add extra tasks
@@ -1156,7 +1160,7 @@ impl MonitorBuilder {
             reorg_subscription_id: Arc::new(tokio::sync::Mutex::new(None)),
             chain,
             tasks: Arc::new(tokio::sync::Mutex::new(tasks)),
-            other_tasks: Vec::new(),
+            other_tasks,
             running: Arc::new(AtomicBool::new(false)),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
             check_now,

@@ -29,9 +29,7 @@ use crate::storage::action_types::{
     StorageCreateActionArgs, StorageCreateActionInput, StorageCreateActionOptions,
     StorageCreateActionOutput, StorageOutPoint, StorageProcessActionArgs,
 };
-use crate::storage::find_args::{
-    FindProvenTxReqsArgs, FindProvenTxsArgs, ProvenTxPartial, ProvenTxReqPartial,
-};
+use crate::storage::find_args::{FindProvenTxReqsArgs, ProvenTxReqPartial};
 use crate::storage::manager::WalletStorageManager;
 use crate::wallet::types::AuthId;
 
@@ -154,33 +152,6 @@ pub(crate) fn to_storage_args(
     })
 }
 
-/// Reconcile `#46`: if storage marked a `sendWith` txid as `Failed` solely
-/// because its `ProvenTxReq` was already archived/absent while a `ProvenTx`
-/// record exists in storage, classify it as `Unproven` (already sent/mined)
-/// matching TS `shareReqsWithWorld`.
-pub(crate) async fn reconcile_proven_send_with_results(
-    storage: &WalletStorageManager,
-    mut results: Vec<SendWithResult>,
-) -> WalletResult<Vec<SendWithResult>> {
-    for swr in &mut results {
-        if matches!(swr.status, ActionResultStatus::Failed) {
-            let proven = storage
-                .find_proven_txs(&FindProvenTxsArgs {
-                    partial: ProvenTxPartial {
-                        txid: Some(swr.txid.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .await?;
-            if !proven.is_empty() {
-                swr.status = ActionResultStatus::Unproven;
-            }
-        }
-    }
-    Ok(results)
-}
-
 /// Classify `PostBeefResult` entries scoped to a single `txid` within a batch.
 fn classify_broadcast_results_for_txid(results: &[PostBeefResult], txid: &str) -> BroadcastOutcome {
     let scoped: Vec<PostBeefResult> = results
@@ -228,9 +199,7 @@ pub(crate) async fn broadcast_and_review_action(
     is_send_with: bool,
     initial_send_with_results: Option<Vec<SendWithResult>>,
 ) -> WalletResult<(Vec<SendWithResult>, Vec<ReviewActionResult>)> {
-    let mut send_with_results =
-        reconcile_proven_send_with_results(storage, initial_send_with_results.unwrap_or_default())
-            .await?;
+    let mut send_with_results = initial_send_with_results.unwrap_or_default();
 
     // Collect every txid that needs immediate broadcast (ready sendWith txids + primary txid).
     let mut batch_txids: Vec<String> = Vec::new();
@@ -544,12 +513,10 @@ pub async fn signer_create_action(
             .await?;
             (sw, Some(review))
         } else {
-            let sw = reconcile_proven_send_with_results(
-                storage,
+            (
                 process_result.send_with_results.unwrap_or_default(),
+                process_result.not_delayed_results,
             )
-            .await?;
-            (sw, process_result.not_delayed_results)
         };
 
         if !args.is_no_send && !args.is_delayed {
@@ -629,11 +596,12 @@ pub async fn signer_create_action(
             let user_id = storage
                 .find_user_by_identity_key(auth)
                 .await?
-                .map(|u| u.user_id);
+                .ok_or_else(|| WalletError::Unauthorized("User not found".to_string()))?
+                .user_id;
             let rows = storage
                 .find_transactions(&FindTransactionsArgs {
                     partial: TransactionPartial {
-                        user_id,
+                        user_id: Some(user_id),
                         reference: Some(reference.clone()),
                         ..Default::default()
                     },
@@ -774,12 +742,10 @@ pub async fn signer_create_action(
         .await?;
         (sw, Some(review))
     } else {
-        let sw = reconcile_proven_send_with_results(
-            storage,
+        (
             process_result.send_with_results.unwrap_or_default(),
+            process_result.not_delayed_results,
         )
-        .await?;
-        (sw, process_result.not_delayed_results)
     };
 
     if !args.is_no_send && !args.is_delayed {

@@ -9,7 +9,7 @@
 //! are never missed), canonically validating replacement proofs, and persisting
 //! durable `"ReorgRecovery"` checkpoints in `monitor_events`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,8 +22,10 @@ use crate::monitor::{DeactivatedHeader, ONE_MINUTE, ONE_SECOND};
 use crate::services::services::VerifiedMerkleProof;
 use crate::services::traits::WalletServices;
 use crate::services::types::BlockHeader;
+use crate::status::{ProvenTxReqStatus, TransactionStatus};
 use crate::storage::find_args::{
-    FindMonitorEventsArgs, FindProvenTxsArgs, MonitorEventPartial, Paged, ProvenTxPartial,
+    FindMonitorEventsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs, FindTransactionsArgs,
+    MonitorEventPartial, Paged, ProvenTxPartial, ProvenTxReqPartial, TransactionPartial,
 };
 use crate::storage::manager::WalletStorageManager;
 use crate::tables::{MonitorEvent, ProvenTx};
@@ -160,9 +162,9 @@ pub struct TaskReorg {
     last_sweep_msecs: u64,
     /// Whether the durable `"ReorgRecovery"` checkpoint has been loaded.
     checkpoint_loaded: bool,
-    /// Bounded FIFO queue + O(1) set of dead-lettered `(height, block_hash)` pairs.
+    /// Bounded FIFO queue + O(1) lookup map of dead-lettered `(height, block_hash)` pairs.
     dead_lettered_order: VecDeque<(u32, String)>,
-    dead_lettered_set: HashSet<(u32, String)>,
+    dead_lettered_set: HashMap<u32, HashSet<String>>,
 }
 
 impl TaskReorg {
@@ -187,7 +189,7 @@ impl TaskReorg {
             last_sweep_msecs: 0,
             checkpoint_loaded: false,
             dead_lettered_order: VecDeque::new(),
-            dead_lettered_set: HashSet::new(),
+            dead_lettered_set: HashMap::new(),
         }
     }
 
@@ -215,7 +217,7 @@ impl TaskReorg {
             last_sweep_msecs: 0,
             checkpoint_loaded: false,
             dead_lettered_order: VecDeque::new(),
-            dead_lettered_set: HashSet::new(),
+            dead_lettered_set: HashMap::new(),
         }
     }
 
@@ -232,19 +234,30 @@ impl TaskReorg {
     }
 
     fn record_dead_letter(&mut self, height: u32, hash: String) {
-        let key = (height, hash);
-        if self.dead_lettered_set.insert(key.clone()) {
-            self.dead_lettered_order.push_back(key);
+        let inserted = self
+            .dead_lettered_set
+            .entry(height)
+            .or_default()
+            .insert(hash.clone());
+        if inserted {
+            self.dead_lettered_order.push_back((height, hash));
             while self.dead_lettered_order.len() > MAX_DEAD_LETTERED_HEADERS {
-                if let Some(evicted) = self.dead_lettered_order.pop_front() {
-                    self.dead_lettered_set.remove(&evicted);
+                if let Some((ev_height, ev_hash)) = self.dead_lettered_order.pop_front() {
+                    if let Some(set) = self.dead_lettered_set.get_mut(&ev_height) {
+                        set.remove(&ev_hash);
+                        if set.is_empty() {
+                            self.dead_lettered_set.remove(&ev_height);
+                        }
+                    }
                 }
             }
         }
     }
 
     fn is_dead_lettered(&self, height: u32, hash: &str) -> bool {
-        self.dead_lettered_set.contains(&(height, hash.to_string()))
+        self.dead_lettered_set
+            .get(&height)
+            .is_some_and(|hashes| hashes.contains(hash))
     }
 
     /// Load the latest durable `"ReorgRecovery"` checkpoint from `monitor_events`.
@@ -356,6 +369,8 @@ impl TaskReorg {
                     },
                     since: None,
                     paged: None,
+                    no_raw_tx: true,
+                    ..Default::default()
                 })
                 .await?;
             for ptx in by_hash {
@@ -372,6 +387,8 @@ impl TaskReorg {
                 },
                 since: None,
                 paged: None,
+                no_raw_tx: true,
+                ..Default::default()
             })
             .await?;
 
@@ -401,9 +418,181 @@ impl TaskReorg {
         Ok(rows)
     }
 
+    /// Immediately clear orphaned Merkle proof fields on `proven_txs` and revert linked
+    /// `transactions` (`Completed` -> `Unproven`) and `proven_tx_reqs` (`Completed` -> `Unmined`)
+    /// so orphaned proofs are never emitted in BEEF or presented as confirmed.
+    async fn invalidate_orphaned_proof(&self, ptx: &ProvenTx, log: &mut String) {
+        if !ptx.merkle_path.is_empty() || !ptx.merkle_root.is_empty() || !ptx.block_hash.is_empty()
+        {
+            let clear = ProvenTxPartial {
+                merkle_path: Some(Vec::new()),
+                merkle_root: Some(String::new()),
+                block_hash: Some(String::new()),
+                ..Default::default()
+            };
+            match self
+                .storage
+                .update_proven_tx(ptx.proven_tx_id, &clear)
+                .await
+            {
+                Ok(_) => {
+                    log.push_str(&format!(
+                        "    cleared orphaned proof fields on proven_tx_id={} txid={}\n",
+                        ptx.proven_tx_id, ptx.txid
+                    ));
+                }
+                Err(e) => {
+                    log.push_str(&format!(
+                        "    error clearing orphaned proof for txid {}: {}\n",
+                        ptx.txid, e
+                    ));
+                }
+            }
+        }
+
+        // Revert linked completed transactions to Unproven so callers/BEEF do not treat them as mined.
+        let mut seen_tx_ids = HashSet::new();
+        for tx_query in [
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    proven_tx_id: Some(ptx.proven_tx_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            if let Ok(txs) = self.storage.find_transactions(&tx_query).await {
+                for tx in txs {
+                    if !seen_tx_ids.insert(tx.transaction_id) {
+                        continue;
+                    }
+                    if tx.status == TransactionStatus::Completed {
+                        let _ = self
+                            .storage
+                            .update_transaction(
+                                tx.transaction_id,
+                                &TransactionPartial {
+                                    status: Some(TransactionStatus::Unproven),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        // Revert linked completed proven_tx_reqs to Unmined so TaskCheckForProofs re-acquires a proof.
+        if let Ok(reqs) = self
+            .storage
+            .find_proven_tx_reqs(&FindProvenTxReqsArgs {
+                partial: ProvenTxReqPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+        {
+            for req in reqs {
+                if req.status == ProvenTxReqStatus::Completed {
+                    let _ = self
+                        .storage
+                        .update_proven_tx_req(
+                            req.proven_tx_req_id,
+                            &ProvenTxReqPartial {
+                                status: Some(ProvenTxReqStatus::Unmined),
+                                notified: Some(false),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Restore any `Unproven` transactions / `Unmined` proven_tx_reqs back to `Completed`
+    /// after a replacement canonical proof has been persisted on `proven_txs`.
+    async fn restore_reproved_links(&self, ptx: &ProvenTx) {
+        let mut seen_tx_ids = HashSet::new();
+        for tx_query in [
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    proven_tx_id: Some(ptx.proven_tx_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            if let Ok(txs) = self.storage.find_transactions(&tx_query).await {
+                for tx in txs {
+                    if !seen_tx_ids.insert(tx.transaction_id) {
+                        continue;
+                    }
+                    if tx.status == TransactionStatus::Unproven {
+                        let _ = self
+                            .storage
+                            .update_transaction(
+                                tx.transaction_id,
+                                &TransactionPartial {
+                                    status: Some(TransactionStatus::Completed),
+                                    proven_tx_id: Some(ptx.proven_tx_id),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        if let Ok(reqs) = self
+            .storage
+            .find_proven_tx_reqs(&FindProvenTxReqsArgs {
+                partial: ProvenTxReqPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+        {
+            for req in reqs {
+                if req.status == ProvenTxReqStatus::Unmined {
+                    let _ = self
+                        .storage
+                        .update_proven_tx_req(
+                            req.proven_tx_req_id,
+                            &ProvenTxReqPartial {
+                                status: Some(ProvenTxReqStatus::Completed),
+                                proven_tx_id: Some(ptx.proven_tx_id),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Reprove a single affected `ProvenTx` with strict canonical Merkle path validation.
-    /// Returns `Ok(true)` if updated with a valid canonical proof, `Ok(false)` if unavailable
-    /// or non-canonical.
+    /// Returns `true` if updated with a valid canonical proof, `false` if unavailable
+    /// or non-canonical (in which case the orphaned proof is immediately invalidated).
     async fn reprove_single(&self, ptx: &ProvenTx, log: &mut String) -> bool {
         let mut verified_proof: Option<(Vec<u8>, BlockHeader, VerifiedMerkleProof)> = None;
         for attempt_idx in 0..2 {
@@ -441,6 +630,7 @@ impl TaskReorg {
                 "    no canonical updated proof available for txid {}\n",
                 ptx.txid
             ));
+            self.invalidate_orphaned_proof(ptx, log).await;
             return false;
         };
 
@@ -452,6 +642,7 @@ impl TaskReorg {
             .await
         {
             Ok(_) => {
+                self.restore_reproved_links(ptx).await;
                 log.push_str(&format!(
                     "    updated proof for txid {} to height {} index {} block {}\n",
                     ptx.txid, verified.block_height, verified.index, new_header.hash
@@ -497,10 +688,16 @@ impl TaskReorg {
                     },
                     since: None,
                     paged: None,
+                    ..Default::default()
                 })
                 .await?;
 
             for ptx in &ptxs {
+                if ptx.merkle_path.is_empty() && ptx.merkle_root.is_empty() {
+                    // Already invalidated on an earlier pass; TaskCheckForProofs /
+                    // deactivated-header retries will re-prove once re-mined.
+                    continue;
+                }
                 if self.is_dead_lettered(height, &ptx.block_hash) {
                     continue;
                 }

@@ -44,9 +44,26 @@ pub struct ArcSseClient {
 }
 
 impl ArcSseClient {
+    /// Create a new ARC SSE client, eagerly validating that `options.base_url`
+    /// uses HTTPS (or loopback HTTP only) so `callbackToken` and `arc_api_key`
+    /// are never transmitted in plaintext over untrusted networks (#63).
+    pub fn try_new(
+        options: ArcSseClientOptions,
+    ) -> crate::error::WalletResult<(Self, mpsc::Receiver<ArcSseEvent>)> {
+        let normalized = crate::storage::remoting::storage_client::normalize_storage_endpoint_url(
+            &options.base_url,
+        )?;
+        Ok(Self::new(ArcSseClientOptions {
+            base_url: normalized,
+            ..options
+        }))
+    }
+
     /// Create a new ARC SSE client and its event receiver channel.
     ///
     /// Returns the client and a receiver that will receive ArcSseEvent messages.
+    /// Note: `connect()` enforces HTTPS endpoint validation for non-loopback hosts;
+    /// prefer [`Self::try_new`] for eager validation.
     pub fn new(options: ArcSseClientOptions) -> (Self, mpsc::Receiver<ArcSseEvent>) {
         let (tx, rx) = mpsc::channel(100);
         let base_url = options.base_url.trim_end_matches('/').to_string();
@@ -126,6 +143,16 @@ impl ArcSseClient {
     }
 
     pub async fn connect(&mut self) {
+        if let Err(e) =
+            crate::storage::remoting::storage_client::normalize_storage_endpoint_url(&self.base_url)
+        {
+            tracing::error!(
+                url = %self.display_url,
+                error = %e,
+                "ArcSseClient: refusing to connect to insecure or invalid ARC SSE endpoint"
+            );
+            return;
+        }
         let url = self.stream_url();
         let mut backoff_secs: u64 = 1;
         let max_backoff_secs: u64 = 30;

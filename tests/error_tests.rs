@@ -272,6 +272,7 @@ fn wallet_error_object_serde_roundtrip() {
         block_height: None,
         merkle_root: None,
         key: None,
+        ..Default::default()
     };
     let json = serde_json::to_string(&obj).unwrap();
     let parsed: WalletErrorObject = serde_json::from_str(&json).unwrap();

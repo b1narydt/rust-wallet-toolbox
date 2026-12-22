@@ -163,12 +163,10 @@ pub async fn signer_sign_action(
         .await?;
         (swr, Some(ndr))
     } else {
-        let swr = super::create_action::reconcile_proven_send_with_results(
-            storage,
+        (
             process_result.send_with_results.unwrap_or_default(),
+            process_result.not_delayed_results,
         )
-        .await?;
-        (swr, process_result.not_delayed_results)
     };
 
     // F-02: Propagate WERR_REVIEW_ACTIONS on any undelayed failure.

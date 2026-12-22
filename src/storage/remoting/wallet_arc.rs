@@ -35,7 +35,7 @@
 //! let key = PrivateKey::from_random().unwrap();
 //! let proto = ProtoWallet::new(key);
 //! let wallet = WalletArc::new(proto);
-//! let client = StorageClient::new(wallet, "https://staging-storage.babbage.systems");
+//! let client = StorageClient::try_new(wallet, "https://staging-storage.babbage.systems").unwrap();
 //! ```
 
 use std::sync::Arc;

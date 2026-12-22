@@ -190,17 +190,26 @@ impl BulkCdnIngestor {
             .and_then(|s| s.strip_suffix(']'))
             .unwrap_or(host_raw);
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let is_disallowed_v4 = |v4: std::net::Ipv4Addr| -> bool {
+                let octets = v4.octets();
+                let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+                let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+                let is_this_net = octets[0] == 0;
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || is_cgnat
+                    || is_benchmark
+                    || is_this_net
+            };
             match ip {
                 std::net::IpAddr::V4(v4) => {
-                    if v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                        || v4.is_multicast()
-                        || v4.is_broadcast()
-                    {
+                    if is_disallowed_v4(v4) {
                         return Err(WalletError::Internal(format!(
-                            "Refusing private/local IP in manifest source_url: {source}"
+                            "Refusing private/local/reserved IP in manifest source_url: {source}"
                         )));
                     }
                 }
@@ -208,13 +217,7 @@ impl BulkCdnIngestor {
                     let seg0 = v6.segments()[0];
                     let is_ula = (seg0 & 0xfe00) == 0xfc00;
                     let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                    let mapped_private = v6.to_ipv4_mapped().is_some_and(|v4| {
-                        v4.is_loopback()
-                            || v4.is_private()
-                            || v4.is_link_local()
-                            || v4.is_unspecified()
-                            || v4.is_multicast()
-                    });
+                    let mapped_private = v6.to_ipv4_mapped().is_some_and(is_disallowed_v4);
                     if v6.is_loopback()
                         || v6.is_unspecified()
                         || v6.is_multicast()
@@ -245,7 +248,14 @@ impl BulkCdnIngestor {
 
     /// Download a binary header file from the CDN, verifying expected size and SHA-256 `file_hash`.
     async fn download_file(&self, file: &BulkHeaderFileInfo) -> WalletResult<Vec<u8>> {
-        if file.file_name.contains("..") || file.file_name.contains("://") {
+        let valid_file_name = !file.file_name.is_empty()
+            && !file.file_name.starts_with('/')
+            && !file.file_name.contains("..")
+            && file
+                .file_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+        if !valid_file_name {
             return Err(WalletError::Internal(format!(
                 "Invalid CDN manifest file_name: {}",
                 file.file_name
@@ -297,7 +307,12 @@ impl BulkCdnIngestor {
 
         // Validate expected size when `count` is declared.
         if file.count > 0 {
-            let expected_size = (file.count as usize) * 80;
+            let expected_size = (file.count as usize).checked_mul(80).ok_or_else(|| {
+                WalletError::Internal(format!(
+                    "File {} declared count {} overflows byte size",
+                    file.file_name, file.count
+                ))
+            })?;
             if data.len() != expected_size {
                 return Err(WalletError::Internal(format!(
                     "File {} size mismatch: expected {} bytes, got {}",
@@ -338,7 +353,16 @@ impl BulkCdnIngestor {
                 break;
             }
 
-            let header = self.deserialize_header(chunk, start_height + i as u32);
+            let Some(offset) = u32::try_from(i).ok() else {
+                warn!("Header index {} overflows u32", i);
+                break;
+            };
+            let Some(height) = start_height.checked_add(offset) else {
+                warn!("Header height overflows u32 at index {}", i);
+                break;
+            };
+
+            let header = self.deserialize_header(chunk, height);
             headers.push(header);
         }
 
@@ -545,6 +569,38 @@ impl BulkCdnIngestor {
                         data.len(),
                         remainder.len()
                     )));
+                }
+                if !chunks.is_empty() {
+                    if let Some(ref expected_prev) = file.prev_hash {
+                        if !expected_prev.is_empty() {
+                            let first_hdr = self.deserialize_header(&chunks[0], file.from_height);
+                            if !first_hdr.previous_hash.eq_ignore_ascii_case(expected_prev) {
+                                return Err(WalletError::Internal(format!(
+                                    "CDN file {} first header previous_hash mismatch: expected {}, got {}",
+                                    file.file_name, expected_prev, first_hdr.previous_hash
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(ref expected_last) = file.last_hash {
+                        if !expected_last.is_empty() {
+                            let last_idx = u32::try_from(chunks.len() - 1).map_err(|_| {
+                                WalletError::Internal("CDN header index overflow".to_string())
+                            })?;
+                            let last_height =
+                                file.from_height.checked_add(last_idx).ok_or_else(|| {
+                                    WalletError::Internal("CDN header height overflow".to_string())
+                                })?;
+                            let last_hdr =
+                                self.deserialize_header(&chunks[chunks.len() - 1], last_height);
+                            if !last_hdr.hash.eq_ignore_ascii_case(expected_last) {
+                                return Err(WalletError::Internal(format!(
+                                    "CDN file {} last header hash mismatch: expected {}, got {}",
+                                    file.file_name, expected_last, last_hdr.hash
+                                )));
+                            }
+                        }
+                    }
                 }
                 for (i, chunk) in chunks.iter().enumerate() {
                     let offset = u32::try_from(i).map_err(|_| {
@@ -760,6 +816,7 @@ mod tests {
             file_hash: Some("abc123".to_string()),
             chain: "main".to_string(),
             source_url: None,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&info).unwrap();
@@ -778,6 +835,7 @@ mod tests {
             files: vec![],
             headers_per_file: 100000,
             last_updated: Some("2024-01-01".to_string()),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&info).unwrap();
@@ -798,6 +856,7 @@ mod tests {
                 file_hash: None,
                 chain: "main".to_string(),
                 source_url: None,
+                ..Default::default()
             },
             BulkHeaderFileInfo {
                 file_name: "100000_199999.bin".to_string(),
@@ -807,6 +866,7 @@ mod tests {
                 file_hash: None,
                 chain: "main".to_string(),
                 source_url: None,
+                ..Default::default()
             },
             BulkHeaderFileInfo {
                 file_name: "0_99999_test.bin".to_string(),
@@ -816,6 +876,7 @@ mod tests {
                 file_hash: None,
                 chain: "test".to_string(),
                 source_url: None,
+                ..Default::default()
             },
         ];
 
@@ -913,17 +974,23 @@ mod tests {
             .validate_source_url(&format!("{DEFAULT_CDN_URL}/0_99999.bin"))
             .is_ok());
 
-        // Plain HTTP, loopback, RFC1918, cloud metadata, IPv6 local, and .local domains are rejected.
+        // Plain HTTP, loopback, RFC1918, CGNAT, benchmark, 0.0.0.0/8, cloud metadata, IPv6 local, and .local domains are rejected.
         for blocked in [
             "http://cdn.example.com/headers.bin",
             "https://127.0.0.1/secret",
             "https://169.254.169.254/latest/meta-data/",
             "https://10.0.0.1/internal",
             "https://192.168.1.1/router",
+            "https://100.64.0.1/cgnat",
+            "https://198.18.0.1/benchmark",
+            "https://0.0.0.0/this-net",
+            "https://0.1.2.3/this-net",
             "https://[::1]/loopback",
             "https://[fc00::1]/ula",
             "https://[::ffff:127.0.0.1]/mapped",
+            "https://[::ffff:100.64.0.1]/mapped-cgnat",
             "https://localhost/admin",
+            "https://sub.localhost/admin",
             "https://metadata.google.internal/computeMetadata",
         ] {
             assert!(
@@ -943,5 +1010,34 @@ mod tests {
         assert!(local_ingestor
             .validate_source_url("http://127.0.0.1:19999/other.bin")
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_download_file_rejects_invalid_file_name() {
+        let ingestor = BulkCdnIngestor::new(BulkCdnOptions::mainnet()).unwrap();
+        for bad_name in [
+            "",
+            "/etc/passwd",
+            "../secret.bin",
+            "dir/../../secret.bin",
+            "headers.bin?token=1",
+            "headers.bin#frag",
+            "headers.bin\\evil",
+            "headers with spaces.bin",
+        ] {
+            let info = BulkHeaderFileInfo {
+                file_name: bad_name.to_string(),
+                count: 1,
+                ..Default::default()
+            };
+            let err = ingestor
+                .download_file(&info)
+                .await
+                .expect_err(&format!("expected invalid file_name '{bad_name}' to fail"));
+            assert!(
+                err.to_string().contains("Invalid CDN manifest file_name"),
+                "unexpected error for '{bad_name}': {err}"
+            );
+        }
     }
 }

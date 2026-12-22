@@ -184,18 +184,87 @@ pub async fn merge_input_beef(
     result: &mut StorageCreateActionResult,
 ) -> WalletResult<()> {
     use bsv::transaction::beef::{Beef, BEEF_V2};
+    use std::collections::VecDeque;
 
     let mut beef = Beef::new(BEEF_V2);
 
-    // Merge caller-provided input_beef first (if any)
+    // #475: Parse caller-provided input_beef and prune unrelated branches so
+    // only the transitive ancestry closure of `result.inputs` is retained.
     if let Some(ref ib) = result.input_beef {
-        if !ib.is_empty() {
-            beef.merge_beef_from_binary(ib).map_err(|e| {
+        if !ib.is_empty() && !result.inputs.is_empty() {
+            let mut caller_beef = Beef::new(BEEF_V2);
+            caller_beef.merge_beef_from_binary(ib).map_err(|e| {
                 WalletError::Internal(format!(
                     "Failed to merge caller-provided inputBEEF ({} bytes): {e}",
                     ib.len()
                 ))
             })?;
+
+            // Walk transitive ancestor closure starting from declared inputs.
+            let mut queue: VecDeque<String> = VecDeque::new();
+            let mut keep: HashSet<String> = HashSet::new();
+            for input in &result.inputs {
+                if !input.source_txid.is_empty() && keep.insert(input.source_txid.clone()) {
+                    queue.push_back(input.source_txid.clone());
+                }
+            }
+            while let Some(txid) = queue.pop_front() {
+                if let Some(btx) = caller_beef.find_txid(&txid) {
+                    // Proven transactions (with a BUMP) terminate ancestry walk.
+                    if btx.bump_index.is_none() {
+                        if let Some(ref tx) = btx.tx {
+                            for inp in &tx.inputs {
+                                if let Some(ref parent) = inp.source_txid {
+                                    if !parent.is_empty() && keep.insert(parent.clone()) {
+                                        queue.push_back(parent.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Copy only kept entries (preserving topological order from caller_beef).
+            for btx in &caller_beef.txs {
+                if !keep.contains(&btx.txid) {
+                    continue;
+                }
+                let merged_bump_idx = match btx.bump_index {
+                    Some(bi) => {
+                        let bump = caller_beef.bumps.get(bi).ok_or_else(|| {
+                            WalletError::Internal(format!(
+                                "Caller inputBEEF tx {} references missing bump index {bi}",
+                                btx.txid
+                            ))
+                        })?;
+                        Some(beef.merge_bump(bump).map_err(|e| {
+                            WalletError::Internal(format!(
+                                "Failed to merge BUMP for caller inputBEEF tx {}: {e}",
+                                btx.txid
+                            ))
+                        })?)
+                    }
+                    None => None,
+                };
+                if let Some(ref tx) = btx.tx {
+                    let mut raw = Vec::new();
+                    tx.to_binary(&mut raw).map_err(|e| {
+                        WalletError::Internal(format!(
+                            "Failed to serialize caller inputBEEF tx {}: {e}",
+                            btx.txid
+                        ))
+                    })?;
+                    beef.merge_raw_tx(&raw, merged_bump_idx).map_err(|e| {
+                        WalletError::Internal(format!(
+                            "Failed to merge pruned caller inputBEEF tx {}: {e}",
+                            btx.txid
+                        ))
+                    })?;
+                } else {
+                    beef.merge_txid_only(&btx.txid);
+                }
+            }
         }
     }
 

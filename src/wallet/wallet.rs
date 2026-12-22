@@ -388,9 +388,25 @@ impl Wallet {
         } else {
             Ok(())
         };
+        if let (Err(_), Err(ref pkm_err)) = (&storage_res, &pkm_res) {
+            tracing::error!(
+                error = %pkm_err,
+                "Wallet::destroy: privileged key manager teardown also failed alongside storage destroy error"
+            );
+        }
         storage_res?;
         pkm_res?;
         Ok(())
+    }
+
+    /// Return all known transaction IDs currently cached in this wallet's
+    /// in-memory `BeefParty`, optionally merging `new_known_txids` first
+    /// (TS `Wallet.getKnownTxids` parity).
+    pub async fn get_known_txids(&self, new_known_txids: Option<&[String]>) -> Vec<String> {
+        let mut beef = self.beef.lock().await;
+        let known = crate::wallet::beef_helpers::get_known_txids(&mut beef.party, new_known_txids);
+        beef.sync_and_evict();
+        known
     }
 
     // -----------------------------------------------------------------------
