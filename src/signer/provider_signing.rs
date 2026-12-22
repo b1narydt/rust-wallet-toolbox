@@ -248,6 +248,14 @@ pub async fn complete_signed_transaction_with_provider(
                 must_be: format!("valid input index. vin {vin} out of range"),
             });
         }
+        if pending_inputs.iter().any(|p| p.vin as usize == vin) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "spends".to_string(),
+                must_be: format!(
+                    "a caller input index, not wallet-managed storage input vin {vin}"
+                ),
+            });
+        }
         tx.inputs[vin].unlocking_script =
             Some(UnlockingScript::from_binary(&spend.unlocking_script));
         if let Some(seq) = spend.sequence_number {
@@ -267,29 +275,8 @@ pub async fn complete_signed_transaction_with_provider(
 
         let source_locking_script = LockingScript::from_binary(&hex_to_bytes(&pdi.locking_script)?);
 
-        // Build a source-transaction STUB for sighash computation only. Its
-        // txid is NOT the real parent's — build_beef's ancestry merge refuses
-        // it and fetches the real parent from storage. Never let it reach a BEEF.
-        let mut source_tx = Transaction::new();
-        for _ in 0..tx.inputs[vin].source_output_index {
-            source_tx
-                .add_output(TransactionOutput {
-                    satoshis: Some(0),
-                    locking_script: LockingScript::from_binary(&[]),
-                    change: false,
-                })
-                .map_err(|e| WalletError::Internal(format!("Failed to pad source output: {e}")))?;
-        }
-        source_tx
-            .add_output(TransactionOutput {
-                satoshis: Some(pdi.source_satoshis),
-                locking_script: source_locking_script.clone(),
-                change: false,
-            })
-            .map_err(|e| WalletError::Internal(format!("Failed to add source output: {e}")))?;
-        tx.inputs[vin].source_transaction = Some(Box::new(source_tx));
-
-        // Compute sighash
+        // Compute sighash directly using explicit satoshis and locking script
+        // without fabricating a synthetic wrong-txid `source_transaction` stub.
         let preimage = tx
             .sighash_preimage(
                 vin,

@@ -6,8 +6,67 @@
 
 use bsv::wallet::error::WalletError;
 use bsv::wallet::interfaces::{
-    ActionResultStatus, CreateActionResult, InternalizeActionResult, SignActionResult,
+    ActionResultStatus, CreateActionResult, InternalizeActionResult, ReviewActionResult,
+    ReviewActionResultStatus, SendWithResult, SignActionResult,
 };
+use bsv::wallet::types::OutpointString;
+
+use crate::error::WalletError as ToolboxWalletError;
+
+/// Check whether a `ReviewActionResultStatus` requires caller review.
+///
+/// Matches TS `throwIfAnyUnsuccessful*`: `Success` is accepted; `DoubleSpend`,
+/// `ServiceError`, and `InvalidTx` require review.
+pub fn review_result_requires_review(status: &ReviewActionResultStatus) -> bool {
+    !matches!(status, ReviewActionResultStatus::Success)
+}
+
+/// Build a structured `ToolboxWalletError::ReviewActions` if any undelayed
+/// broadcast result or `sendWith` result was unsuccessful.
+pub fn check_undelayed_review_results(
+    not_delayed_results: Option<&[ReviewActionResult]>,
+    send_with_results: Option<&[SendWithResult]>,
+    txid: Option<String>,
+    tx: Option<Vec<u8>>,
+    no_send_change: Option<Vec<OutpointString>>,
+) -> Result<(), ToolboxWalletError> {
+    let review_results = not_delayed_results.unwrap_or(&[]);
+    let sw_results = send_with_results.unwrap_or(&[]);
+
+    let has_review_failure = review_results
+        .iter()
+        .any(|r| review_result_requires_review(&r.status));
+    let has_send_failure = sw_results
+        .iter()
+        .any(|r| matches!(r.status, ActionResultStatus::Failed));
+
+    if has_review_failure || has_send_failure {
+        let mut details: Vec<String> = review_results
+            .iter()
+            .filter(|r| review_result_requires_review(&r.status))
+            .map(|r| format!("txid={} status={:?}", r.txid, r.status))
+            .collect();
+        for swr in sw_results
+            .iter()
+            .filter(|r| matches!(r.status, ActionResultStatus::Failed))
+        {
+            details.push(format!("txid={} status={}", swr.txid, swr.status.as_str()));
+        }
+        return Err(ToolboxWalletError::ReviewActions {
+            message: format!(
+                "Undelayed broadcast results require review: {}",
+                details.join(", ")
+            ),
+            review_action_results: review_results.to_vec(),
+            send_with_results: sw_results.to_vec(),
+            txid,
+            tx,
+            no_send_change: no_send_change.unwrap_or_default(),
+        });
+    }
+
+    Ok(())
+}
 
 /// Check all `send_with_results` in a `CreateActionResult`.
 ///
@@ -24,10 +83,17 @@ pub fn throw_if_any_unsuccessful_create_actions(r: &CreateActionResult) -> Resul
         .collect();
 
     if !failures.is_empty() {
-        return Err(WalletError::Internal(format!(
-            "WERR_REVIEW_ACTIONS: createAction had unsuccessful results: {}",
-            failures.join(", ")
-        )));
+        let toolbox_err = ToolboxWalletError::ReviewActions {
+            message: format!("createAction had unsuccessful results: {}", failures.join(", ")),
+            review_action_results: vec![],
+            send_with_results: r.send_with_results.clone().unwrap_or_default(),
+            txid: r.txid.clone(),
+            tx: r.tx.clone(),
+            no_send_change: r.no_send_change.clone().unwrap_or_default(),
+        };
+        let payload = serde_json::to_string(&toolbox_err.to_wallet_error_object())
+            .unwrap_or_else(|_| toolbox_err.to_string());
+        return Err(WalletError::ReviewActions(payload));
     }
     Ok(())
 }
@@ -47,24 +113,39 @@ pub fn throw_if_any_unsuccessful_sign_actions(r: &SignActionResult) -> Result<()
         .collect();
 
     if !failures.is_empty() {
-        return Err(WalletError::Internal(format!(
-            "WERR_REVIEW_ACTIONS: signAction had unsuccessful results: {}",
-            failures.join(", ")
-        )));
+        let toolbox_err = ToolboxWalletError::ReviewActions {
+            message: format!("signAction had unsuccessful results: {}", failures.join(", ")),
+            review_action_results: vec![],
+            send_with_results: r.send_with_results.clone().unwrap_or_default(),
+            txid: r.txid.clone(),
+            tx: r.tx.clone(),
+            no_send_change: vec![],
+        };
+        let payload = serde_json::to_string(&toolbox_err.to_wallet_error_object())
+            .unwrap_or_else(|_| toolbox_err.to_string());
+        return Err(WalletError::ReviewActions(payload));
     }
     Ok(())
 }
 
 /// Check an `InternalizeActionResult` for success.
 ///
-/// If `accepted` is false, returns a `WalletError::Internal`.
+/// If `accepted` is false, returns a structured `WalletError::ReviewActions`.
 pub fn throw_if_unsuccessful_internalize_action(
     r: &InternalizeActionResult,
 ) -> Result<(), WalletError> {
     if !r.accepted {
-        return Err(WalletError::Internal(
-            "WERR_REVIEW_ACTIONS: internalizeAction was not accepted".to_string(),
-        ));
+        let toolbox_err = ToolboxWalletError::ReviewActions {
+            message: "internalizeAction was not accepted".to_string(),
+            review_action_results: vec![],
+            send_with_results: vec![],
+            txid: None,
+            tx: None,
+            no_send_change: vec![],
+        };
+        let payload = serde_json::to_string(&toolbox_err.to_wallet_error_object())
+            .unwrap_or_else(|_| toolbox_err.to_string());
+        return Err(WalletError::ReviewActions(payload));
     }
     Ok(())
 }

@@ -136,6 +136,10 @@ pub const SPEC_OP_THROW_REVIEW_ACTIONS: &str =
 pub const SPEC_OP_WALLET_BALANCE: &str =
     "893b7646de0e1c9f741bd6e9169b76a8847ae34adef7bef1e6a285371206d2e8";
 
+/// Special operation: wallet-managed UTXOs (basket).
+/// Matches TS 3.0.0 `specOpWalletManagedUtxos` for paginated BRC-29 UTXO queries.
+pub const SPEC_OP_WALLET_MANAGED_UTXOS: &str = "1c194f041e00d6718193d636e98952f5";
+
 /// Special operation: invalid change (basket).
 /// Used as the basket name for invalid change outputs.
 pub const SPEC_OP_INVALID_CHANGE: &str =
@@ -160,7 +164,10 @@ pub const SPEC_OP_FAILED_ACTIONS: &str =
 pub fn is_spec_op_basket(basket: &str) -> bool {
     matches!(
         basket,
-        SPEC_OP_WALLET_BALANCE | SPEC_OP_INVALID_CHANGE | SPEC_OP_SET_WALLET_CHANGE_PARAMS
+        SPEC_OP_WALLET_BALANCE
+            | SPEC_OP_WALLET_MANAGED_UTXOS
+            | SPEC_OP_INVALID_CHANGE
+            | SPEC_OP_SET_WALLET_CHANGE_PARAMS
     )
 }
 
