@@ -12,13 +12,243 @@
 pub mod interactors;
 pub mod types;
 
+use std::time::Duration;
+
 use crate::error::WalletError;
 use bsv::primitives::private_key::PrivateKey;
 use serde::de::DeserializeOwned;
 use types::{
     CompleteAuthResponse, DeleteUserResponse, FaucetResponse, LinkedMethodsResponse,
-    ShamirShareResponse, StartAuthResponse, UnlinkResponse, WABInfo,
+    ShamirShareResponse, StartAuthResponse, UnlinkResponse, WABInfo, WabResponse,
 };
+
+/// Connection timeout for WAB HTTP requests.
+pub(crate) const WAB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Overall per-request timeout for WAB HTTP requests.
+pub(crate) const WAB_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum allowed HTTP response body size (1 MiB).
+pub(crate) const WAB_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum allowed WAB server base URL length.
+const WAB_MAX_URL_BYTES: usize = 2048;
+
+/// Check whether a normalized host string refers strictly to a local loopback interface.
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" {
+        return true;
+    }
+    if let Some(prefix) = lower.strip_suffix(".localhost") {
+        // Require a non-empty valid DNS label prefix (no leading/trailing dots).
+        return !prefix.is_empty()
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    }
+    false
+}
+
+fn invalid_url(must_be: impl Into<String>) -> WalletError {
+    WalletError::InvalidParameter {
+        parameter: "server_url".to_string(),
+        must_be: must_be.into(),
+    }
+}
+
+/// Validate and canonicalize a WAB server base URL.
+///
+/// Security requirements:
+/// - Requires `https://` for all remote hosts.
+/// - Permits `http://` ONLY for local loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`).
+/// - Rejects embedded credentials (`@`), query strings (`?`), fragments (`#`),
+///   backslashes, whitespace, control characters, invalid ports, and `..` path segments.
+pub fn validate_wab_server_url(raw: &str) -> Result<String, WalletError> {
+    if raw.is_empty() || raw.len() > WAB_MAX_URL_BYTES {
+        return Err(invalid_url("non-empty and <= 2048 bytes"));
+    }
+    if raw
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\' | b'@'))
+    {
+        return Err(invalid_url(
+            "a valid URL without whitespace, credentials, query, or fragment",
+        ));
+    }
+
+    let (scheme, rest) = if let Some(r) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("HTTPS://"))
+    {
+        ("https", r)
+    } else if let Some(r) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("HTTP://"))
+    {
+        ("http", r)
+    } else {
+        // Case-insensitive check for mixed-case http/https schemes.
+        let lower_prefix: String = raw.chars().take(8).collect::<String>().to_ascii_lowercase();
+        if lower_prefix == "https://" {
+            ("https", &raw[8..])
+        } else if lower_prefix.starts_with("http://") {
+            ("http", &raw[7..])
+        } else {
+            return Err(invalid_url(
+                "an https:// URL (or http:// for localhost only)",
+            ));
+        }
+    };
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    if authority.is_empty() {
+        return Err(invalid_url("a URL with a non-empty host"));
+    }
+
+    // Parse host and optional port from authority.
+    let (host, port_opt) = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| invalid_url("a valid bracketed IPv6 host"))?;
+        let host_part = &authority[..=close];
+        let after = &authority[close + 1..];
+        if after.is_empty() {
+            (host_part, None)
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            (host_part, Some(port_str))
+        } else {
+            return Err(invalid_url("valid characters after IPv6 literal"));
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(invalid_url("bracketed IPv6 address"));
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if host.is_empty() {
+        return Err(invalid_url("a URL with a non-empty host"));
+    }
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || (port_str.len() > 1 && port_str.starts_with('0'))
+        {
+            return Err(invalid_url(format!("a valid TCP port, got {port_str:?}")));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| invalid_url(format!("a TCP port in 1..=65535, got {port_str:?}")))?;
+        if port == 0 {
+            return Err(invalid_url("a non-zero TCP port"));
+        }
+    }
+
+    // Validate host characters (DNS hostname, IPv4, or bracketed IPv6).
+    if host.starts_with('[') {
+        let inner = &host[1..host.len() - 1];
+        if inner.is_empty()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(invalid_url("a valid IPv6 host"));
+        }
+    } else {
+        if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+            return Err(invalid_url("a well-formed hostname"));
+        }
+        if !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err(invalid_url("a host containing only valid DNS/IP characters"));
+        }
+    }
+
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(invalid_url("an https:// URL for non-localhost hosts"));
+    }
+
+    // Reject path traversal segments in optional base path.
+    let trimmed_path = raw_path.trim_end_matches('/');
+    if !trimmed_path.is_empty() {
+        for seg in trimmed_path.split('/') {
+            if seg == ".." {
+                return Err(invalid_url("a path without '..' traversal segments"));
+            }
+        }
+    }
+
+    let normalized_authority = match port_opt {
+        Some(p) => format!("{}:{p}", host.to_ascii_lowercase()),
+        None => host.to_ascii_lowercase(),
+    };
+    Ok(format!("{scheme}://{normalized_authority}{trimmed_path}"))
+}
+
+/// Construct a hardened `reqwest::Client` with explicit connect/request timeouts
+/// and redirects disabled (preventing HTTPS->HTTP downgrade or SSRF redirects).
+pub(crate) fn build_wab_http_client() -> Result<reqwest::Client, WalletError> {
+    reqwest::Client::builder()
+        .connect_timeout(WAB_CONNECT_TIMEOUT)
+        .timeout(WAB_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| WalletError::Internal(format!("Failed to construct WAB HTTP client: {e}")))
+}
+
+/// Read an HTTP response with status check, 1 MiB body limit, JSON parsing,
+/// and semantic schema validation.
+pub(crate) async fn read_validated_json<T>(
+    mut response: reqwest::Response,
+    url: &str,
+) -> Result<T, WalletError>
+where
+    T: DeserializeOwned + WabResponse,
+{
+    if !response.status().is_success() {
+        return Err(WalletError::Internal(format!(
+            "HTTP {} from {}",
+            response.status(),
+            url
+        )));
+    }
+
+    if let Some(len) = response.content_length() {
+        if len > WAB_MAX_RESPONSE_BYTES as u64 {
+            return Err(WalletError::Internal(format!(
+                "Response from {url} exceeds maximum allowed size of {WAB_MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| WalletError::Internal(format!("Failed to read response from {url}: {e}")))?
+    {
+        if body.len().saturating_add(chunk.len()) > WAB_MAX_RESPONSE_BYTES {
+            return Err(WalletError::Internal(format!(
+                "Response from {url} exceeds maximum allowed size of {WAB_MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let parsed: T = serde_json::from_slice(&body)
+        .map_err(|e| WalletError::Internal(format!("Failed to parse response from {url}: {e}")))?;
+    parsed.validate()?;
+    Ok(parsed)
+}
 
 /// HTTP client for communicating with a Wallet Authentication Backend (WAB) server.
 ///
@@ -27,18 +257,41 @@ use types::{
 pub struct WABClient {
     /// Base URL of the WAB server (no trailing slash).
     server_url: String,
-    /// Reusable HTTP client instance.
+    /// Pre-validated canonical base URL, or the validation error if `new()` was
+    /// passed an insecure or malformed URL.
+    validated_url: Result<String, String>,
+    /// Reusable HTTP client instance with explicit timeouts.
     client: reqwest::Client,
 }
 
 impl WABClient {
+    /// Create a new WABClient targeting the given server URL, validating the URL
+    /// eagerly (enforcing HTTPS for remote hosts and rejecting malformed URLs).
+    pub fn try_new(server_url: &str) -> Result<Self, WalletError> {
+        let canonical = validate_wab_server_url(server_url)?;
+        let client = build_wab_http_client()?;
+        Ok(Self {
+            server_url: canonical.clone(),
+            validated_url: Ok(canonical),
+            client,
+        })
+    }
+
     /// Create a new WABClient targeting the given server URL.
     ///
     /// The URL is trimmed of any trailing slash for consistent path construction.
+    /// If the URL violates transport security rules (e.g., plaintext `http://`
+    /// to a non-localhost host), construction succeeds for API compatibility
+    /// but all network calls fail closed with an error. Prefer [`Self::try_new`]
+    /// to detect invalid URLs eagerly.
     pub fn new(server_url: &str) -> Self {
+        let trimmed = server_url.trim_end_matches('/').to_string();
+        let validated_url = validate_wab_server_url(server_url).map_err(|e| e.to_string());
+        let client = build_wab_http_client().unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            server_url: server_url.trim_end_matches('/').to_string(),
-            client: reqwest::Client::new(),
+            server_url: validated_url.clone().unwrap_or(trimmed),
+            validated_url,
+            client,
         }
     }
 
@@ -47,17 +300,25 @@ impl WABClient {
         &self.server_url
     }
 
+    /// Ensure the configured server URL passed transport validation.
+    fn validated_base_url(&self) -> Result<&str, WalletError> {
+        match &self.validated_url {
+            Ok(url) => Ok(url.as_str()),
+            Err(msg) => Err(invalid_url(msg.clone())),
+        }
+    }
+
     // ========================================================================
     // Private helper
     // ========================================================================
 
-    /// POST a JSON body to `{server_url}{path}` and deserialize the response.
-    async fn post_json<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &serde_json::Value,
-    ) -> Result<T, WalletError> {
-        let url = format!("{}{}", self.server_url, path);
+    /// POST a JSON body to `{server_url}{path}` and deserialize & validate the response.
+    async fn post_json<T>(&self, path: &str, body: &serde_json::Value) -> Result<T, WalletError>
+    where
+        T: DeserializeOwned + WabResponse,
+    {
+        let base = self.validated_base_url()?;
+        let url = format!("{base}{path}");
         let response = self
             .client
             .post(&url)
@@ -66,18 +327,7 @@ impl WABClient {
             .await
             .map_err(|e| WalletError::Internal(format!("HTTP request to {url} failed: {e}")))?;
 
-        if !response.status().is_success() {
-            return Err(WalletError::Internal(format!(
-                "HTTP {} from {}",
-                response.status(),
-                url
-            )));
-        }
-
-        response
-            .json::<T>()
-            .await
-            .map_err(|e| WalletError::Internal(format!("Failed to parse response from {url}: {e}")))
+        read_validated_json(response, &url).await
     }
 
     // ========================================================================
@@ -86,7 +336,8 @@ impl WABClient {
 
     /// Retrieve WAB server info (GET /info).
     pub async fn get_info(&self) -> Result<WABInfo, WalletError> {
-        let url = format!("{}/info", self.server_url);
+        let base = self.validated_base_url()?;
+        let url = format!("{base}/info");
         let response = self
             .client
             .get(&url)
@@ -94,10 +345,7 @@ impl WABClient {
             .await
             .map_err(|e| WalletError::Internal(format!("HTTP GET {url} failed: {e}")))?;
 
-        response
-            .json::<WABInfo>()
-            .await
-            .map_err(|e| WalletError::Internal(format!("Failed to parse info response: {e}")))
+        read_validated_json(response, &url).await
     }
 
     /// Generate a random 256-bit presentation key as a hex string (client side).
@@ -290,11 +538,75 @@ mod tests {
         let client = WABClient::new("http://localhost:3000/");
         assert_eq!(client.server_url(), "http://localhost:3000");
 
-        let client2 = WABClient::new("http://example.com");
-        assert_eq!(client2.server_url(), "http://example.com");
+        let client2 = WABClient::try_new("https://example.com").unwrap();
+        assert_eq!(client2.server_url(), "https://example.com");
 
-        let client3 = WABClient::new("http://example.com///");
-        assert_eq!(client3.server_url(), "http://example.com");
+        let client3 = WABClient::try_new("https://example.com///").unwrap();
+        assert_eq!(client3.server_url(), "https://example.com");
+    }
+
+    #[test]
+    fn test_validate_wab_server_url_enforces_https_except_loopback() {
+        // Allowed: HTTPS remote + HTTP loopback.
+        assert_eq!(
+            validate_wab_server_url("https://wab.example.com/").unwrap(),
+            "https://wab.example.com"
+        );
+        assert_eq!(
+            validate_wab_server_url("https://WAB.Example.COM:8443/api/").unwrap(),
+            "https://wab.example.com:8443/api"
+        );
+        assert_eq!(
+            validate_wab_server_url("http://localhost:3000/").unwrap(),
+            "http://localhost:3000"
+        );
+        assert_eq!(
+            validate_wab_server_url("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            validate_wab_server_url("http://[::1]:3000").unwrap(),
+            "http://[::1]:3000"
+        );
+        assert_eq!(
+            validate_wab_server_url("http://dev.localhost:3000").unwrap(),
+            "http://dev.localhost:3000"
+        );
+
+        // Rejected: plaintext HTTP to non-loopback, spoofed localhost, credentials, query/fragment, traversal.
+        for bad in [
+            "",
+            "http://example.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://0.0.0.0:3000",
+            "ftp://wab.example.com",
+            "https://user:pass@wab.example.com",
+            "https://wab.example.com?foo=bar",
+            "https://wab.example.com#frag",
+            "https://wab.example.com/../secret",
+            "https://wab.example.com:0",
+            "https://wab.example.com:99999",
+            "https://wab.example.com/ foo",
+        ] {
+            assert!(
+                validate_wab_server_url(bad).is_err(),
+                "expected URL to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wab_client_rejects_insecure_remote_http_fail_closed() {
+        let client = WABClient::new("http://example.com");
+        let err = client
+            .get_info()
+            .await
+            .expect_err("insecure remote HTTP must fail closed");
+        assert!(
+            err.to_string().contains("https://"),
+            "expected https error, got: {err}"
+        );
     }
 
     #[test]
