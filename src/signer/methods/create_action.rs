@@ -626,9 +626,14 @@ pub async fn signer_create_action(
             .map_err(|e| WalletError::Internal(format!("Failed to compute txid: {e}")))?;
         {
             use crate::storage::find_args::{FindTransactionsArgs, TransactionPartial};
+            let user_id = storage
+                .find_user_by_identity_key(auth)
+                .await?
+                .map(|u| u.user_id);
             let rows = storage
                 .find_transactions(&FindTransactionsArgs {
                     partial: TransactionPartial {
+                        user_id,
                         reference: Some(reference.clone()),
                         ..Default::default()
                     },

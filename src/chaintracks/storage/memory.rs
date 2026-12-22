@@ -119,6 +119,27 @@ pub(crate) fn contiguous_ranges(heights: impl Iterator<Item = u32>) -> Vec<Heigh
     ranges
 }
 
+/// Derive a uniformly distributed 64-bit lookup key from a block hash string.
+///
+/// Canonical Bitcoin block hashes are 64-char big-endian display hex whose
+/// *leading* characters are mostly `'0'` (PoW target). The *trailing* 16 hex
+/// chars correspond to the least-significant 64 bits of the double-SHA256
+/// digest and are uniformly random. Non-hex synthetic test hashes fall back to
+/// FNV-1a 64-bit.
+fn bulk_hash_prefix_key(hash: &str) -> u64 {
+    if hash.len() == 64 {
+        if let Ok(v) = u64::from_str_radix(&hash[48..64], 16) {
+            return v;
+        }
+    }
+    let mut acc: u64 = 0xcbf29ce484222325;
+    for &b in hash.as_bytes() {
+        acc ^= u64::from(b);
+        acc = acc.wrapping_mul(0x100000001b3);
+    }
+    acc
+}
+
 /// Inner state protected by a single `RwLock` to eliminate lock-ordering issues.
 struct Inner {
     headers: HashMap<u64, LiveBlockHeader>,
@@ -132,6 +153,57 @@ struct Inner {
     /// heights stay reachable while live storage stays bounded. Mirrors the TS
     /// `BulkFileDataManager`, minus the CDN file layout (a local-only store).
     bulk: BTreeMap<u32, PackedBulkHeader>,
+    /// Compact O(1) lookup index mapping `bulk_hash_prefix_key(hash)` -> height.
+    /// Rare 64-bit prefix collisions spill into `bulk_hash_overflow`. Every hit
+    /// is verified against the full header hash via `PackedBulkHeader::matches_hash`.
+    bulk_hash_prefix: HashMap<u64, u32>,
+    bulk_hash_overflow: HashMap<u64, Vec<u32>>,
+}
+
+impl Inner {
+    fn index_bulk_hash(&mut self, hash: &str, height: u32) {
+        let key = bulk_hash_prefix_key(hash);
+        match self.bulk_hash_prefix.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(height);
+            }
+            std::collections::hash_map::Entry::Occupied(o) => {
+                if *o.get() != height {
+                    let overflow = self.bulk_hash_overflow.entry(key).or_default();
+                    if !overflow.contains(&height) {
+                        overflow.push(height);
+                    }
+                }
+            }
+        }
+    }
+
+    fn unindex_bulk_entry(&mut self, height: u32, old: &PackedBulkHeader) {
+        let old_hash = match old {
+            PackedBulkHeader::Raw80(raw) => compute_block_hash(raw),
+            PackedBulkHeader::Full(h) => h.hash.clone(),
+        };
+        let key = bulk_hash_prefix_key(&old_hash);
+        if self.bulk_hash_prefix.get(&key) == Some(&height) {
+            if let Some(mut overflow) = self.bulk_hash_overflow.remove(&key) {
+                if let Some(replacement) = overflow.pop() {
+                    self.bulk_hash_prefix.insert(key, replacement);
+                    if !overflow.is_empty() {
+                        self.bulk_hash_overflow.insert(key, overflow);
+                    }
+                } else {
+                    self.bulk_hash_prefix.remove(&key);
+                }
+            } else {
+                self.bulk_hash_prefix.remove(&key);
+            }
+        } else if let Some(overflow) = self.bulk_hash_overflow.get_mut(&key) {
+            overflow.retain(|&h| h != height);
+            if overflow.is_empty() {
+                self.bulk_hash_overflow.remove(&key);
+            }
+        }
+    }
 }
 
 /// In-memory storage backend implementing the full `ChaintracksStorage` trait.
@@ -166,6 +238,8 @@ impl MemoryStorage {
                 next_id: 1,
                 tip_id: None,
                 bulk: BTreeMap::new(),
+                bulk_hash_prefix: HashMap::new(),
+                bulk_hash_overflow: HashMap::new(),
             }),
         }
     }
@@ -476,6 +550,13 @@ impl ChaintracksStorageQuery for MemoryStorage {
                 return Ok(Some(BlockHeader::from(live.clone())));
             }
         }
+        let key = bulk_hash_prefix_key(hash);
+        let primary = inner.bulk_hash_prefix.get(&key).copied();
+        let overflow = inner.bulk_hash_overflow.get(&key);
+        if primary.is_none() && overflow.is_none() {
+            return Ok(None);
+        }
+
         let target_internal_digest: Option<[u8; 32]> = if hash.len() == 64 {
             hex::decode(hash).ok().and_then(|mut bytes| {
                 if bytes.len() == 32 {
@@ -490,11 +571,24 @@ impl ChaintracksStorageQuery for MemoryStorage {
         } else {
             None
         };
-        Ok(inner
-            .bulk
-            .iter()
-            .find(|(_, p)| p.matches_hash(hash, target_internal_digest.as_ref()))
-            .map(|(&height, p)| p.to_block_header(height)))
+
+        if let Some(height) = primary {
+            if let Some(p) = inner.bulk.get(&height) {
+                if p.matches_hash(hash, target_internal_digest.as_ref()) {
+                    return Ok(Some(p.to_block_header(height)));
+                }
+            }
+        }
+        if let Some(heights) = overflow {
+            for &height in heights {
+                if let Some(p) = inner.bulk.get(&height) {
+                    if p.matches_hash(hash, target_internal_digest.as_ref()) {
+                        return Ok(Some(p.to_block_header(height)));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn find_live_header_for_merkle_root(
@@ -509,10 +603,25 @@ impl ChaintracksStorageQuery for MemoryStorage {
     }
 
     async fn get_headers_bytes(&self, height: u32, count: u32) -> WalletResult<Vec<u8>> {
-        let mut result = Vec::with_capacity(count as usize * 80);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let inner = self.read_inner()?;
+        let max_bulk = inner.bulk.keys().next_back().copied();
+        let max_live = inner.height_to_id.keys().copied().max();
+        let Some(max_stored) = max_bulk.into_iter().chain(max_live).max() else {
+            return Ok(Vec::new());
+        };
+        let end = (u64::from(height) + u64::from(count)).min(u64::from(max_stored) + 1);
+        if u64::from(height) >= end {
+            return Ok(Vec::new());
+        }
+        let bounded_count = (end - u64::from(height)) as usize;
+        let max_possible = inner.headers.len().saturating_add(inner.bulk.len());
+        let mut result = Vec::with_capacity(bounded_count.min(max_possible).saturating_mul(80));
 
-        for h in height..height + count {
+        for h_u64 in u64::from(height)..end {
+            let h = h_u64 as u32;
             // Live (active) window first, then archived bulk storage, so ranges
             // spanning the live/bulk boundary serialize contiguously.
             let raw = if let Some(&id) = inner.height_to_id.get(&h) {
@@ -613,7 +722,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
                 }
                 let ancestor = self.find_common_ancestor(&tip_header, new_header).await?;
                 match ancestor {
-                    Some(a) => Ok(tip_header.height - a.height),
+                    Some(a) => Ok(tip_header.height.saturating_sub(a.height)),
                     None => Ok(0),
                 }
             }
@@ -770,8 +879,11 @@ impl ChaintracksStorageIngest for MemoryStorage {
         let mut inner = self.write_inner()?;
         let mut inserted = 0u32;
         for h in headers {
-            if let std::collections::btree_map::Entry::Vacant(e) = inner.bulk.entry(h.height) {
-                e.insert(PackedBulkHeader::from_block_header(h.clone()));
+            if !inner.bulk.contains_key(&h.height) {
+                inner.index_bulk_hash(&h.hash, h.height);
+                inner
+                    .bulk
+                    .insert(h.height, PackedBulkHeader::from_block_header(h.clone()));
                 inserted += 1;
             }
         }
@@ -842,9 +954,13 @@ impl ChaintracksStorageIngest for MemoryStorage {
         // Archive the confirmed headers into bulk storage keyed by height.
         for h in &candidates {
             let bh = BlockHeader::from(h.clone());
-            inner
-                .bulk
-                .insert(bh.height, PackedBulkHeader::from_block_header(bh));
+            let hash = bh.hash.clone();
+            let height = bh.height;
+            let packed = PackedBulkHeader::from_block_header(bh);
+            if let Some(old) = inner.bulk.insert(height, packed) {
+                inner.unindex_bulk_entry(height, &old);
+            }
+            inner.index_bulk_hash(&hash, height);
         }
         let migrated = candidates.len() as u32;
 
@@ -938,6 +1054,10 @@ impl ChaintracksStorageIngest for MemoryStorage {
         inner.merkle_to_id.clear();
         inner.merkle_to_id.shrink_to(0);
         inner.bulk.clear();
+        inner.bulk_hash_prefix.clear();
+        inner.bulk_hash_prefix.shrink_to(0);
+        inner.bulk_hash_overflow.clear();
+        inner.bulk_hash_overflow.shrink_to(0);
         inner.next_id = 1;
         inner.tip_id = None;
         Ok(())
@@ -1714,5 +1834,50 @@ mod tests {
             tip.chain_work, w,
             "tip chain_work must be cumulative, not single-block"
         );
+    }
+
+    #[tokio::test]
+    async fn test_bulk_hash_index_and_get_headers_bytes_bounds() {
+        let storage = MemoryStorage::new(Chain::Main);
+
+        // Insert 20 bulk headers and verify O(1) hash lookup finds them all.
+        let mut bulk = Vec::new();
+        for i in 0..20u32 {
+            let prev = if i == 0 {
+                ZERO_HASH.to_string()
+            } else {
+                format!("{:064x}", i)
+            };
+            bulk.push(BlockHeader {
+                version: 1,
+                previous_hash: prev,
+                merkle_root: format!("{:064x}", 1000 + i),
+                time: 1_700_000_000 + i,
+                bits: LOW_BITS,
+                nonce: i,
+                height: i,
+                hash: format!("{:064x}", i + 1),
+            });
+        }
+        assert_eq!(storage.insert_bulk_headers_batch(&bulk).await.unwrap(), 20);
+
+        let found = storage
+            .find_header_for_block_hash(&format!("{:064x}", 15))
+            .await
+            .unwrap()
+            .expect("bulk header must be indexed by hash");
+        assert_eq!(found.height, 14);
+
+        // Overflowing height + count must not panic or over-allocate.
+        let empty = storage.get_headers_bytes(u32::MAX, 100).await.unwrap();
+        assert!(empty.is_empty());
+
+        // drop_all_data clears the bulk hash index as well.
+        storage.drop_all_data().await.unwrap();
+        assert!(storage
+            .find_header_for_block_hash(&format!("{:064x}", 15))
+            .await
+            .unwrap()
+            .is_none());
     }
 }

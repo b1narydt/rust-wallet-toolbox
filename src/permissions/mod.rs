@@ -1035,39 +1035,42 @@ impl WalletInterface for WalletPermissionsManager {
         let canonical_orig = require_canonical_originator(originator)?;
         let is_admin = self.is_admin(Some(&canonical_orig));
 
-        let pending = if is_admin {
-            let mut map = self.pending_actions.lock().await;
-            let removed = map.remove(&args.reference);
-            crate::utility::maybe_shrink_map(&mut map);
-            removed
-        } else {
-            let mut map = self.pending_actions.lock().await;
-            let entry = map.get(&args.reference).ok_or_else(|| {
-                bsv::wallet::error::WalletError::NotImplemented(
-                    "Unauthorized sign_action: unknown pending action reference".to_string(),
-                )
-            })?;
-            if entry.originator != canonical_orig {
-                return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
-                    "Unauthorized sign_action: reference belongs to a different originator (caller: {canonical_orig})"
-                )));
+        // Validate originator and clone metadata without removing yet so
+        // retryable sign_action errors (e.g. bad unlocking script, transient
+        // RPC error) leave the pending action intact for retry or explicit abort.
+        let pending = {
+            let map = self.pending_actions.lock().await;
+            if is_admin {
+                map.get(&args.reference).cloned()
+            } else {
+                let entry = map.get(&args.reference).ok_or_else(|| {
+                    bsv::wallet::error::WalletError::Protocol {
+                        code: 4,
+                        message: "Unauthorized sign_action: unknown pending action reference"
+                            .to_string(),
+                    }
+                })?;
+                if entry.originator != canonical_orig {
+                    return Err(bsv::wallet::error::WalletError::Protocol {
+                        code: 4,
+                        message: format!(
+                            "Unauthorized sign_action: reference belongs to a different originator (caller: {canonical_orig})"
+                        ),
+                    });
+                }
+                Some(entry.clone())
             }
-            let removed = map.remove(&args.reference);
-            crate::utility::maybe_shrink_map(&mut map);
-            removed
         };
 
         let reference = args.reference.clone();
-        let result = match self.inner.sign_action(args, Some(&canonical_orig)).await {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = self
-                    .inner
-                    .abort_action(AbortActionArgs { reference }, Some(&canonical_orig))
-                    .await;
-                return Err(e);
-            }
-        };
+        let result = self.inner.sign_action(args, Some(&canonical_orig)).await?;
+
+        // Signing succeeded — remove the tracked pending action now.
+        {
+            let mut map = self.pending_actions.lock().await;
+            map.remove(&reference);
+            crate::utility::maybe_shrink_map(&mut map);
+        }
 
         if let Some(ref p) = pending {
             if let Some(ref tx_bytes) = result.tx {
@@ -1097,14 +1100,19 @@ impl WalletInterface for WalletPermissionsManager {
         } else {
             let mut map = self.pending_actions.lock().await;
             let entry = map.get(&args.reference).ok_or_else(|| {
-                bsv::wallet::error::WalletError::NotImplemented(
-                    "Unauthorized abort_action: unknown pending action reference".to_string(),
-                )
+                bsv::wallet::error::WalletError::Protocol {
+                    code: 4,
+                    message: "Unauthorized abort_action: unknown pending action reference"
+                        .to_string(),
+                }
             })?;
             if entry.originator != canonical_orig {
-                return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
-                    "Unauthorized abort_action: reference belongs to a different originator (caller: {canonical_orig})"
-                )));
+                return Err(bsv::wallet::error::WalletError::Protocol {
+                    code: 4,
+                    message: format!(
+                        "Unauthorized abort_action: reference belongs to a different originator (caller: {canonical_orig})"
+                    ),
+                });
             }
             map.remove(&args.reference);
             crate::utility::maybe_shrink_map(&mut map);

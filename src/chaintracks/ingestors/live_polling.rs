@@ -318,11 +318,15 @@ impl LivePollingIngestor {
                     }
                 }
 
-                // Add to bounded live headers window (newest first)
+                // Add to bounded live headers window (oldest-first, matching Chaintracks
+                // and LiveWebSocketIngestor so tail slicing preserves the newest headers).
                 {
                     let mut live = live_headers.write().await;
-                    live.insert(0, header);
-                    live.truncate(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
+                    live.push(header);
+                    if live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                        let excess = live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                        live.drain(..excess);
+                    }
                 }
 
                 // Broadcast to subscribers
@@ -370,7 +374,7 @@ impl LiveIngestor for LivePollingIngestor {
         }
         self.running.store(true, Ordering::SeqCst);
 
-        // Wrap only the bounded tail of existing headers for the polling loop
+        // Wrap only the bounded tail of existing headers (oldest-first) for the polling loop
         let start = live_headers
             .len()
             .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
@@ -403,15 +407,13 @@ impl LiveIngestor for LivePollingIngestor {
         // Wait for initial poll
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-        // Copy bounded recent headers back
+        // Copy bounded recent tail back (oldest-first)
         let updated = headers_arc.read().await;
+        let tail_start = updated
+            .len()
+            .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
         live_headers.clear();
-        live_headers.extend(
-            updated
-                .iter()
-                .take(crate::chaintracks::MAX_LIVE_HEADER_CACHE)
-                .cloned(),
-        );
+        live_headers.extend(updated[tail_start..].iter().cloned());
         crate::utility::maybe_shrink_vec(live_headers);
 
         Ok(())

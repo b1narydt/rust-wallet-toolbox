@@ -458,7 +458,15 @@ impl BulkWocIngestor {
         const BULK_BATCH_SIZE: usize = 10_000;
         const LIVE_TIP_WINDOW: u32 = 200;
 
-        let links = self.get_header_byte_file_links().await?;
+        let mut links = self.get_header_byte_file_links().await?;
+        // Sort deterministically: ranged files ascending by `low`, then unranged (`is_latest`) last.
+        links.sort_by(|a, b| match (&a.range, &b.range) {
+            (Some(ra), Some(rb)) => ra.low.cmp(&rb.low).then_with(|| ra.high.cmp(&rb.high)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.is_latest.cmp(&b.is_latest),
+        });
+
         let storage = self.storage.read().await.clone();
 
         // Determine height ranges already present in storage so we skip covered files.
@@ -481,9 +489,16 @@ impl BulkWocIngestor {
             false
         };
 
+        let has_explicit_latest = links.iter().any(|l| l.is_latest);
+        let max_ranged_high: Option<u32> = links
+            .iter()
+            .filter_map(|l| l.range.as_ref().map(|r| r.high))
+            .max();
+
         let mut bulk_batch: Vec<BlockHeader> = Vec::with_capacity(BULK_BATCH_SIZE);
         let mut returned_headers = Vec::new();
         let mut last_height: Option<u32> = None;
+        let mut prev_height_hash: Option<(u32, String)> = None;
         let mut ingested_count: usize = 0;
 
         for link in &links {
@@ -503,19 +518,46 @@ impl BulkWocIngestor {
             }
 
             let data = self.download_header_file(link).await?;
-            let start_height = link
-                .range
-                .as_ref()
-                .map(|r| r.low)
-                .or(last_height.map(|h| h + 1))
-                .unwrap_or(0);
+            let (chunks, remainder) = data.as_chunks::<80>();
+            if !remainder.is_empty() {
+                return Err(WalletError::Internal(format!(
+                    "WOC header file {} has truncated data: {} bytes ({} trailing bytes)",
+                    link.file_name,
+                    data.len(),
+                    remainder.len()
+                )));
+            }
 
-            let chunks = data.as_chunks::<80>().0;
+            let start_height = match &link.range {
+                Some(r) => r.low,
+                None => last_height
+                    .map(|h| {
+                        h.checked_add(1).ok_or_else(|| {
+                            WalletError::Internal("WOC bulk height overflow".to_string())
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(0),
+            };
+
             let file_high = start_height.saturating_add((chunks.len() as u32).saturating_sub(1));
+            // Route the final LIVE_TIP_WINDOW headers into live storage on the latest file,
+            // OR on the highest ranged file when the manifest marks no file `is_latest`.
+            let is_tip_file = link.is_latest
+                || (!has_explicit_latest
+                    && link
+                        .range
+                        .as_ref()
+                        .is_some_and(|r| Some(r.high) == max_ranged_high));
             let latest_live_cutoff = file_high.saturating_sub(LIVE_TIP_WINDOW);
 
             for (i, chunk) in chunks.iter().enumerate() {
-                let height = start_height + i as u32;
+                let offset = u32::try_from(i).map_err(|_| {
+                    WalletError::Internal("WOC bulk header index overflow".to_string())
+                })?;
+                let height = start_height.checked_add(offset).ok_or_else(|| {
+                    WalletError::Internal("WOC bulk header height overflow".to_string())
+                })?;
                 let header = self.deserialize_header(chunk, height);
                 last_height = Some(header.height);
 
@@ -526,12 +568,35 @@ impl BulkWocIngestor {
                     )));
                 }
 
+                // Verify continuous previous_hash chain linkage.
+                if height > 0 {
+                    let expected_prev = match &prev_height_hash {
+                        Some((ph, hash)) if *ph == height - 1 => Some(hash.clone()),
+                        _ => match &storage {
+                            Some(stor) => stor
+                                .find_header_for_height(height - 1)
+                                .await?
+                                .map(|p| p.hash),
+                            None => None,
+                        },
+                    };
+                    if let Some(expected) = expected_prev {
+                        if header.previous_hash != expected {
+                            return Err(WalletError::Internal(format!(
+                                "WOC bulk header at height {} ({}) has broken previous_hash: expected {}, got {}",
+                                header.height, header.hash, expected, header.previous_hash
+                            )));
+                        }
+                    }
+                }
+                prev_height_hash = Some((height, header.hash.clone()));
+
                 if let Some(ref stor) = storage {
                     // Skip heights already covered in storage.
                     if covered.iter().any(|c| c.contains(header.height)) {
                         continue;
                     }
-                    let use_live = link.is_latest && header.height >= latest_live_cutoff;
+                    let use_live = is_tip_file && header.height >= latest_live_cutoff;
                     if !use_live {
                         bulk_batch.push(header);
                         ingested_count += 1;

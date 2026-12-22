@@ -339,8 +339,15 @@ pub(crate) fn push_deactivated_header(queue: &mut Vec<DeactivatedHeader>, item: 
         .iter_mut()
         .find(|d| d.header.height == item.header.height && d.header.hash == item.header.hash)
     {
-        existing.tries = existing.tries.max(item.tries);
-        existing.when_msecs = existing.when_msecs.max(item.when_msecs);
+        if item.tries > existing.tries {
+            // Explicit retry backoff from TaskReorg supersedes prior timestamp.
+            existing.tries = item.tries;
+            existing.when_msecs = item.when_msecs;
+        } else {
+            // Re-observation (e.g., periodic recent-height sweep) must NEVER
+            // postpone aging of an already-queued deactivated header.
+            existing.when_msecs = existing.when_msecs.min(item.when_msecs);
+        }
         return;
     }
     queue.push(item);
@@ -431,6 +438,11 @@ impl Monitor {
     /// Tasks are preserved behind an `Arc<Mutex<_>>` so calling `stop_tasks()`
     /// followed by `start_tasks()`, `run_once()`, or `run_task()` works cleanly (P1-2).
     pub fn start_tasks(&self) -> WalletResult<()> {
+        // Hold `join_handle` across the `running` transition and `tokio::spawn`
+        // so a concurrent `stop_tasks()` / `destroy()` can never observe `None`
+        // and return while the spawned task is still starting up.
+        let mut jh_guard = self.join_handle.lock().unwrap_or_else(|e| e.into_inner());
+
         if self
             .running
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -454,9 +466,17 @@ impl Monitor {
         let reorg_subscription_id = self.reorg_subscription_id.clone();
 
         let handle = tokio::spawn(async move {
+            if !running.load(Ordering::SeqCst) {
+                return;
+            }
+
             // Ensure the monitor's storage manager is initialized before tasks run.
             if let Err(e) = storage.make_available().await {
                 warn!("Monitor storage make_available failed: {e}");
+            }
+
+            if !running.load(Ordering::SeqCst) {
+                return;
             }
 
             // Subscribe to Chaintracks reorg notifications if configured (P0-3).
@@ -470,6 +490,10 @@ impl Monitor {
                 {
                     warn!("Monitor chaintracks subscribe_reorgs failed: {e}");
                 }
+            }
+
+            if !running.load(Ordering::SeqCst) {
+                return;
             }
 
             // First iteration: run async_setup on all tasks with panic isolation (P1-3)
@@ -558,11 +582,8 @@ impl Monitor {
             info!("Monitor polling loop stopped");
         });
 
-        let prev = self
-            .join_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(handle);
+        let prev = jh_guard.replace(handle);
+        drop(jh_guard);
         if let Some(old) = prev {
             old.abort();
         }

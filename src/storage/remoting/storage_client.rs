@@ -376,8 +376,14 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         self
     }
 
-    /// Send a JSON-RPC 2.0 request and return the raw optional `"result"` value.
-    async fn rpc_call_raw(&self, method: &str, params: Vec<Value>) -> WalletResult<Option<Value>> {
+    /// Send a JSON-RPC 2.0 request using a specific `AuthFetch` instance and timeout.
+    async fn rpc_call_raw_with_client(
+        &self,
+        auth_fetch: &AuthFetch<W>,
+        method: &str,
+        params: Vec<Value>,
+        timeout: std::time::Duration,
+    ) -> WalletResult<Option<Value>> {
         let url = normalize_storage_endpoint_url(&self.endpoint_url)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
@@ -393,12 +399,6 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let mut headers = HashMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
 
-        let auth_guard = self.auth_fetch.read().await;
-        let auth_fetch = auth_guard.as_ref().ok_or_else(|| {
-            WalletError::InvalidOperation("StorageClient has been destroyed".to_string())
-        })?;
-
-        let timeout = self.options.request_timeout;
         let response = tokio::time::timeout(
             timeout,
             auth_fetch.fetch(&url, "POST", Some(body_bytes), Some(headers)),
@@ -415,6 +415,16 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         parse_rpc_response(response.status, &response.body, id)
     }
 
+    /// Send a JSON-RPC 2.0 request and return the raw optional `"result"` value.
+    async fn rpc_call_raw(&self, method: &str, params: Vec<Value>) -> WalletResult<Option<Value>> {
+        let auth_guard = self.auth_fetch.read().await;
+        let auth_fetch = auth_guard.as_ref().ok_or_else(|| {
+            WalletError::InvalidOperation("StorageClient has been destroyed".to_string())
+        })?;
+        self.rpc_call_raw_with_client(auth_fetch, method, params, self.options.request_timeout)
+            .await
+    }
+
     /// Send a JSON-RPC 2.0 request expecting a typed `"result"` payload.
     async fn rpc_call<T: serde::de::DeserializeOwned>(
         &self,
@@ -427,12 +437,6 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
             ))
         })?;
         serde_json::from_value::<T>(result).map_err(WalletError::SerdeJson)
-    }
-
-    /// Send a JSON-RPC 2.0 request whose response may omit or nullify `"result"`.
-    async fn rpc_call_void(&self, method: &str, params: Vec<Value>) -> WalletResult<()> {
-        let _ = self.rpc_call_raw(method, params).await?;
-        Ok(())
     }
 
     /// Update a proven transaction request with a newly proven transaction.
@@ -509,11 +513,13 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
     }
 
     async fn make_available(&self) -> WalletResult<Settings> {
-        let mut guard = self.settings.lock().await;
-
-        // Return cached value if already fetched.
-        if let Some(ref cached) = *guard {
-            return Ok(cached.clone());
+        // Fast-path check under lock, then drop the mutex BEFORE network I/O
+        // so concurrent `destroy()` or readers are never blocked for the full HTTP timeout.
+        {
+            let guard = self.settings.lock().await;
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
         }
 
         let settings: Settings = self.rpc_call("makeAvailable", vec![]).await?;
@@ -545,9 +551,12 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
             }
         }
 
-        *guard = Some(settings.clone());
-        // Release store — pairs with Acquire load in is_available().
-        self.settings_cached.store(true, Ordering::Release);
+        let mut guard = self.settings.lock().await;
+        if self.auth_fetch.read().await.is_some() {
+            *guard = Some(settings.clone());
+            // Release store — pairs with Acquire load in is_available().
+            self.settings_cached.store(true, Ordering::Release);
+        }
 
         Ok(settings)
     }
@@ -573,14 +582,23 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
     }
 
     async fn destroy(&self) -> WalletResult<()> {
-        let rpc_res = self.rpc_call_void("destroy", vec![]).await;
-        // Always release local state and drop `AuthFetch<W>` even if the remote
-        // RPC fails or times out, breaking any `Arc` reference cycle when `W`
-        // wraps a `Wallet` holding this `StorageClient`.
+        // Release local state and take `AuthFetch<W>` FIRST so that even if
+        // this future is cancelled or dropped mid-RPC, any `Arc` reference
+        // cycle through `W` is already deterministically broken.
         *self.settings.lock().await = None;
         self.settings_cached.store(false, Ordering::Release);
-        *self.auth_fetch.write().await = None;
-        rpc_res
+        let auth_fetch = self.auth_fetch.write().await.take();
+
+        if let Some(client) = auth_fetch {
+            let teardown_timeout = self
+                .options
+                .request_timeout
+                .min(std::time::Duration::from_secs(5));
+            let _ = self
+                .rpc_call_raw_with_client(&client, "destroy", vec![], teardown_timeout)
+                .await?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

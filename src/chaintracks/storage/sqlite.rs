@@ -752,6 +752,33 @@ impl SqliteStorage {
         Ok(rows.iter().map(Self::row_to_header).collect())
     }
 
+    /// Look up cumulative `chain_work` for `parent_height` inside an active SQLite
+    /// transaction, checking bulk headers first and then active live headers.
+    async fn fetch_parent_chain_work_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        parent_height: u32,
+    ) -> WalletResult<Option<String>> {
+        if let Some(work) = sqlx::query_scalar::<_, String>(
+            "SELECT chain_work FROM chaintracks_bulk_headers WHERE height = ? LIMIT 1",
+        )
+        .bind(i64::from(parent_height))
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            return Ok(Some(work));
+        }
+
+        let live_work = sqlx::query_scalar::<_, String>(
+            "SELECT chain_work FROM chaintracks_live_headers \
+             WHERE height = ? AND is_active = 1 LIMIT 1",
+        )
+        .bind(i64::from(parent_height))
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        Ok(live_work)
+    }
+
     /// Get all headers at a specific height (including forks)
     pub async fn get_headers_at_height(&self, height: u32) -> WalletResult<Vec<LiveBlockHeader>> {
         let rows = sqlx::query("SELECT * FROM chaintracks_live_headers WHERE height = ?")
@@ -910,7 +937,7 @@ impl ChaintracksStorageQuery for SqliteStorage {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let end = height + count;
+        let end = u64::from(height) + u64::from(count);
 
         // Live (active) window rows in range.
         let live_rows = sqlx::query(
@@ -920,7 +947,7 @@ impl ChaintracksStorageQuery for SqliteStorage {
             ORDER BY height ASC
             "#,
         )
-        .bind(height as i64)
+        .bind(i64::from(height))
         .bind(end as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -939,7 +966,7 @@ impl ChaintracksStorageQuery for SqliteStorage {
             ORDER BY height ASC
             "#,
         )
-        .bind(height as i64)
+        .bind(i64::from(height))
         .bind(end as i64)
         .fetch_all(&self.pool)
         .await?;
@@ -1116,8 +1143,8 @@ impl ChaintracksStorageQuery for SqliteStorage {
                     // Find common ancestor
                     let ancestor = self.find_common_ancestor(new_header, &current_tip).await?;
                     match ancestor {
-                        Some(a) => Ok(current_tip.height - a.height),
-                        None => Ok(current_tip.height),
+                        Some(a) => Ok(current_tip.height.saturating_sub(a.height)),
+                        None => Ok(0),
                     }
                 }
             }
@@ -1275,32 +1302,84 @@ impl ChaintracksStorageIngest for SqliteStorage {
         if headers.is_empty() {
             return Ok(0);
         }
-        let mut tx = self.pool.begin().await?;
+
+        // Ensure headers are processed in ascending height order so cumulative
+        // `chain_work` accumulates accurately from the parent block.
+        let sorted_owned: Vec<BlockHeader>;
+        let ordered: &[BlockHeader] = if headers.windows(2).all(|w| w[0].height <= w[1].height) {
+            headers
+        } else {
+            sorted_owned = {
+                let mut v = headers.to_vec();
+                v.sort_by_key(|h| h.height);
+                v
+            };
+            &sorted_owned
+        };
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().to_rfc3339();
+
+        // Pre-compute cumulative chain_work for each header in ascending height order.
+        let mut prev_height_work: Option<(u32, String)> = None;
+        let mut rows: Vec<(&BlockHeader, String)> = Vec::with_capacity(ordered.len());
+
+        for h in ordered {
+            let parent_work: Option<String> = if h.height == 0 {
+                None
+            } else if let Some((ph, ref pw)) = prev_height_work {
+                if ph == h.height - 1 {
+                    Some(pw.clone())
+                } else {
+                    Self::fetch_parent_chain_work_tx(&mut tx, h.height - 1).await?
+                }
+            } else {
+                Self::fetch_parent_chain_work_tx(&mut tx, h.height - 1).await?
+            };
+
+            let block_work = calculate_work(h.bits);
+            let cumulative_work = match parent_work {
+                Some(ref pw) if !pw.is_empty() => add_work(pw, &block_work),
+                _ => block_work,
+            };
+            prev_height_work = Some((h.height, cumulative_work.clone()));
+            rows.push((h, cumulative_work));
+        }
+
+        // Batch into multi-row VALUES chunks (90 rows * 10 cols = 900 binds,
+        // safely below SQLite's 999 legacy bind-parameter limit).
+        const CHUNK_ROWS: usize = 90;
         let mut inserted: u32 = 0;
 
-        for h in headers {
-            let work = calculate_work(h.bits);
-            let res = sqlx::query(
-                r#"
-                INSERT OR IGNORE INTO chaintracks_bulk_headers
-                    (height, hash, previous_hash, merkle_root, chain_work,
-                     version, time, bits, nonce, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(h.height as i64)
-            .bind(&h.hash)
-            .bind(&h.previous_hash)
-            .bind(&h.merkle_root)
-            .bind(&work)
-            .bind(h.version as i64)
-            .bind(h.time as i64)
-            .bind(h.bits as i64)
-            .bind(h.nonce as i64)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
+        for chunk in rows.chunks(CHUNK_ROWS) {
+            let mut sql = String::from(
+                "INSERT OR IGNORE INTO chaintracks_bulk_headers \
+                 (height, hash, previous_hash, merkle_root, chain_work, \
+                  version, time, bits, nonce, created_at) VALUES ",
+            );
+            for (idx, _) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push_str("(?,?,?,?,?,?,?,?,?,?)");
+            }
+
+            let mut query = sqlx::query(&sql);
+            for (h, work) in chunk {
+                query = query
+                    .bind(i64::from(h.height))
+                    .bind(&h.hash)
+                    .bind(&h.previous_hash)
+                    .bind(&h.merkle_root)
+                    .bind(work)
+                    .bind(i64::from(h.version))
+                    .bind(i64::from(h.time))
+                    .bind(i64::from(h.bits))
+                    .bind(i64::from(h.nonce))
+                    .bind(&now);
+            }
+
+            let res = query.execute(&mut *tx).await?;
             inserted += res.rows_affected() as u32;
         }
 
@@ -1354,12 +1433,25 @@ impl ChaintracksStorageIngest for SqliteStorage {
             return Ok(0);
         }
 
+        // Acquire the SQLite write lock BEFORE reading the tip and candidates so no
+        // concurrent reorg can interleave between snapshot selection, bulk archival,
+        // and live-window deletion.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
         // Never migrate the current chain tip: leaving it in the live window
         // keeps fork-choice and tip invariants intact (fail-closed). Candidates
         // are the oldest `count` *active* headers strictly below the tip height.
-        let tip_height = match self.get_tip().await? {
-            Some(tip) => tip.height,
-            None => return Ok(0),
+        let tip_height: i64 = match sqlx::query_scalar(
+            "SELECT height FROM chaintracks_live_headers WHERE is_chain_tip = 1 LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            Some(height) => height,
+            None => {
+                tx.rollback().await?;
+                return Ok(0);
+            }
         };
 
         let candidates = sqlx::query(
@@ -1370,46 +1462,56 @@ impl ChaintracksStorageIngest for SqliteStorage {
             LIMIT ?
             "#,
         )
-        .bind(tip_height as i64)
-        .bind(count as i64)
-        .fetch_all(&self.pool)
+        .bind(tip_height)
+        .bind(i64::from(count))
+        .fetch_all(&mut *tx)
         .await?;
 
         if candidates.is_empty() {
+            tx.rollback().await?;
             return Ok(0);
         }
 
         let now = Utc::now().to_rfc3339();
-        let mut max_height: u32 = 0;
-        let mut migrated: u32 = 0;
+        let headers: Vec<LiveBlockHeader> = candidates.iter().map(Self::row_to_header).collect();
+        let max_height: u32 = headers.iter().map(|h| h.height).max().unwrap_or(0);
+        let migrated: u32 = headers.len() as u32;
 
-        let mut tx = self.pool.begin().await?;
+        // Defensive invariant: never archive/delete at or above the current tip height.
+        if i64::from(max_height) >= tip_height {
+            tx.rollback().await?;
+            return Ok(0);
+        }
 
-        // Archive each confirmed header into bulk storage (idempotent per height).
-        for row in &candidates {
-            let h = Self::row_to_header(row);
-            max_height = max_height.max(h.height);
-            migrated += 1;
-            sqlx::query(
-                r#"
-                INSERT OR REPLACE INTO chaintracks_bulk_headers
-                    (height, hash, previous_hash, merkle_root, chain_work,
-                     version, time, bits, nonce, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(h.height as i64)
-            .bind(&h.hash)
-            .bind(&h.previous_hash)
-            .bind(&h.merkle_root)
-            .bind(&h.chain_work)
-            .bind(h.version as i64)
-            .bind(h.time as i64)
-            .bind(h.bits as i64)
-            .bind(h.nonce as i64)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
+        // Archive confirmed headers into bulk storage in multi-row chunks (idempotent per height).
+        const CHUNK_ROWS: usize = 90;
+        for chunk in headers.chunks(CHUNK_ROWS) {
+            let mut sql = String::from(
+                "INSERT OR REPLACE INTO chaintracks_bulk_headers \
+                 (height, hash, previous_hash, merkle_root, chain_work, \
+                  version, time, bits, nonce, created_at) VALUES ",
+            );
+            for (idx, _) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push_str("(?,?,?,?,?,?,?,?,?,?)");
+            }
+            let mut query = sqlx::query(&sql);
+            for h in chunk {
+                query = query
+                    .bind(i64::from(h.height))
+                    .bind(&h.hash)
+                    .bind(&h.previous_hash)
+                    .bind(&h.merkle_root)
+                    .bind(&h.chain_work)
+                    .bind(i64::from(h.version))
+                    .bind(i64::from(h.time))
+                    .bind(i64::from(h.bits))
+                    .bind(i64::from(h.nonce))
+                    .bind(&now);
+            }
+            query.execute(&mut *tx).await?;
         }
 
         // Remove every live header at or below the highest migrated height —
@@ -1425,12 +1527,12 @@ impl ChaintracksStorageIngest for SqliteStorage {
             )
             "#,
         )
-        .bind(max_height as i64)
+        .bind(i64::from(max_height))
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query("DELETE FROM chaintracks_live_headers WHERE height <= ?")
-            .bind(max_height as i64)
+        sqlx::query("DELETE FROM chaintracks_live_headers WHERE height <= ? AND is_chain_tip = 0")
+            .bind(i64::from(max_height))
             .execute(&mut *tx)
             .await?;
 
@@ -2655,5 +2757,57 @@ mod tests {
         storage.drop_all_data().await.unwrap();
         assert_eq!(storage.header_count().await.unwrap(), 0);
         assert_eq!(storage.bulk_header_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_batch_multi_row_cumulative_chain_work_and_bounds() {
+        let storage = create_test_storage().await;
+
+        // Build 120 headers (> 90-row SQLite chunk size) and feed them in reverse order
+        // to verify insert_bulk_headers_batch sorts ascending and computes cumulative chain_work.
+        let mut headers = Vec::with_capacity(120);
+        for i in 0..120u32 {
+            let prev = if i == 0 {
+                "0".repeat(64)
+            } else {
+                format!("{:064x}", i)
+            };
+            headers.push(BlockHeader {
+                version: 1,
+                previous_hash: prev,
+                merkle_root: format!("{:064x}", 10_000 + i),
+                time: 1_700_000_000 + i,
+                bits: 0x1d00_ffff,
+                nonce: i,
+                height: i,
+                hash: format!("{:064x}", i + 1),
+            });
+        }
+        headers.reverse();
+
+        let inserted = storage.insert_bulk_headers_batch(&headers).await.unwrap();
+        assert_eq!(inserted, 120);
+        assert_eq!(storage.bulk_header_count().await.unwrap(), 120);
+
+        // Verify cumulative chain_work grew strictly across the batch.
+        let cw0: String =
+            sqlx::query_scalar("SELECT chain_work FROM chaintracks_bulk_headers WHERE height = 0")
+                .fetch_one(storage.pool())
+                .await
+                .unwrap();
+        let cw119: String = sqlx::query_scalar(
+            "SELECT chain_work FROM chaintracks_bulk_headers WHERE height = 119",
+        )
+        .fetch_one(storage.pool())
+        .await
+        .unwrap();
+        assert!(
+            cw119 > cw0,
+            "bulk chain_work must accumulate across heights (h0={cw0}, h119={cw119})"
+        );
+
+        // Overflowing height + count in get_headers_bytes must return empty without wrapping.
+        let empty = storage.get_headers_bytes(u32::MAX, 50).await.unwrap();
+        assert!(empty.is_empty());
     }
 }

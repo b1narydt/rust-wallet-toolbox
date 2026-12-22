@@ -419,18 +419,15 @@ impl WalletAuthenticationManager {
         interactor: &dyn AuthMethodInteractor,
         payload: serde_json::Value,
     ) -> Result<StartAuthResponse, WalletError> {
-        // Generate presentation key if not already set
-        {
+        // Generate presentation key if not already set and clone while holding lock once
+        let presentation_key = {
             let mut pk = self.presentation_key.lock().await;
             if pk.is_none() {
                 *pk = Some(WABClient::generate_random_presentation_key()?);
             }
-        }
-
-        let pk = self.presentation_key.lock().await;
-        let presentation_key = pk
-            .as_ref()
-            .ok_or_else(|| WalletError::Internal("Presentation key missing".to_string()))?;
+            pk.clone()
+                .ok_or_else(|| WalletError::Internal("Presentation key missing".to_string()))?
+        };
 
         // Update state to Authenticating
         {
@@ -440,7 +437,7 @@ impl WalletAuthenticationManager {
 
         let method_type = interactor.method_type();
         self.wab_client
-            .start_auth_method(presentation_key, method_type, payload)
+            .start_auth_method(&presentation_key, method_type, payload)
             .await
     }
 

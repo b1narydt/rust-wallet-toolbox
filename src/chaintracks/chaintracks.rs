@@ -182,6 +182,9 @@ impl ChaintracksStorageIngest for StorageIngestAdapter {
     }
 }
 
+type SharedHeaderCallback = Arc<dyn Fn(BlockHeader) + Send + Sync>;
+type SharedReorgCallback = Arc<dyn Fn(ReorgEvent) + Send + Sync>;
+
 /// Main Chaintracks orchestrator.
 ///
 /// Coordinates storage, bulk ingestors, and live ingestors to maintain
@@ -195,6 +198,8 @@ pub struct Chaintracks {
     listening: Arc<RwLock<bool>>,
     synchronized: Arc<RwLock<bool>>,
     is_syncing: Arc<AtomicBool>,
+    destroyed: Arc<AtomicBool>,
+    listening_notify: Arc<tokio::sync::Notify>,
 
     // Registered ingestors + explicit override counts for backwards compatibility
     bulk_ingestors: Arc<RwLock<Vec<Arc<dyn BulkIngestor>>>>,
@@ -202,9 +207,9 @@ pub struct Chaintracks {
     bulk_ingestor_count: Arc<RwLock<usize>>,
     live_ingestor_count: Arc<RwLock<usize>>,
 
-    // Subscriptions
-    header_subscribers: Arc<RwLock<Vec<(String, HeaderCallback)>>>,
-    reorg_subscribers: Arc<RwLock<Vec<(String, ReorgCallback)>>>,
+    // Subscriptions (wrapped in Arc so callbacks can be cloned and invoked outside the lock)
+    header_subscribers: Arc<RwLock<Vec<(String, SharedHeaderCallback)>>>,
+    reorg_subscribers: Arc<RwLock<Vec<(String, SharedReorgCallback)>>>,
 
     // Queues for header processing
     base_headers: Arc<RwLock<Vec<BaseBlockHeader>>>,
@@ -217,8 +222,10 @@ pub struct Chaintracks {
 
 impl Drop for Chaintracks {
     fn drop(&mut self) {
+        self.destroyed.store(true, Ordering::SeqCst);
         self.is_syncing.store(false, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
+        self.listening_notify.notify_waiters();
         if let Ok(mut guard) = self.sync_handle.lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
@@ -243,6 +250,8 @@ impl Chaintracks {
             listening: Arc::new(RwLock::new(false)),
             synchronized: Arc::new(RwLock::new(false)),
             is_syncing: Arc::new(AtomicBool::new(false)),
+            destroyed: Arc::new(AtomicBool::new(false)),
+            listening_notify: Arc::new(tokio::sync::Notify::new()),
             bulk_ingestors: Arc::new(RwLock::new(vec![])),
             live_ingestors: Arc::new(RwLock::new(vec![])),
             bulk_ingestor_count: Arc::new(RwLock::new(0)),
@@ -312,6 +321,9 @@ impl Chaintracks {
     /// Set the listening state.
     async fn set_listening(&self, value: bool) {
         *self.listening.write().await = value;
+        if value {
+            self.listening_notify.notify_waiters();
+        }
     }
 
     /// Shared core ingestion pipeline for a single `BaseBlockHeader`.
@@ -328,8 +340,8 @@ impl Chaintracks {
         options: &ChaintracksOptions,
         storage: &Arc<RwLock<Box<dyn ChaintracksStorage>>>,
         live_ingestors: &Arc<RwLock<Vec<Arc<dyn LiveIngestor>>>>,
-        header_subscribers: &Arc<RwLock<Vec<(String, HeaderCallback)>>>,
-        reorg_subscribers: &Arc<RwLock<Vec<(String, ReorgCallback)>>>,
+        header_subscribers: &Arc<RwLock<Vec<(String, SharedHeaderCallback)>>>,
+        reorg_subscribers: &Arc<RwLock<Vec<(String, SharedReorgCallback)>>>,
         base_header: BaseBlockHeader,
     ) -> WalletResult<()> {
         if options.validate_pow && !validate_header_pow(&base_header) {
@@ -380,6 +392,33 @@ impl Chaintracks {
                     for ing in &ingestors {
                         match ing.get_header_by_hash(&needed_hash).await {
                             Ok(Some(hdr)) => {
+                                let computed_hash = compute_block_hash(
+                                    &BaseBlockHeader {
+                                        version: hdr.version,
+                                        previous_hash: hdr.previous_hash.clone(),
+                                        merkle_root: hdr.merkle_root.clone(),
+                                        time: hdr.time,
+                                        bits: hdr.bits,
+                                        nonce: hdr.nonce,
+                                    }
+                                    .to_bytes(),
+                                );
+                                if hdr.hash != needed_hash || computed_hash != needed_hash {
+                                    tracing::warn!(
+                                        expected = %needed_hash,
+                                        claimed = %hdr.hash,
+                                        computed = %computed_hash,
+                                        "Backfilled ancestor hash mismatch; ignoring ingestor response"
+                                    );
+                                    continue;
+                                }
+                                if options.validate_pow && !validate_block_header_pow(&hdr) {
+                                    tracing::warn!(
+                                        "Backfilled ancestor {} failed Proof-of-Work validation; ignoring ingestor response",
+                                        hdr.hash
+                                    );
+                                    continue;
+                                }
                                 fetched = Some(hdr);
                                 break;
                             }
@@ -389,17 +428,11 @@ impl Chaintracks {
 
                     let hdr = match fetched {
                         Some(h) => h,
-                        None => break,
+                        None => {
+                            chain_to_insert.clear();
+                            break;
+                        }
                     };
-
-                    if options.validate_pow && !validate_block_header_pow(&hdr) {
-                        tracing::warn!(
-                                "Backfilled ancestor {} failed Proof-of-Work validation; aborting backfill",
-                                hdr.hash
-                            );
-                        chain_to_insert.clear();
-                        break;
-                    }
 
                     let parent_hash = hdr.previous_hash.clone();
                     chain_to_insert.push(hdr);
@@ -510,11 +543,14 @@ impl Chaintracks {
             );
 
             // Notify header subscribers ONLY AFTER canonical insertion with the real height.
-            {
+            // Clone callback handles under the read lock and invoke lock-free so user callbacks
+            // can re-entrantly subscribe or unsubscribe without deadlocking.
+            let header_callbacks: Vec<SharedHeaderCallback> = {
                 let callbacks = header_subscribers.read().await;
-                for (_id, cb) in callbacks.iter() {
-                    cb(canonical.clone());
-                }
+                callbacks.iter().map(|(_id, cb)| Arc::clone(cb)).collect()
+            };
+            for cb in header_callbacks {
+                cb(canonical.clone());
             }
 
             // Fire reorg callbacks if a reorg was detected
@@ -531,14 +567,18 @@ impl Chaintracks {
                     deactivated_headers: result.deactivated_headers.clone(),
                 };
 
+                let reorg_callbacks: Vec<SharedReorgCallback> = {
+                    let callbacks = reorg_subscribers.read().await;
+                    callbacks.iter().map(|(_id, cb)| Arc::clone(cb)).collect()
+                };
+
                 tracing::info!(
                     "Reorg detected: depth={}, firing {} callbacks",
                     result.reorg_depth,
-                    reorg_subscribers.read().await.len()
+                    reorg_callbacks.len()
                 );
 
-                let callbacks = reorg_subscribers.read().await;
-                for (_id, cb) in callbacks.iter() {
+                for cb in reorg_callbacks {
                     cb(event.clone());
                 }
             }
@@ -601,11 +641,32 @@ impl Chaintracks {
     /// Spawns an async task that coordinates bulk and live ingestors,
     /// processes header queues automatically, and fires callbacks to subscribers.
     pub async fn start_background_sync(&self) -> WalletResult<()> {
-        if self.is_syncing.load(Ordering::SeqCst) {
+        if self
+            .is_syncing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             tracing::warn!("Background sync already running");
             return Ok(());
         }
-        self.is_syncing.store(true, Ordering::SeqCst);
+
+        // Guard resets `is_syncing` back to false if pre-spawn setup fails or is cancelled.
+        struct SyncResetGuard<'a> {
+            flag: &'a AtomicBool,
+            armed: bool,
+        }
+        impl Drop for SyncResetGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut reset_guard = SyncResetGuard {
+            flag: &self.is_syncing,
+            armed: true,
+        };
+
         tracing::info!("Starting background header sync");
 
         // Validate ingestor configuration if required
@@ -639,6 +700,7 @@ impl Chaintracks {
         let header_subscribers = Arc::clone(&self.header_subscribers);
         let reorg_subscribers = Arc::clone(&self.reorg_subscribers);
 
+        reset_guard.armed = false;
         let handle = tokio::spawn(async move {
             let mut bulk_synced = false;
             let mut live_started = false;
@@ -671,24 +733,41 @@ impl Chaintracks {
                         }
                     }
 
-                    // Start live ingestors once bulk sync completes (or when no bulk ingestors exist)
+                    // Start live ingestors once bulk sync completes (or when no bulk ingestors exist).
+                    // Snapshot `initial_live` and drop the lock before calling network-bound
+                    // `start_listening().await`, and only mark `live_started = true` if at least
+                    // one ingestor succeeded (or none are configured).
                     if all_bulk_ok && !live_started {
                         let lives = live_ingestors.read().await.clone();
-                        let mut initial_live = live_headers_cache.write().await;
+                        let mut initial_live = live_headers_cache.read().await.clone();
+                        let mut any_live_ok = lives.is_empty();
                         for live in &lives {
-                            if let Err(e) = live.start_listening(&mut initial_live).await {
-                                tracing::warn!(
-                                    "Background sync: live ingestor failed to start: {}",
-                                    e
-                                );
+                            match live.start_listening(&mut initial_live).await {
+                                Ok(()) => {
+                                    any_live_ok = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Background sync: live ingestor failed to start: {}",
+                                        e
+                                    );
+                                }
                             }
                         }
-                        if initial_live.len() > MAX_LIVE_HEADER_CACHE {
-                            let excess = initial_live.len() - MAX_LIVE_HEADER_CACHE;
-                            initial_live.drain(..excess);
+                        {
+                            let mut lh = live_headers_cache.write().await;
+                            if !initial_live.is_empty() {
+                                *lh = initial_live;
+                            }
+                            if lh.len() > MAX_LIVE_HEADER_CACHE {
+                                let excess = lh.len() - MAX_LIVE_HEADER_CACHE;
+                                lh.drain(..excess);
+                            }
+                            crate::utility::maybe_shrink_vec(&mut lh);
                         }
-                        crate::utility::maybe_shrink_vec(&mut initial_live);
-                        live_started = true;
+                        if any_live_ok {
+                            live_started = true;
+                        }
                     }
 
                     // Only mark synchronized when:
@@ -944,29 +1023,38 @@ impl ChaintracksClient for Chaintracks {
     async fn start_listening(&self) -> WalletResult<()> {
         self.check_readonly()?;
         *self.listening.write().await = true;
+        self.listening_notify.notify_waiters();
         Ok(())
     }
 
     async fn listening(&self) -> WalletResult<()> {
         loop {
+            let notified = self.listening_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if *self.listening.read().await {
                 return Ok(());
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            if self.destroyed.load(Ordering::SeqCst) {
+                return Err(WalletError::Internal(
+                    "Chaintracks destroyed before listening started".to_string(),
+                ));
+            }
+            notified.await;
         }
     }
 
     async fn subscribe_headers(&self, callback: HeaderCallback) -> WalletResult<String> {
         let id = Self::generate_subscription_id();
         let mut subs = self.header_subscribers.write().await;
-        subs.push((id.clone(), callback));
+        subs.push((id.clone(), Arc::from(callback)));
         Ok(id)
     }
 
     async fn subscribe_reorgs(&self, callback: ReorgCallback) -> WalletResult<String> {
         let id = Self::generate_subscription_id();
         let mut subs = self.reorg_subscribers.write().await;
-        subs.push((id.clone(), callback));
+        subs.push((id.clone(), Arc::from(callback)));
         Ok(id)
     }
 
@@ -990,9 +1078,11 @@ impl ChaintracksClient for Chaintracks {
 #[async_trait]
 impl ChaintracksManagement for Chaintracks {
     async fn destroy(&self) -> WalletResult<()> {
+        self.destroyed.store(true, Ordering::SeqCst);
         *self.listening.write().await = false;
         *self.available.write().await = false;
         *self.synchronized.write().await = false;
+        self.listening_notify.notify_waiters();
 
         // Stop background sync and shutdown registered ingestors
         self.stop_background_sync().await?;
@@ -1148,6 +1238,14 @@ impl ChaintracksManagement for Chaintracks {
         use std::fs::{self, File};
         use std::io::Write;
 
+        let per_file = headers_per_file.unwrap_or(500);
+        if per_file == 0 {
+            return Err(WalletError::InvalidParameter {
+                parameter: "headers_per_file".to_string(),
+                must_be: "greater than 0".to_string(),
+            });
+        }
+
         let storage = self.storage.read().await;
         let tip = storage.find_chain_tip_header().await?;
 
@@ -1157,7 +1255,6 @@ impl ChaintracksManagement for Chaintracks {
 
         let tip = tip.unwrap();
         let max_h = max_height.unwrap_or(tip.height);
-        let per_file = headers_per_file.unwrap_or(500);
 
         // Create output folder
         fs::create_dir_all(folder)
@@ -1167,7 +1264,7 @@ impl ChaintracksManagement for Chaintracks {
         let mut height = 0u32;
 
         while height <= max_h {
-            let end_height = std::cmp::min(height + per_file - 1, max_h);
+            let end_height = height.saturating_add(per_file - 1).min(max_h);
 
             // Collect headers for this file
             let mut header_bytes = Vec::new();
@@ -1186,30 +1283,30 @@ impl ChaintracksManagement for Chaintracks {
                 }
             }
 
-            if header_bytes.is_empty() {
-                height = end_height + 1;
-                continue;
+            if !header_bytes.is_empty() {
+                let filename = format!("{folder}/headers_{file_num:08}.bin");
+                let mut file = File::create(&filename).map_err(|e| {
+                    WalletError::Internal(format!("Failed to create file {filename}: {e}"))
+                })?;
+
+                file.write_all(&header_bytes).map_err(|e| {
+                    WalletError::Internal(format!("Failed to write to {filename}: {e}"))
+                })?;
+
+                tracing::debug!(
+                    file = %filename,
+                    from_height = height,
+                    to_height = end_height,
+                    headers = header_bytes.len() / 80,
+                    "Exported headers"
+                );
+                file_num += 1;
             }
 
-            let filename = format!("{folder}/headers_{file_num:08}.bin");
-            let mut file = File::create(&filename).map_err(|e| {
-                WalletError::Internal(format!("Failed to create file {filename}: {e}"))
-            })?;
-
-            file.write_all(&header_bytes).map_err(|e| {
-                WalletError::Internal(format!("Failed to write to {filename}: {e}"))
-            })?;
-
-            tracing::debug!(
-                file = %filename,
-                from_height = height,
-                to_height = end_height,
-                headers = header_bytes.len() / 80,
-                "Exported headers"
-            );
-
+            if end_height == max_h {
+                break;
+            }
             height = end_height + 1;
-            file_num += 1;
         }
 
         Ok(())

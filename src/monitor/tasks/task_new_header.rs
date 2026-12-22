@@ -187,7 +187,10 @@ impl WalletMonitorTask for TaskNewHeader {
                 is_new = false;
             }
             Some(old) if old.height < current_header.height => {
-                let skip = current_header.height - old.height - 1;
+                let skip = current_header
+                    .height
+                    .saturating_sub(old.height)
+                    .saturating_sub(1);
                 let skipped = if skip > 0 {
                     format!(" SKIPPED {skip}")
                 } else {
@@ -230,7 +233,7 @@ impl WalletMonitorTask for TaskNewHeader {
         } else if self.queued_header.is_some() {
             // Process new block header: header remained the tip for a full cycle.
             let delay = if let Some(when) = self.queued_header_when {
-                (now_msecs() - when) as f64 / 1000.0
+                now_msecs().saturating_sub(when) as f64 / 1000.0
             } else {
                 0.0
             };

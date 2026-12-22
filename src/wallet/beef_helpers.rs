@@ -241,8 +241,9 @@ pub const DEFAULT_BEEF_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct BoundedBeefParty {
     pub(crate) party: BeefParty,
     user_party: String,
-    tx_order: std::collections::VecDeque<String>,
-    tx_sizes: std::collections::HashMap<String, usize>,
+    tx_order: std::collections::VecDeque<(String, u64)>,
+    tx_sizes: std::collections::HashMap<String, (usize, u64)>,
+    next_gen: u64,
     total_tx_bytes: usize,
     max_txs: usize,
     max_bytes: usize,
@@ -264,6 +265,7 @@ impl BoundedBeefParty {
             user_party,
             tx_order: std::collections::VecDeque::new(),
             tx_sizes: std::collections::HashMap::new(),
+            next_gen: 0,
             total_tx_bytes: 0,
             max_txs,
             max_bytes,
@@ -390,56 +392,94 @@ impl BoundedBeefParty {
         self.evict_to_budget();
     }
 
+    /// Record or bump a txid in O(1) using a monotonic generation counter so
+    /// stale entries in `tx_order` are lazily skipped on eviction.
     fn record_txid(&mut self, txid: &str, size: usize) {
-        if let Some(prev) = self.tx_sizes.insert(txid.to_string(), size) {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        if let Some((prev, _)) = self.tx_sizes.insert(txid.to_string(), (size, generation)) {
             self.total_tx_bytes = self
                 .total_tx_bytes
                 .saturating_sub(prev)
                 .saturating_add(size);
-            if let Some(pos) = self.tx_order.iter().position(|t| t == txid) {
-                self.tx_order.remove(pos);
-            }
         } else {
             self.total_tx_bytes = self.total_tx_bytes.saturating_add(size);
         }
-        self.tx_order.push_back(txid.to_string());
+        self.tx_order.push_back((txid.to_string(), generation));
+        if self.tx_order.len() > self.tx_sizes.len().saturating_mul(2).saturating_add(64) {
+            self.tx_order
+                .retain(|(k, g)| self.tx_sizes.get(k).is_some_and(|(_, cur)| *cur == *g));
+            crate::utility::maybe_shrink_deque(&mut self.tx_order);
+        }
     }
 
     /// Evict oldest transactions until both `max_txs` and `max_bytes` budgets
     /// are satisfied, compact unreferenced BUMPs, and hysteretically shrink
     /// backing allocations (F-03, F-12).
     ///
-    /// Batches all evicted txids and performs a single O(N) `retain()` pass
-    /// instead of scanning `beef.txs` on every popped entry.
+    /// Compacts unreferenced BUMPs first when BUMP bytes push the cache over
+    /// budget, and batches evicted txids into a single O(N) `retain()` pass.
     pub(crate) fn evict_to_budget(&mut self) {
-        let mut remaining_txs = self.party.beef.txs.len();
-        let bumps_bytes = self.estimate_bumps_bytes();
-        let mut evicted: Vec<String> = Vec::new();
-
-        while remaining_txs > self.max_txs
-            || self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes
-        {
-            let Some(oldest) = self.tx_order.pop_front() else {
-                break;
-            };
-            if let Some(sz) = self.tx_sizes.remove(&oldest) {
-                self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
-                remaining_txs = remaining_txs.saturating_sub(1);
-            }
-            evicted.push(oldest);
+        let mut bumps_bytes = self.estimate_bumps_bytes();
+        if self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes && bumps_bytes > 0 {
+            self.compact_bumps();
+            bumps_bytes = self.estimate_bumps_bytes();
         }
 
-        let mut evicted_any = !evicted.is_empty();
-        if evicted.len() == 1 {
-            let target = evicted[0].as_str();
-            self.party.beef.txs.retain(|btx| btx.txid != target);
-        } else if evicted.len() > 1 {
-            let evicted_set: std::collections::HashSet<&str> =
-                evicted.iter().map(String::as_str).collect();
-            self.party
-                .beef
-                .txs
-                .retain(|btx| !evicted_set.contains(btx.txid.as_str()));
+        let mut remaining_txs = self.party.beef.txs.len();
+        let mut evicted_any = false;
+
+        // If BUMPs dominate the byte budget, evict in small rounds and compact
+        // BUMPs between rounds so dropping a single BUMP-owning tx frees its
+        // BUMP immediately instead of wiping unrelated transactions.
+        loop {
+            let need_evict = remaining_txs > self.max_txs
+                || self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes;
+            if !need_evict {
+                break;
+            }
+
+            let mut evicted: Vec<String> = Vec::new();
+            let bump_dominated = self.total_tx_bytes <= self.max_bytes && bumps_bytes > 0;
+            while remaining_txs > self.max_txs
+                || self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes
+            {
+                let Some((oldest, generation)) = self.tx_order.pop_front() else {
+                    break;
+                };
+                match self.tx_sizes.get(&oldest) {
+                    Some(&(_, cur_gen)) if cur_gen == generation => {
+                        if let Some((sz, _)) = self.tx_sizes.remove(&oldest) {
+                            self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
+                            remaining_txs = remaining_txs.saturating_sub(1);
+                        }
+                        evicted.push(oldest);
+                        if bump_dominated && evicted.len() >= 16 {
+                            break;
+                        }
+                    }
+                    _ => continue,
+                }
+            }
+
+            if evicted.is_empty() {
+                break;
+            }
+            evicted_any = true;
+            if evicted.len() == 1 {
+                let target = evicted[0].as_str();
+                self.party.beef.txs.retain(|btx| btx.txid != target);
+            } else {
+                let evicted_set: std::collections::HashSet<&str> =
+                    evicted.iter().map(String::as_str).collect();
+                self.party
+                    .beef
+                    .txs
+                    .retain(|btx| !evicted_set.contains(btx.txid.as_str()));
+            }
+            remaining_txs = self.party.beef.txs.len();
+            self.compact_bumps();
+            bumps_bytes = self.estimate_bumps_bytes();
         }
 
         // Defensive fallback if `beef.txs` ever drifted from `tx_order`.
@@ -455,19 +495,19 @@ impl BoundedBeefParty {
                     && self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes)
             {
                 let txid = &self.party.beef.txs[drop_count].txid;
-                if let Some(sz) = self.tx_sizes.remove(txid) {
+                if let Some((sz, _)) = self.tx_sizes.remove(txid) {
                     self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
                 }
                 drop_count += 1;
             }
             if drop_count > 0 {
                 self.party.beef.txs.drain(..drop_count);
+                self.compact_bumps();
                 evicted_any = true;
             }
         }
 
         if evicted_any {
-            self.compact_bumps();
             crate::utility::maybe_shrink_vec(&mut self.party.beef.txs);
             crate::utility::maybe_shrink_vec(&mut self.party.beef.bumps);
             crate::utility::maybe_shrink_deque(&mut self.tx_order);
@@ -516,6 +556,7 @@ impl BoundedBeefParty {
         self.tx_order.shrink_to(0);
         self.tx_sizes.clear();
         self.tx_sizes.shrink_to(0);
+        self.next_gen = 0;
         self.total_tx_bytes = 0;
     }
 
@@ -748,5 +789,47 @@ mod tests {
         for recent in &txids[90..] {
             assert!(bounded.party.beef.find_txid(recent).is_some());
         }
+    }
+
+    #[test]
+    fn bounded_beef_party_o1_lru_promotes_hot_tx_and_compacts_stale_entries() {
+        let mut bounded = BoundedBeefParty::with_limits("user test".to_string(), 3, 1024 * 1024);
+        let mut txs = Vec::new();
+        for i in 0..4u64 {
+            let tx = simple_tx(9000 + i);
+            let txid = tx.id().unwrap();
+            let mut raw = Vec::new();
+            tx.to_binary(&mut raw).unwrap();
+            txs.push((txid, raw));
+        }
+
+        // Insert tx 0, 1, 2 (at cap=3).
+        for (_, raw) in &txs[..3] {
+            let mut beef = Beef::new(BEEF_V2);
+            beef.merge_raw_tx(raw, None).unwrap();
+            bounded.merge_beef(&beef).unwrap();
+        }
+        // Repeatedly re-touch tx 0 so it becomes hottest and triggers stale-entry compaction.
+        for _ in 0..100 {
+            let mut beef = Beef::new(BEEF_V2);
+            beef.merge_raw_tx(&txs[0].1, None).unwrap();
+            bounded.merge_beef(&beef).unwrap();
+        }
+        assert!(
+            bounded.tx_order.len() <= bounded.tx_sizes.len() * 2 + 64,
+            "stale LRU generations must be compacted"
+        );
+
+        // Inserting tx 3 and evicting must evict tx 1 (oldest untouched), NOT hot tx 0.
+        let mut beef = Beef::new(BEEF_V2);
+        beef.merge_raw_tx(&txs[3].1, None).unwrap();
+        bounded.merge_beef(&beef).unwrap();
+        bounded.evict_to_budget();
+
+        assert_eq!(bounded.party.beef.txs.len(), 3);
+        assert!(bounded.party.beef.find_txid(&txs[0].0).is_some());
+        assert!(bounded.party.beef.find_txid(&txs[1].0).is_none());
+        assert!(bounded.party.beef.find_txid(&txs[2].0).is_some());
+        assert!(bounded.party.beef.find_txid(&txs[3].0).is_some());
     }
 }

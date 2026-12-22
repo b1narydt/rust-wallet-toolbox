@@ -9,10 +9,12 @@
 //! are never missed), canonically validating replacement proofs, and persisting
 //! durable `"ReorgRecovery"` checkpoints in `monitor_events`.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::error::WalletError;
 use crate::monitor::helpers::{now_msecs, validate_proof_against_services};
@@ -34,6 +36,9 @@ pub const REORG_RECOVERY_EVENT: &str = "ReorgRecovery";
 /// Default recent-height sweep depth behind the chain tip (matches TS `recentDepth = 12`).
 pub const DEFAULT_RECENT_DEPTH: u32 = 12;
 
+/// Maximum number of dead-lettered `(height, block_hash)` pairs tracked in memory/checkpoint.
+const MAX_DEAD_LETTERED_HEADERS: usize = 1024;
+
 /// Durable checkpoint persisted to `monitor_events` under `"ReorgRecovery"`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +47,10 @@ pub struct ReorgRecoveryCheckpoint {
     pub pending_headers: Vec<PersistedDeactivatedHeader>,
     /// Last chain tip height swept for recent-height orphaned proofs.
     pub last_swept_tip: Option<u32>,
+    /// Bounded FIFO list of dead-lettered `(height, block_hash)` pairs that
+    /// exhausted retries so `sweep_recent_heights` does not re-queue them endlessly.
+    #[serde(default)]
+    pub dead_lettered: Vec<(u32, String)>,
 }
 
 /// Serializable representation of a `DeactivatedHeader` for durable checkpoints.
@@ -151,6 +160,9 @@ pub struct TaskReorg {
     last_sweep_msecs: u64,
     /// Whether the durable `"ReorgRecovery"` checkpoint has been loaded.
     checkpoint_loaded: bool,
+    /// Bounded FIFO queue + O(1) set of dead-lettered `(height, block_hash)` pairs.
+    dead_lettered_order: VecDeque<(u32, String)>,
+    dead_lettered_set: HashSet<(u32, String)>,
 }
 
 impl TaskReorg {
@@ -174,6 +186,8 @@ impl TaskReorg {
             recent_sweep_msecs: ONE_MINUTE * 2,
             last_sweep_msecs: 0,
             checkpoint_loaded: false,
+            dead_lettered_order: VecDeque::new(),
+            dead_lettered_set: HashSet::new(),
         }
     }
 
@@ -200,6 +214,8 @@ impl TaskReorg {
             recent_sweep_msecs: ONE_MINUTE * 2,
             last_sweep_msecs: 0,
             checkpoint_loaded: false,
+            dead_lettered_order: VecDeque::new(),
+            dead_lettered_set: HashSet::new(),
         }
     }
 
@@ -213,6 +229,22 @@ impl TaskReorg {
     pub fn with_recent_sweep_msecs(mut self, recent_sweep_msecs: u64) -> Self {
         self.recent_sweep_msecs = recent_sweep_msecs;
         self
+    }
+
+    fn record_dead_letter(&mut self, height: u32, hash: String) {
+        let key = (height, hash);
+        if self.dead_lettered_set.insert(key.clone()) {
+            self.dead_lettered_order.push_back(key);
+            while self.dead_lettered_order.len() > MAX_DEAD_LETTERED_HEADERS {
+                if let Some(evicted) = self.dead_lettered_order.pop_front() {
+                    self.dead_lettered_set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn is_dead_lettered(&self, height: u32, hash: &str) -> bool {
+        self.dead_lettered_set.contains(&(height, hash.to_string()))
     }
 
     /// Load the latest durable `"ReorgRecovery"` checkpoint from `monitor_events`.
@@ -246,6 +278,9 @@ impl TaskReorg {
             if let Some(ref details) = ev.details {
                 if let Ok(cp) = serde_json::from_str::<ReorgRecoveryCheckpoint>(details) {
                     self.last_swept_tip = cp.last_swept_tip;
+                    for (h, hash) in cp.dead_lettered {
+                        self.record_dead_letter(h, hash);
+                    }
                     if !cp.pending_headers.is_empty() {
                         let mut queue = self.deactivated_headers.lock().await;
                         for persisted in cp.pending_headers {
@@ -276,6 +311,7 @@ impl TaskReorg {
         let cp = ReorgRecoveryCheckpoint {
             pending_headers,
             last_swept_tip: self.last_swept_tip,
+            dead_lettered: self.dead_lettered_order.iter().cloned().collect(),
         };
         let now = chrono::Utc::now().naive_utc();
         let event = MonitorEvent {
@@ -286,10 +322,16 @@ impl TaskReorg {
             details: serde_json::to_string(&cp).ok(),
         };
         let inserted_id = self.storage.insert_monitor_event(&event).await?;
-        let _ = self
+        if let Err(e) = self
             .storage
             .delete_monitor_events_before_id(REORG_RECOVERY_EVENT, inserted_id)
-            .await;
+            .await
+        {
+            warn!(
+                "TaskReorg failed to prune old {} checkpoints before id {}: {}",
+                REORG_RECOVERY_EVENT, inserted_id, e
+            );
+        }
         Ok(())
     }
 
@@ -459,6 +501,9 @@ impl TaskReorg {
                 .await?;
 
             for ptx in &ptxs {
+                if self.is_dead_lettered(height, &ptx.block_hash) {
+                    continue;
+                }
                 match chain_tracker
                     .is_valid_root_for_height(&ptx.merkle_root, height)
                     .await
@@ -620,6 +665,7 @@ impl WalletMonitorTask for TaskReorg {
                             "    hard retry ceiling {} reached after storage error; moving header height={} hash={} to dead-letter event\n",
                             hard_retry_limit, header.header.height, header.header.hash
                         ));
+                        self.record_dead_letter(header.header.height, header.header.hash.clone());
                         let dl_now = chrono::Utc::now().naive_utc();
                         let _ = self
                             .storage
@@ -667,6 +713,7 @@ impl WalletMonitorTask for TaskReorg {
                         "    hard retry ceiling {} reached (tries={}) — moving header height={} hash={} to dead-letter event\n",
                         hard_retry_limit, next_tries, header.header.height, header.header.hash
                     ));
+                    self.record_dead_letter(header.header.height, header.header.hash.clone());
                     let dl_now = chrono::Utc::now().naive_utc();
                     let _ = self
                         .storage
@@ -804,15 +851,65 @@ mod tests {
         let cp = ReorgRecoveryCheckpoint {
             pending_headers: vec![PersistedDeactivatedHeader::from(&dh)],
             last_swept_tip: Some(800_010),
+            dead_lettered: vec![(800_001, "44".repeat(32))],
         };
         let json = serde_json::to_string(&cp).unwrap();
         let decoded: ReorgRecoveryCheckpoint = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.last_swept_tip, Some(800_010));
         assert_eq!(decoded.pending_headers.len(), 1);
+        assert_eq!(decoded.dead_lettered, vec![(800_001, "44".repeat(32))]);
         let restored = DeactivatedHeader::from(decoded.pending_headers[0].clone());
         assert_eq!(restored.header.height, 800_000);
         assert_eq!(restored.header.hash, "33".repeat(32));
         assert_eq!(restored.tries, 2);
+
+        // Legacy checkpoints without `deadLettered` must deserialize cleanly via #[serde(default)].
+        let legacy_json = r#"{"pendingHeaders":[],"lastSweptTip":42}"#;
+        let legacy: ReorgRecoveryCheckpoint = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.last_swept_tip, Some(42));
+        assert!(legacy.dead_lettered.is_empty());
+    }
+
+    #[test]
+    fn test_push_deactivated_header_preserves_age_on_reobservation_and_allows_retry_backoff() {
+        let mut queue = Vec::new();
+        let make = |when_msecs: u64, tries: u32| DeactivatedHeader {
+            header: BlockHeader {
+                version: 1,
+                previous_hash: "00".repeat(32),
+                merkle_root: "11".repeat(32),
+                time: 1_700_000_000,
+                bits: 0x1d00ffff,
+                nonce: 1,
+                height: 100,
+                hash: "aa".repeat(32),
+            },
+            when_msecs,
+            tries,
+        };
+
+        // Initial observation at t=1000, tries=0.
+        crate::monitor::push_deactivated_header(&mut queue, make(1000, 0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 1000);
+
+        // Re-observation by sweep at t=5000 (tries=0 <= existing.tries) must NOT reset when_msecs!
+        crate::monitor::push_deactivated_header(&mut queue, make(5000, 0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 1000);
+        assert_eq!(queue[0].tries, 0);
+
+        // Explicit retry backoff (tries=1 > existing.tries=0) advances when_msecs.
+        crate::monitor::push_deactivated_header(&mut queue, make(9000, 1));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 9000);
+        assert_eq!(queue[0].tries, 1);
+
+        // Re-observation at tries=0 after retry backoff must preserve tries=1 and earlier time.
+        crate::monitor::push_deactivated_header(&mut queue, make(12000, 0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 9000);
+        assert_eq!(queue[0].tries, 1);
     }
 
     #[test]

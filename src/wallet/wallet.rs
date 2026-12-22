@@ -380,12 +380,16 @@ impl Wallet {
             let mut beef = self.beef.lock().await;
             beef.reset();
         }
-        self.storage.destroy().await?;
-        if let Some(ref pkm) = self.privileged_key_manager {
+        let storage_res = self.storage.destroy().await;
+        let pkm_res = if let Some(ref pkm) = self.privileged_key_manager {
             pkm.destroy_key().await.map_err(|e| {
                 WalletError::Internal(format!("Failed to destroy privileged key: {e}"))
-            })?;
-        }
+            })
+        } else {
+            Ok(())
+        };
+        storage_res?;
+        pkm_res?;
         Ok(())
     }
 
@@ -2337,9 +2341,9 @@ impl ContextualWallet for Wallet {
                 &beef_lock.party,
                 self.return_txid_only,
                 options.known_txids.as_deref(),
-            )?;
+            );
             beef_lock.evict_to_budget();
-            *tx_bytes = verified;
+            *tx_bytes = verified?;
         }
 
         // Check for unsuccessful results
@@ -2437,6 +2441,7 @@ impl ContextualWallet for Wallet {
             .await
             .map_err(to_sdk_error)?;
 
+        let effective_known_txids = signer_result.effective_known_txids;
         let mut result = SignActionResult {
             txid: signer_result.txid,
             tx: signer_result.tx,
@@ -2444,7 +2449,8 @@ impl ContextualWallet for Wallet {
                 .then_some(signer_result.send_with_results),
         };
 
-        // F-03 / F-10: Merge signed result BEEF into bounded BeefParty, verify txid-only entries, then enforce cap.
+        // F-03 / F-10: Merge signed result BEEF into bounded BeefParty, verify txid-only entries
+        // using the effective known_txids from createAction, then always enforce cap.
         if let Some(ref mut tx_bytes) = result.tx {
             let mut beef_lock = self.beef.lock().await;
             if let Ok(beef) =
@@ -2458,10 +2464,10 @@ impl ContextualWallet for Wallet {
                 tx_bytes,
                 &beef_lock.party,
                 self.return_txid_only,
-                None,
-            )?;
+                (!effective_known_txids.is_empty()).then_some(effective_known_txids.as_slice()),
+            );
             beef_lock.evict_to_budget();
-            *tx_bytes = verified;
+            *tx_bytes = verified?;
         }
 
         // Check for unsuccessful results

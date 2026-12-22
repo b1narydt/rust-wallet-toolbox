@@ -1316,10 +1316,11 @@ mod sqlite_impl {
             let (where_clause, binds) = build_monitor_events_where(args);
             let mut sql = format!("SELECT * FROM monitor_events{where_clause}");
             if let Some(paged) = &args.paged {
-                sql.push_str(&WhereBuilder::build_ordered_page(
+                sql.push_str(&WhereBuilder::build_ordered_page_dir(
                     Dialect::Sqlite,
                     &["id"],
                     paged,
+                    true,
                 ));
             }
             query_rows(self, &sql, binds, trx).await
@@ -2996,7 +2997,12 @@ macro_rules! impl_storage_reader_find {
                     let (w, b) = build_monitor_events_where(args);
                     let mut sql = format!("SELECT {} FROM monitor_events{}", "*", w);
                     if let Some(paged) = &args.paged {
-                        sql.push_str(&WhereBuilder::build_ordered_page($dialect, &["id"], paged));
+                        sql.push_str(&WhereBuilder::build_ordered_page_dir(
+                            $dialect,
+                            &["id"],
+                            paged,
+                            true,
+                        ));
                     }
                     query_rows(self, &sql, b, trx).await
                 }

@@ -162,9 +162,102 @@ impl BulkCdnIngestor {
         Ok(info)
     }
 
+    /// Validate a manifest-supplied `source_url` against SSRF and insecure schemes.
+    ///
+    /// URLs matching the caller-configured `cdn_url` origin are always permitted
+    /// (allowing local test servers). Any other origin MUST use `https://` and
+    /// target a public host (rejecting loopback, private, link-local, unspecified,
+    /// and multicast addresses).
+    fn validate_source_url(&self, source: &str) -> WalletResult<()> {
+        let parsed = reqwest::Url::parse(source).map_err(|e| {
+            WalletError::Internal(format!("Invalid CDN source_url '{source}': {e}"))
+        })?;
+        if let Ok(cdn_base) = reqwest::Url::parse(&self.options.cdn_url) {
+            if parsed.origin() == cdn_base.origin() {
+                return Ok(());
+            }
+        }
+        if parsed.scheme() != "https" {
+            return Err(WalletError::Internal(format!(
+                "Refusing non-HTTPS manifest source_url: {source}"
+            )));
+        }
+        let host_raw = parsed.host_str().ok_or_else(|| {
+            WalletError::Internal(format!("Manifest source_url missing host: {source}"))
+        })?;
+        let host = host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw);
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    if v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_multicast()
+                        || v4.is_broadcast()
+                    {
+                        return Err(WalletError::Internal(format!(
+                            "Refusing private/local IP in manifest source_url: {source}"
+                        )));
+                    }
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    let mapped_private = v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_loopback()
+                            || v4.is_private()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                            || v4.is_multicast()
+                    });
+                    if v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                        || is_ula
+                        || is_link_local
+                        || mapped_private
+                    {
+                        return Err(WalletError::Internal(format!(
+                            "Refusing private/local IPv6 in manifest source_url: {source}"
+                        )));
+                    }
+                }
+            }
+        } else {
+            let lower = host.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err(WalletError::Internal(format!(
+                    "Refusing local domain in manifest source_url: {source}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Download a binary header file from the CDN, verifying expected size and SHA-256 `file_hash`.
     async fn download_file(&self, file: &BulkHeaderFileInfo) -> WalletResult<Vec<u8>> {
-        let source = file.source_url.as_deref().unwrap_or(&self.options.cdn_url);
+        if file.file_name.contains("..") || file.file_name.contains("://") {
+            return Err(WalletError::Internal(format!(
+                "Invalid CDN manifest file_name: {}",
+                file.file_name
+            )));
+        }
+        let source = match file.source_url.as_deref() {
+            Some(src) if !src.is_empty() => {
+                self.validate_source_url(src)?;
+                src
+            }
+            _ => &self.options.cdn_url,
+        };
         let url = format!("{}/{}", source.trim_end_matches('/'), file.file_name);
 
         debug!(
@@ -193,6 +286,14 @@ impl BulkCdnIngestor {
             crate::utility::http::MAX_BULK_HEADERS_BODY_BYTES,
         )
         .await?;
+
+        if data.len() % 80 != 0 {
+            return Err(WalletError::Internal(format!(
+                "File {} has truncated header data: {} bytes (not a multiple of 80)",
+                file.file_name,
+                data.len()
+            )));
+        }
 
         // Validate expected size when `count` is declared.
         if file.count > 0 {
@@ -423,9 +524,12 @@ impl BulkCdnIngestor {
             }
         }
 
+        missing_ranges.sort_by_key(|r| r.low);
+
         let bulk_cutoff = avail.high.saturating_sub(LIVE_TIP_WINDOW);
         let mut bulk_batch: Vec<BlockHeader> = Vec::with_capacity(BULK_BATCH_SIZE);
         let mut recent_live: Vec<BlockHeader> = Vec::new();
+        let mut prev_height_hash: Option<(u32, String)> = None;
 
         for range in missing_ranges {
             let mut selected = self.select_files_for_range(&files, &range);
@@ -433,8 +537,22 @@ impl BulkCdnIngestor {
 
             for file in selected {
                 let data = self.download_file(&file).await?;
-                for (i, chunk) in data.as_chunks::<80>().0.iter().enumerate() {
-                    let height = file.from_height + i as u32;
+                let (chunks, remainder) = data.as_chunks::<80>();
+                if !remainder.is_empty() {
+                    return Err(WalletError::Internal(format!(
+                        "CDN header file {} has truncated data: {} bytes ({} trailing bytes)",
+                        file.file_name,
+                        data.len(),
+                        remainder.len()
+                    )));
+                }
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let offset = u32::try_from(i).map_err(|_| {
+                        WalletError::Internal("CDN header index overflow".to_string())
+                    })?;
+                    let height = file.from_height.checked_add(offset).ok_or_else(|| {
+                        WalletError::Internal("CDN header height overflow".to_string())
+                    })?;
                     if !range.contains(height) {
                         continue;
                     }
@@ -445,6 +563,29 @@ impl BulkCdnIngestor {
                             header.height, header.hash
                         )));
                     }
+
+                    // Verify continuous previous_hash chain linkage.
+                    if height > 0 {
+                        let expected_prev = match &prev_height_hash {
+                            Some((ph, hash)) if *ph == height - 1 => Some(hash.clone()),
+                            _ => match &storage {
+                                Some(stor) => stor
+                                    .find_header_for_height(height - 1)
+                                    .await?
+                                    .map(|p| p.hash),
+                                None => None,
+                            },
+                        };
+                        if let Some(expected) = expected_prev {
+                            if header.previous_hash != expected {
+                                return Err(WalletError::Internal(format!(
+                                    "CDN header at height {} ({}) has broken previous_hash: expected {}, got {}",
+                                    header.height, header.hash, expected, header.previous_hash
+                                )));
+                            }
+                        }
+                    }
+                    prev_height_hash = Some((height, header.hash.clone()));
 
                     if let Some(ref stor) = storage {
                         if header.height < bulk_cutoff {
@@ -758,5 +899,49 @@ mod tests {
         let height = ingestor.get_present_height().await;
         assert!(height.is_ok());
         assert_eq!(height.unwrap(), 0);
+    }
+
+    #[test]
+    fn test_validate_source_url_ssrf_guards() {
+        let ingestor = BulkCdnIngestor::new(BulkCdnOptions::mainnet()).unwrap();
+
+        // Public HTTPS URLs and the configured CDN origin are allowed.
+        assert!(ingestor
+            .validate_source_url("https://cdn.example.com/headers/0_99999.bin")
+            .is_ok());
+        assert!(ingestor
+            .validate_source_url(&format!("{DEFAULT_CDN_URL}/0_99999.bin"))
+            .is_ok());
+
+        // Plain HTTP, loopback, RFC1918, cloud metadata, IPv6 local, and .local domains are rejected.
+        for blocked in [
+            "http://cdn.example.com/headers.bin",
+            "https://127.0.0.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://192.168.1.1/router",
+            "https://[::1]/loopback",
+            "https://[fc00::1]/ula",
+            "https://[::ffff:127.0.0.1]/mapped",
+            "https://localhost/admin",
+            "https://metadata.google.internal/computeMetadata",
+        ] {
+            assert!(
+                ingestor.validate_source_url(blocked).is_err(),
+                "expected validate_source_url to reject {blocked}"
+            );
+        }
+
+        // Same-origin local test servers explicitly configured via cdn_url remain allowed.
+        let mut local_opts = BulkCdnOptions::mainnet();
+        local_opts.cdn_url = "http://127.0.0.1:18080".to_string();
+        let local_ingestor = BulkCdnIngestor::new(local_opts).unwrap();
+        assert!(local_ingestor
+            .validate_source_url("http://127.0.0.1:18080/0_99.bin")
+            .is_ok());
+        // Different local port/origin is still rejected.
+        assert!(local_ingestor
+            .validate_source_url("http://127.0.0.1:19999/other.bin")
+            .is_err());
     }
 }
