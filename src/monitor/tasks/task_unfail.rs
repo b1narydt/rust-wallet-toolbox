@@ -3,16 +3,20 @@
 //! Translated from wallet-toolbox/src/monitor/tasks/TaskUnFail.ts (151 lines).
 //!
 //! Setting provenTxReq status to 'unfail' when 'invalid' will attempt to find
-//! a merklePath. If successful: set req to 'unmined', referenced txs to 'unproven',
-//! update input/output spendability. If not found: return to 'invalid'.
+//! a canonical merklePath. If successful: set req to 'unmined', referenced txs
+//! to 'unproven', update input/output spendability (conservatively on provider
+//! errors). If not found: return to 'invalid'.
 
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use bsv::transaction::transaction::Transaction;
 
 use crate::error::WalletError;
-use crate::monitor::helpers::now_msecs;
+use crate::monitor::helpers::{now_msecs, validate_proof_against_services};
 use crate::monitor::task_trait::WalletMonitorTask;
 use crate::monitor::ONE_MINUTE;
 use crate::services::traits::WalletServices;
@@ -21,11 +25,14 @@ use crate::storage::find_args::{
     FindOutputsArgs, FindProvenTxReqsArgs, OutputPartial, Paged, ProvenTxReqPartial,
 };
 use crate::storage::manager::WalletStorageManager;
-use async_trait::async_trait;
+
+/// Default per-run time budget under backlog (60 seconds).
+const DEFAULT_RUN_BUDGET_MSECS: u64 = 60_000;
 
 /// Task that retries previously failed transactions.
 ///
-/// Finds ProvenTxReqs with status "unfail" and attempts to retrieve a merkle proof.
+/// Finds ProvenTxReqs with status "unfail" and attempts to retrieve a canonically
+/// verified merkle proof.
 /// If proof is found: status -> unmined, referenced transactions -> unproven.
 /// If no proof: status -> invalid (back to failed).
 pub struct TaskUnFail {
@@ -35,6 +42,10 @@ pub struct TaskUnFail {
     last_run_msecs: u64,
     /// Manual trigger flag.
     pub check_now: bool,
+    /// Page size for paginated queries (default 100).
+    page_limit: i64,
+    /// Per-run time budget in milliseconds.
+    run_budget_msecs: u64,
 }
 
 impl TaskUnFail {
@@ -46,12 +57,20 @@ impl TaskUnFail {
             trigger_msecs: 10 * ONE_MINUTE,
             last_run_msecs: 0,
             check_now: false,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
     }
 
     /// Set the trigger interval in milliseconds.
     pub fn with_trigger_msecs(mut self, msecs: u64) -> Self {
         self.trigger_msecs = msecs;
+        self
+    }
+
+    /// Override page size (useful for tests exercising multi-page pagination).
+    pub fn with_page_limit(mut self, page_limit: i64) -> Self {
+        self.page_limit = page_limit.max(1);
         self
     }
 
@@ -101,14 +120,16 @@ impl TaskUnFail {
         }
     }
 
-    /// Process a list of "unfail" reqs: attempt to get merkle path for each.
+    /// Process a list of "unfail" reqs: attempt to get a canonical merkle path for each.
+    /// Returns `(log, count_that_remained_unfail)`.
     async fn unfail(
         &self,
         reqs: &[crate::tables::ProvenTxReq],
         indent: usize,
-    ) -> Result<String, WalletError> {
+    ) -> Result<(String, i64), WalletError> {
         let mut log = String::new();
         let pad = " ".repeat(indent);
+        let mut remained_unfail = 0i64;
 
         for req in reqs {
             log.push_str(&format!(
@@ -116,18 +137,52 @@ impl TaskUnFail {
                 pad, req.proven_tx_req_id, req.txid
             ));
 
-            let gmpr = self.services.get_merkle_path(&req.txid, false).await;
+            // P0-2: Validate returned Merkle proof canonically (with 1 provider failover retry).
+            let mut has_canonical_proof = false;
+            for attempt_idx in 0..2 {
+                let gmpr = self
+                    .services
+                    .get_merkle_path(&req.txid, attempt_idx > 0)
+                    .await;
+                let (Some(merkle_path), Some(header)) = (&gmpr.merkle_path, &gmpr.header) else {
+                    break;
+                };
+                match validate_proof_against_services(
+                    self.services.as_ref(),
+                    &req.txid,
+                    merkle_path,
+                    header,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        has_canonical_proof = true;
+                        break;
+                    }
+                    Err(reason) => {
+                        log.push_str(&format!(
+                            "rejected non-canonical proof (attempt {}): {reason}; ",
+                            attempt_idx + 1
+                        ));
+                    }
+                }
+            }
 
-            if gmpr.merkle_path.is_some() {
-                // Proof found -- set req to unmined
+            if has_canonical_proof {
+                // Proof verified -- set req to unmined
                 let update = ProvenTxReqPartial {
                     status: Some(ProvenTxReqStatus::Unmined),
                     ..Default::default()
                 };
-                let _ = self
+                if let Err(e) = self
                     .storage
                     .update_proven_tx_req(req.proven_tx_req_id, &update)
-                    .await;
+                    .await
+                {
+                    remained_unfail += 1;
+                    log.push_str(&format!("error setting unmined: {e}\n"));
+                    continue;
+                }
                 log.push_str("unfailed. status is now 'unmined'\n");
 
                 // Also update referenced transactions to 'unproven'
@@ -218,7 +273,9 @@ impl TaskUnFail {
                                             }
                                         }
 
-                                        // Step 4: Check output spendability via isUtxo
+                                        // Step 4: Check output spendability via tri-state isUtxo (P1-13).
+                                        // On Err (inconclusive / provider outage), leave `spendable`
+                                        // unchanged so live funds are never marked spent during outages.
                                         let out_find_args = FindOutputsArgs {
                                             partial: OutputPartial {
                                                 user_id,
@@ -232,8 +289,6 @@ impl TaskUnFail {
                                             self.storage.find_outputs(&out_find_args).await
                                         {
                                             for o in &outputs {
-                                                // Populate locking_script from raw_tx if missing
-                                                // (matches TS validateOutputScript)
                                                 let mut o = o.clone();
                                                 self.validate_output_script(&mut o).await;
 
@@ -251,30 +306,38 @@ impl TaskUnFail {
                                                 let txid_str = o.txid.as_deref().unwrap_or("");
                                                 let vout = o.vout as u32;
 
-                                                if let Ok(is_utxo) = self
+                                                match self
                                                     .services
                                                     .is_utxo(script_bytes, txid_str, vout)
                                                     .await
                                                 {
-                                                    let current_spendable = o.spendable;
-                                                    if is_utxo != current_spendable {
-                                                        let update = OutputPartial {
-                                                            spendable: Some(is_utxo),
-                                                            ..Default::default()
-                                                        };
-                                                        let _ = self
-                                                            .storage
-                                                            .update_output(o.output_id, &update)
-                                                            .await;
+                                                    Ok(is_utxo) => {
+                                                        let current_spendable = o.spendable;
+                                                        if is_utxo != current_spendable {
+                                                            let update = OutputPartial {
+                                                                spendable: Some(is_utxo),
+                                                                ..Default::default()
+                                                            };
+                                                            let _ = self
+                                                                .storage
+                                                                .update_output(o.output_id, &update)
+                                                                .await;
+                                                            log.push_str(&format!(
+                                                                "{}output {} set to {}\n",
+                                                                inner_pad,
+                                                                o.output_id,
+                                                                if is_utxo {
+                                                                    "spendable"
+                                                                } else {
+                                                                    "spent"
+                                                                }
+                                                            ));
+                                                        }
+                                                    }
+                                                    Err(e) => {
                                                         log.push_str(&format!(
-                                                            "{}output {} set to {}\n",
-                                                            inner_pad,
-                                                            o.output_id,
-                                                            if is_utxo {
-                                                                "spendable"
-                                                            } else {
-                                                                "spent"
-                                                            }
+                                                            "{}output {} is_utxo inconclusive ({e}); keeping spendable={}\n",
+                                                            inner_pad, o.output_id, o.spendable
                                                         ));
                                                     }
                                                 }
@@ -287,20 +350,25 @@ impl TaskUnFail {
                     }
                 }
             } else {
-                // No proof found -- return to invalid
+                // No canonical proof found -- return to invalid
                 let update = ProvenTxReqPartial {
                     status: Some(ProvenTxReqStatus::Invalid),
                     ..Default::default()
                 };
-                let _ = self
+                if let Err(e) = self
                     .storage
                     .update_proven_tx_req(req.proven_tx_req_id, &update)
-                    .await;
-                log.push_str("returned to status 'invalid'\n");
+                    .await
+                {
+                    remained_unfail += 1;
+                    log.push_str(&format!("error returning to invalid: {e}\n"));
+                } else {
+                    log.push_str("returned to status 'invalid'\n");
+                }
             }
         }
 
-        Ok(log)
+        Ok((log, remained_unfail))
     }
 }
 
@@ -325,9 +393,18 @@ impl WalletMonitorTask for TaskUnFail {
 
         let mut log = String::new();
 
-        let limit = 100i64;
+        let limit = self.page_limit;
         let mut offset = 0i64;
+        let mut seen_ids: HashSet<i64> = HashSet::new();
+        let started_at = Instant::now();
+        let budget = Duration::from_millis(self.run_budget_msecs);
+
         loop {
+            if self.run_budget_msecs > 0 && started_at.elapsed() >= budget {
+                log.push_str("time budget reached; deferring remaining unfail checks to next run\n");
+                break;
+            }
+
             let reqs = self
                 .storage
                 .find_proven_tx_reqs(&FindProvenTxReqsArgs {
@@ -342,15 +419,31 @@ impl WalletMonitorTask for TaskUnFail {
                 break;
             }
 
-            log.push_str(&format!("{} reqs with status 'unfail'\n", reqs.len()));
-            let r = self.unfail(&reqs, 2).await?;
+            let fetched = reqs.len();
+            let mut unseen = Vec::with_capacity(fetched);
+            let mut already_seen_in_page = 0i64;
+            for req in reqs {
+                if seen_ids.insert(req.proven_tx_req_id) {
+                    unseen.push(req);
+                } else {
+                    already_seen_in_page += 1;
+                }
+            }
+
+            if unseen.is_empty() {
+                break;
+            }
+
+            log.push_str(&format!("{} reqs with status 'unfail'\n", unseen.len()));
+            let (r, remained_unfail) = self.unfail(&unseen, 2).await?;
             log.push_str(&r);
             log.push('\n');
 
-            if (reqs.len() as i64) < limit {
+            if (fetched as i64) < limit {
                 break;
             }
-            offset += limit;
+            // Only advance offset by rows that remained in `Unfail` status (P1-5).
+            offset += already_seen_in_page + remained_unfail;
         }
 
         Ok(log)

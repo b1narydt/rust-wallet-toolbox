@@ -263,24 +263,117 @@ pub fn compute_block_hash(header_bytes: &[u8; 80]) -> String {
     hex::encode(hash_bytes)
 }
 
+/// Decode a Bitcoin compact difficulty target (`nBits`) into a 32-byte big-endian target.
+///
+/// Follows Bitcoin Core's `arith_uint256::SetCompact` consensus rules:
+/// - Rejects `bits == 0`
+/// - Rejects zero mantissa (`bits & 0x007fffff == 0`)
+/// - Rejects negative targets (sign bit `0x00800000` set)
+/// - Rejects 256-bit overflow (`exponent > 34`, or `mantissa > 0xff && exponent > 33`,
+///   or `mantissa > 0xffff && exponent > 32`)
+pub fn bits_to_target(bits: u32) -> Option<[u8; 32]> {
+    if bits == 0 {
+        return None;
+    }
+    let exponent = ((bits >> 24) & 0xff) as usize;
+    let negative = (bits & 0x0080_0000) != 0;
+    let mantissa = bits & 0x007f_ffff;
+
+    if mantissa == 0 || negative {
+        return None;
+    }
+
+    // Overflow check matching Bitcoin Core SetCompact.
+    if (exponent > 34)
+        || (mantissa > 0xff && exponent > 33)
+        || (mantissa > 0xffff && exponent > 32)
+    {
+        return None;
+    }
+
+    let mut target = [0u8; 32];
+    if exponent <= 3 {
+        let shifted = mantissa >> (8 * (3 - exponent));
+        if shifted == 0 {
+            return None;
+        }
+        target[29] = ((shifted >> 16) & 0xff) as u8;
+        target[30] = ((shifted >> 8) & 0xff) as u8;
+        target[31] = (shifted & 0xff) as u8;
+    } else {
+        // Big-endian placement: byte `b` of the 3-byte mantissa (b=0 is MSB, b=2 is LSB)
+        // lands at bit-shift `8 * (exponent - 3)` -> big-endian index `32 - exponent + b`.
+        let m_bytes = [
+            ((mantissa >> 16) & 0xff) as u8,
+            ((mantissa >> 8) & 0xff) as u8,
+            (mantissa & 0xff) as u8,
+        ];
+        for (i, &byte) in m_bytes.iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            // Big-endian index = 32 - exponent + i
+            let idx_signed = 32isize - (exponent as isize) + (i as isize);
+            if idx_signed < 0 || idx_signed >= 32 {
+                return None;
+            }
+            target[idx_signed as usize] = byte;
+        }
+    }
+
+    if target == [0u8; 32] {
+        return None;
+    }
+    Some(target)
+}
+
+/// Validate that a `BaseBlockHeader` satisfies its claimed Bitcoin Proof-of-Work
+/// (`compute_block_hash(header.to_bytes()) <= target(header.bits)`).
+pub fn validate_header_pow(header: &BaseBlockHeader) -> bool {
+    let target = match bits_to_target(header.bits) {
+        Some(t) => t,
+        None => return false,
+    };
+    let hash_hex = compute_block_hash(&header.to_bytes());
+    let hash_bytes = match hex::decode(&hash_hex) {
+        Ok(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            arr
+        }
+        _ => return false,
+    };
+    cmp_bytes32(&hash_bytes, &target) <= 0
+}
+
+/// Validate a `BlockHeader`'s Proof-of-Work AND that `header.hash` matches
+/// the canonical double-SHA256 of its 80-byte serialization.
+pub fn validate_block_header_pow(header: &BlockHeader) -> bool {
+    let base = BaseBlockHeader {
+        version: header.version,
+        previous_hash: header.previous_hash.clone(),
+        merkle_root: header.merkle_root.clone(),
+        time: header.time,
+        bits: header.bits,
+        nonce: header.nonce,
+    };
+    let computed_hash = compute_block_hash(&base.to_bytes());
+    if !header.hash.eq_ignore_ascii_case(&computed_hash) {
+        return false;
+    }
+    validate_header_pow(&base)
+}
+
 /// Calculate the work represented by a compact `bits` difficulty value.
 ///
 /// Work = (~target) / (target + 1) + 1, where target is the 256-bit value
-/// encoded in compact form. Returns a 64-character hex string.
+/// encoded in compact form. Returns a 64-character hex string, or all zeroes
+/// when `bits` encodes an invalid/zero/negative/overflowing target.
 pub fn calculate_work(bits: u32) -> String {
-    // Decode compact target into a 32-byte big-endian integer.
-    let exponent = ((bits >> 24) & 0xff) as usize;
-    let mantissa = bits & 0x007fffff;
-
-    let mut target = [0u8; 32];
-    if exponent > 0 && exponent <= 32 {
-        let start = 32usize.saturating_sub(exponent);
-        if start + 2 < 32 {
-            target[start] = ((mantissa >> 16) & 0xff) as u8;
-            target[start + 1] = ((mantissa >> 8) & 0xff) as u8;
-            target[start + 2] = (mantissa & 0xff) as u8;
-        }
-    }
+    let target = match bits_to_target(bits) {
+        Some(t) => t,
+        None => return "0".repeat(64),
+    };
 
     // Compute work = (~target) / (target + 1) + 1 using big-endian u128 pairs.
     let (t_hi, t_lo) = bytes32_to_u128pair(&target);
@@ -290,7 +383,11 @@ pub fn calculate_work(bits: u32) -> String {
 
     // target + 1
     let (t1_lo, carry) = t_lo.overflowing_add(1u128);
-    let t1_hi = t_hi.wrapping_add(carry as u128);
+    let (t1_hi, overflow) = t_hi.overflowing_add(carry as u128);
+    if overflow {
+        // target == 2^256 - 1 -> ~target == 0 -> work = 1
+        return format!("{:0>64}", "1");
+    }
 
     // (~target) / (target + 1) — 256-bit division
     let (div_hi, div_lo) = div256(not_hi, not_lo, t1_hi, t1_lo);

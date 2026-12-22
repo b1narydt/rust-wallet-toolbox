@@ -115,51 +115,62 @@ pub fn convert_proof_to_merkle_path(
 ) -> Result<Vec<u8>, WalletError> {
     use bsv::transaction::MerklePathLeaf;
 
-    let tree_height = nodes.len();
-    let mut path: Vec<Vec<MerklePathLeaf>> = (0..tree_height).map(|_| Vec::new()).collect();
+    let path: Vec<Vec<MerklePathLeaf>> = if nodes.is_empty() {
+        // Single-transaction (coinbase-only) block: level 0 contains only the txid leaf.
+        vec![vec![MerklePathLeaf {
+            offset: index,
+            hash: Some(txid.to_string()),
+            txid: true,
+            duplicate: false,
+        }]]
+    } else {
+        let tree_height = nodes.len();
+        let mut path: Vec<Vec<MerklePathLeaf>> = (0..tree_height).map(|_| Vec::new()).collect();
 
-    let mut idx = index;
-    for (level, node) in nodes.iter().enumerate() {
-        let is_odd = idx % 2 == 1;
-        let offset = if is_odd { idx - 1 } else { idx + 1 };
+        let mut idx = index;
+        for (level, node) in nodes.iter().enumerate() {
+            let is_odd = idx % 2 == 1;
+            let offset = if is_odd { idx - 1 } else { idx + 1 };
 
-        let leaf = if node == "*" || (level == 0 && node == txid) {
-            MerklePathLeaf {
-                offset,
-                hash: None,
-                txid: false,
-                duplicate: true,
-            }
-        } else {
-            MerklePathLeaf {
-                offset,
-                hash: Some(node.clone()),
-                txid: false,
-                duplicate: false,
-            }
-        };
-
-        if level == 0 {
-            let txid_leaf = MerklePathLeaf {
-                offset: index,
-                hash: Some(txid.to_string()),
-                txid: true,
-                duplicate: false,
+            let leaf = if node == "*" || (level == 0 && node == txid) {
+                MerklePathLeaf {
+                    offset,
+                    hash: None,
+                    txid: false,
+                    duplicate: true,
+                }
+            } else {
+                MerklePathLeaf {
+                    offset,
+                    hash: Some(node.clone()),
+                    txid: false,
+                    duplicate: false,
+                }
             };
 
-            if is_odd {
-                path[0].push(leaf);
-                path[0].push(txid_leaf);
-            } else {
-                path[0].push(txid_leaf);
-                path[0].push(leaf);
-            }
-        } else {
-            path[level].push(leaf);
-        }
+            if level == 0 {
+                let txid_leaf = MerklePathLeaf {
+                    offset: index,
+                    hash: Some(txid.to_string()),
+                    txid: true,
+                    duplicate: false,
+                };
 
-        idx >>= 1;
-    }
+                if is_odd {
+                    path[0].push(leaf);
+                    path[0].push(txid_leaf);
+                } else {
+                    path[0].push(txid_leaf);
+                    path[0].push(leaf);
+                }
+            } else {
+                path[level].push(leaf);
+            }
+
+            idx >>= 1;
+        }
+        path
+    };
 
     // Use MerklePath to serialize to binary
     let mp = bsv::transaction::MerklePath::new(block_height, path)
@@ -220,6 +231,8 @@ struct WocUtxoEntry {
     tx_pos: u32,
     tx_hash: String,
     value: u64,
+    #[serde(rename = "isSpentInMempoolTx", default)]
+    is_spent_in_mempool_tx: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -309,10 +322,20 @@ impl WhatsOnChain {
             Chain::Test => "test",
         };
         let base_url = format!("https://api.whatsonchain.com/v1/bsv/{network}");
+        Self::with_base_url(chain, base_url, api_key, client)
+    }
+
+    /// Create a new WhatsOnChain provider with a custom base URL (e.g. for tests).
+    pub fn with_base_url(
+        chain: Chain,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             chain,
             api_key,
-            base_url,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
             client,
         }
     }
@@ -333,15 +356,45 @@ impl WhatsOnChain {
 
     /// Send a GET request, handling 429 rate limiting with retry.
     async fn get_with_retry(&self, url: &str) -> Result<reqwest::Response, WalletError> {
-        for retry in 0..2 {
+        for retry in 0..3 {
             let resp = self
                 .request_builder(reqwest::Method::GET, url)
                 .send()
                 .await
                 .map_err(|e| WalletError::Internal(format!("HTTP request failed: {e}")))?;
 
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retry < 1 {
-                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retry < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (retry as u64 + 1)))
+                    .await;
+                continue;
+            }
+
+            return Ok(resp);
+        }
+
+        Err(WalletError::Internal(
+            "Rate limit exceeded after retries".to_string(),
+        ))
+    }
+
+    /// Send a POST JSON request, handling 429 rate limiting with retry.
+    async fn post_json_with_retry(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, WalletError> {
+        for retry in 0..3 {
+            let resp = self
+                .request_builder(reqwest::Method::POST, url)
+                .header("Content-Type", "application/json")
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| WalletError::Internal(format!("HTTP request failed: {e}")))?;
+
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retry < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (retry as u64 + 1)))
+                    .await;
                 continue;
             }
 
@@ -874,12 +927,21 @@ impl GetUtxoStatusProvider for WhatsOnChain {
             r.error = None;
 
             for s in &data.result {
+                // Skip outputs already spent in a mempool transaction (TS #1546).
+                if s.is_spent_in_mempool_tx {
+                    continue;
+                }
                 r.details.push(GetUtxoStatusDetails {
                     txid: Some(s.tx_hash.clone()),
                     satoshis: Some(s.value),
                     height: s.height,
                     index: Some(s.tx_pos),
                 });
+            }
+
+            if r.details.is_empty() {
+                r.is_utxo = Some(false);
+                return r;
             }
 
             if let Some(outpoint_str) = outpoint {
@@ -910,6 +972,9 @@ impl GetUtxoStatusProvider for WhatsOnChain {
 // GetStatusForTxidsProvider
 // ---------------------------------------------------------------------------
 
+/// WhatsOnChain `POST /txs/status` hard limit per request.
+const WOC_MAX_TXIDS_PER_STATUS_CALL: usize = 20;
+
 #[async_trait]
 impl GetStatusForTxidsProvider for WhatsOnChain {
     fn name(&self) -> &str {
@@ -924,82 +989,113 @@ impl GetStatusForTxidsProvider for WhatsOnChain {
             results: Vec::new(),
         };
 
-        let url = format!("{}/txs/status", self.base_url);
-        let body = serde_json::json!({ "txids": txids });
-
-        let resp = match self
-            .request_builder(reqwest::Method::POST, &url)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                r.error = Some(format!("HTTP request failed: {e}"));
-                return r;
-            }
-        };
-
-        if !resp.status().is_success() {
-            r.error = Some(format!(
-                "Unable to get status for txids, status {}",
-                resp.status()
-            ));
+        if txids.is_empty() {
+            r.status = "success".to_string();
             return r;
         }
 
-        let data: Vec<WocTxsStatusEntry> = match resp.json().await {
-            Ok(d) => d,
-            Err(e) => {
-                r.error = Some(format!("Failed to parse response: {e}"));
+        let url = format!("{}/txs/status", self.base_url);
+        let mut all_results = Vec::with_capacity(txids.len());
+
+        for chunk in txids.chunks(WOC_MAX_TXIDS_PER_STATUS_CALL) {
+            let body = serde_json::json!({ "txids": chunk });
+
+            let resp = match self.post_json_with_retry(&url, &body).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    r.error = Some(format!("HTTP request failed: {e}"));
+                    return r;
+                }
+            };
+
+            if !resp.status().is_success() {
+                r.error = Some(format!(
+                    "Unable to get status for txids, status {}",
+                    resp.status()
+                ));
                 return r;
             }
-        };
 
-        for txid in txids {
-            let entry = data.iter().find(|d| d.txid == *txid);
-            match entry {
-                None => {
-                    r.results.push(StatusForTxidResult {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                    });
+            let data: Vec<WocTxsStatusEntry> = match resp.json().await {
+                Ok(d) => d,
+                Err(e) => {
+                    r.error = Some(format!("Failed to parse response: {e}"));
+                    return r;
                 }
-                Some(d) if d.error.as_deref() == Some("unknown") => {
-                    r.results.push(StatusForTxidResult {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                    });
-                }
-                Some(d) if d.error.is_some() => {
-                    // Unexpected error
-                    r.results.push(StatusForTxidResult {
-                        txid: txid.clone(),
-                        status: "unknown".to_string(),
-                        depth: None,
-                    });
-                }
-                Some(d) => {
-                    if d.confirmations.is_none() || d.confirmations == Some(0) {
-                        r.results.push(StatusForTxidResult {
+            };
+
+            if data.is_empty() {
+                r.error = Some(
+                    "WoC getStatusForTxids returned empty array for non-empty batch".to_string(),
+                );
+                return r;
+            }
+
+            for txid in chunk {
+                let entry = data.iter().find(|d| d.txid.eq_ignore_ascii_case(txid));
+                match entry {
+                    None => {
+                        r.error = Some(format!(
+                            "WoC getStatusForTxids response omitted requested txid {txid}"
+                        ));
+                        return r;
+                    }
+                    Some(d) if d.error.as_deref() == Some("unknown") => {
+                        all_results.push(StatusForTxidResult {
                             txid: txid.clone(),
-                            status: "known".to_string(),
-                            depth: Some(0),
-                        });
-                    } else {
-                        r.results.push(StatusForTxidResult {
-                            txid: txid.clone(),
-                            status: "mined".to_string(),
-                            depth: d.confirmations,
+                            status: "unknown".to_string(),
+                            depth: None,
                         });
                     }
+                    Some(d) if d.error.is_some() => {
+                        r.error = Some(format!(
+                            "WoC getStatusForTxids error for {txid}: {}",
+                            d.error.as_deref().unwrap_or("unknown error")
+                        ));
+                        return r;
+                    }
+                    Some(d) => match d.confirmations {
+                        Some(c) if c > 0 => {
+                            if d.blockhash.as_deref().is_none_or(|h| h.is_empty()) {
+                                r.error = Some(format!(
+                                    "WoC getStatusForTxids malformed mined entry for {txid}: missing blockhash"
+                                ));
+                                return r;
+                            }
+                            all_results.push(StatusForTxidResult {
+                                txid: txid.clone(),
+                                status: "mined".to_string(),
+                                depth: Some(c),
+                            });
+                        }
+                        Some(0) => {
+                            all_results.push(StatusForTxidResult {
+                                txid: txid.clone(),
+                                status: "known".to_string(),
+                                depth: Some(0),
+                            });
+                        }
+                        None => {
+                            if d.blockhash.is_some() || d.blockheight.is_some() {
+                                r.error = Some(format!(
+                                    "WoC getStatusForTxids malformed entry for {txid}: block metadata without confirmations"
+                                ));
+                                return r;
+                            }
+                            // Valid WoC mempool response: `{"txid":"<64-hex>"}` (no error, no confirmations).
+                            all_results.push(StatusForTxidResult {
+                                txid: txid.clone(),
+                                status: "known".to_string(),
+                                depth: Some(0),
+                            });
+                        }
+                        _ => unreachable!(),
+                    },
                 }
             }
         }
 
+        r.results = all_results;
         r.status = "success".to_string();
         r
     }

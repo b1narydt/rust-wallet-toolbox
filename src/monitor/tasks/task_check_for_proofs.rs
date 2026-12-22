@@ -6,8 +6,10 @@
 //! Queries for ProvenTxReqs with status "unmined"/"callback"/"sending"/"unknown"/"unconfirmed"
 //! and attempts to retrieve merkle proofs via services.get_merkle_path().
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -21,6 +23,9 @@ use crate::storage::manager::WalletStorageManager;
 use crate::types::Chain;
 
 use super::super::task_trait::WalletMonitorTask;
+
+/// Default per-run time budget for proof collection under backlog (60 seconds).
+const DEFAULT_RUN_BUDGET_MSECS: u64 = 60_000;
 
 /// Background task that collects merkle proofs for broadcast transactions.
 ///
@@ -48,6 +53,10 @@ pub struct TaskCheckForProofs {
     /// Shared last header height (AtomicU32, u32::MAX means no height known).
     /// Updated by the Monitor when new block headers arrive.
     last_new_header_height: Arc<AtomicU32>,
+    /// Page size for paginated queries (default 100).
+    page_limit: i64,
+    /// Maximum wall-clock duration per run under backlog.
+    run_budget_msecs: u64,
 }
 
 impl TaskCheckForProofs {
@@ -71,6 +80,8 @@ impl TaskCheckForProofs {
             chain,
             unproven_attempts_limit,
             last_new_header_height,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
     }
 
@@ -100,7 +111,21 @@ impl TaskCheckForProofs {
             chain,
             unproven_attempts_limit,
             last_new_header_height,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
+    }
+
+    /// Override page size (useful for tests exercising multi-page pagination).
+    pub fn with_page_limit(mut self, page_limit: i64) -> Self {
+        self.page_limit = page_limit.max(1);
+        self
+    }
+
+    /// Override per-run time budget in milliseconds.
+    pub fn with_run_budget_msecs(mut self, run_budget_msecs: u64) -> Self {
+        self.run_budget_msecs = run_budget_msecs;
+        self
     }
 }
 
@@ -146,8 +171,11 @@ impl WalletMonitorTask for TaskCheckForProofs {
             Some(raw_height)
         };
 
-        let limit = 100i64;
+        let limit = self.page_limit;
         let mut offset = 0i64;
+        let mut seen_ids: HashSet<i64> = HashSet::new();
+        let started_at = Instant::now();
+        let budget = Duration::from_millis(self.run_budget_msecs);
 
         // Query for reqs needing proof collection
         let statuses = vec![
@@ -159,6 +187,11 @@ impl WalletMonitorTask for TaskCheckForProofs {
         ];
 
         loop {
+            if self.run_budget_msecs > 0 && started_at.elapsed() >= budget {
+                log.push_str("time budget reached; deferring remaining proof checks to next run\n");
+                break;
+            }
+
             let args = FindProvenTxReqsArgs {
                 partial: ProvenTxReqPartial::default(),
                 statuses: Some(statuses.clone()),
@@ -167,21 +200,37 @@ impl WalletMonitorTask for TaskCheckForProofs {
             };
 
             let reqs = self.storage.find_proven_tx_reqs(&args).await?;
-            let count = reqs.len();
+            let fetched = reqs.len();
 
             if reqs.is_empty() {
                 break;
             }
 
+            // Deduplicate against already-seen IDs so mutations during pagination never
+            // cause infinite loops or duplicate processing (P1-5).
+            let mut unseen = Vec::with_capacity(fetched);
+            let mut already_seen_in_page = 0i64;
+            for req in reqs {
+                if seen_ids.insert(req.proven_tx_req_id) {
+                    unseen.push(req);
+                } else {
+                    already_seen_in_page += 1;
+                }
+            }
+
+            if unseen.is_empty() {
+                break;
+            }
+
             log.push_str(&format!(
                 "{} reqs with status 'callback', 'unmined', 'sending', 'unknown', or 'unconfirmed'\n",
-                reqs.len()
+                unseen.len()
             ));
 
             let r = get_proofs(
                 &self.storage,
                 self.services.as_ref(),
-                &reqs,
+                &unseen,
                 &self.chain,
                 self.unproven_attempts_limit,
                 counts_as_attempt,
@@ -198,10 +247,34 @@ impl WalletMonitorTask for TaskCheckForProofs {
                 }
             }
 
-            if (count as i64) < limit {
+            // Compute how many rows remained in the queried status set vs transitioned out
+            // (`Completed`, `Invalid`, or timed-out broadcast reqs reset to `Unsent`).
+            // Advance `offset` ONLY by rows still present in the queried status set so
+            // subsequent rows shifted downward by status transitions are never skipped.
+            let left_ids: HashSet<i64> = r
+                .proven
+                .iter()
+                .chain(r.invalid.iter())
+                .map(|q| q.proven_tx_req_id)
+                .collect();
+            let mut remained_in_query = already_seen_in_page;
+            for req in &unseen {
+                let transitioned_to_unsent = req.attempts > self.unproven_attempts_limit as i32
+                    && matches!(
+                        req.status,
+                        ProvenTxReqStatus::Unmined
+                            | ProvenTxReqStatus::Callback
+                            | ProvenTxReqStatus::Unconfirmed
+                    );
+                if !left_ids.contains(&req.proven_tx_req_id) && !transitioned_to_unsent {
+                    remained_in_query += 1;
+                }
+            }
+
+            if (fetched as i64) < limit {
                 break;
             }
-            offset += limit;
+            offset += remained_in_query;
         }
 
         Ok(log)

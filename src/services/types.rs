@@ -454,11 +454,23 @@ impl Default for BsvExchangeRate {
     }
 }
 
+/// Tri-state UTXO classification verdict (TS `classifyOutputUtxo.ts` / Issue `#65`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputUtxoVerdict {
+    /// Confirmed unspent by a chain service provider.
+    Unspent,
+    /// Confirmed spent by a chain service provider.
+    Spent,
+    /// Inconclusive (provider error, outage, or missing verdict); caller MUST NOT
+    /// treat this as spent.
+    Unknown,
+}
+
 // ---------------------------------------------------------------------------
 // ARC SSE Event
 // ---------------------------------------------------------------------------
 
-/// A single event received from the ARC SSE stream.
+/// A single event received from the ARC / Arcade SSE stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArcSseEvent {
@@ -467,7 +479,29 @@ pub struct ArcSseEvent {
     /// Transaction status string (e.g., "SEEN_ON_NETWORK", "MINED").
     pub tx_status: String,
     /// ISO 8601 timestamp of the event.
+    #[serde(default)]
     pub timestamp: String,
+    /// Optional block hash when mined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_hash: Option<String>,
+    /// Optional block height when mined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_height: Option<u32>,
+    /// Optional BUMP merkle path hex when mined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_path: Option<String>,
+    /// Optional competing transaction IDs on double spend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub competing_txs: Option<Vec<String>>,
+    /// Optional extra diagnostic information from ARC / Arcade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_info: Option<String>,
+    /// Optional numeric ARC/Arcade status code (e.g., 460, 476).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// SSE event ID from the `id:` frame header (populated by `ArcSseClient`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

@@ -92,11 +92,10 @@ impl ChaintracksServiceClient {
 
                     let fetch_status: FetchStatus<T> =
                         serde_json::from_str(&text).map_err(|e| {
+                            let preview: String = text.chars().take(200).collect();
                             WalletError::Internal(format!(
                                 "Failed to parse Chaintracks response from {}: {} (body: {})",
-                                url,
-                                e,
-                                &text[..text.len().min(200)]
+                                url, e, preview
                             ))
                         })?;
 

@@ -1,30 +1,136 @@
-//! TaskReorg -- processes deactivated headers from reorg events.
+//! TaskReorg -- processes deactivated headers from reorg events and performs
+//! recent-height reorg recovery sweeps with durable checkpointing.
 //!
-//! Translated from wallet-toolbox/src/monitor/tasks/TaskReorg.ts (89 lines).
+//! Translated from wallet-toolbox/src/monitor/tasks/TaskReorg.ts & reorgRecovery.ts.
 //!
 //! When chain reorgs are detected, deactivated block headers are queued.
-//! This task processes aged headers by finding affected ProvenTx records
-//! and attempting to re-fetch their merkle proofs.
+//! This task processes aged headers by finding affected ProvenTx records (by both
+//! `block_hash` and `height` so `internalize_action` rows with empty `block_hash`
+//! are never missed), canonically validating replacement proofs, and persisting
+//! durable `"ReorgRecovery"` checkpoints in `monitor_events`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::error::WalletError;
-use crate::monitor::helpers::now_msecs;
+use crate::monitor::helpers::{now_msecs, validate_proof_against_services};
 use crate::monitor::{DeactivatedHeader, ONE_MINUTE, ONE_SECOND};
+use crate::services::services::VerifiedMerkleProof;
 use crate::services::traits::WalletServices;
-use crate::storage::find_args::{FindProvenTxsArgs, ProvenTxPartial};
+use crate::services::types::BlockHeader;
+use crate::storage::find_args::{
+    FindMonitorEventsArgs, FindProvenTxsArgs, MonitorEventPartial, Paged, ProvenTxPartial,
+};
 use crate::storage::manager::WalletStorageManager;
-use crate::tables::ProvenTx;
+use crate::tables::{MonitorEvent, ProvenTx};
 
 use super::super::task_trait::WalletMonitorTask;
+
+/// Monitor event name for durable reorg recovery checkpoints.
+pub const REORG_RECOVERY_EVENT: &str = "ReorgRecovery";
+
+/// Default recent-height sweep depth behind the chain tip (matches TS `recentDepth = 12`).
+pub const DEFAULT_RECENT_DEPTH: u32 = 12;
+
+/// Durable checkpoint persisted to `monitor_events` under `"ReorgRecovery"`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorgRecoveryCheckpoint {
+    /// Pending deactivated headers awaiting proof replacement.
+    pub pending_headers: Vec<PersistedDeactivatedHeader>,
+    /// Last chain tip height swept for recent-height orphaned proofs.
+    pub last_swept_tip: Option<u32>,
+}
+
+/// Serializable representation of a `DeactivatedHeader` for durable checkpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedDeactivatedHeader {
+    pub when_msecs: u64,
+    pub tries: u32,
+    pub height: u32,
+    pub hash: String,
+    pub merkle_root: String,
+    pub previous_hash: String,
+    pub version: u32,
+    pub time: u32,
+    pub bits: u32,
+    pub nonce: u32,
+}
+
+impl From<&DeactivatedHeader> for PersistedDeactivatedHeader {
+    fn from(dh: &DeactivatedHeader) -> Self {
+        Self {
+            when_msecs: dh.when_msecs,
+            tries: dh.tries,
+            height: dh.header.height,
+            hash: dh.header.hash.clone(),
+            merkle_root: dh.header.merkle_root.clone(),
+            previous_hash: dh.header.previous_hash.clone(),
+            version: dh.header.version,
+            time: dh.header.time,
+            bits: dh.header.bits,
+            nonce: dh.header.nonce,
+        }
+    }
+}
+
+impl From<PersistedDeactivatedHeader> for DeactivatedHeader {
+    fn from(p: PersistedDeactivatedHeader) -> Self {
+        Self {
+            when_msecs: p.when_msecs,
+            tries: p.tries,
+            header: BlockHeader {
+                version: p.version,
+                previous_hash: p.previous_hash,
+                merkle_root: p.merkle_root,
+                time: p.time,
+                bits: p.bits,
+                nonce: p.nonce,
+                height: p.height,
+                hash: p.hash,
+            },
+        }
+    }
+}
+
+/// Build the `ProvenTxPartial` update for a reproved transaction.
+///
+/// INTEGRATION_HOOK: ProvenTxPartial.{merkle_path,merkle_root,index}
+/// Once the Storage Agent adds `merkle_path: Option<Vec<u8>>`,
+/// `merkle_root: Option<String>`, and `index: Option<i32>` to `ProvenTxPartial`
+/// in `src/storage/find_args.rs`, wire those 3 fields directly into the struct
+/// literal below:
+/// ```ignore
+/// merkle_path: Some(merkle_path),
+/// merkle_root: Some(verified.merkle_root.clone()),
+/// index: Some(verified.index as i32),
+/// ```
+pub fn build_reproved_proven_tx_partial(
+    proven_tx_id: i64,
+    new_header: &BlockHeader,
+    merkle_path: Vec<u8>,
+    verified: &VerifiedMerkleProof,
+) -> ProvenTxPartial {
+    let _ = (&merkle_path, verified.index, &verified.merkle_root);
+    // INTEGRATION_HOOK: ProvenTxPartial.{merkle_path,merkle_root,index}
+    ProvenTxPartial {
+        proven_tx_id: Some(proven_tx_id),
+        height: Some(verified.block_height as i32),
+        block_hash: Some(new_header.hash.clone()),
+        ..Default::default()
+    }
+}
 
 /// Background task that handles chain reorg processing.
 ///
 /// Processes deactivated block headers by finding ProvenTx records that
-/// reference those blocks and attempting to get updated merkle proofs.
-/// Uses an aging pattern to delay processing, allowing the chain to stabilize.
+/// reference those blocks (by `block_hash` OR `height`) and attempting to get
+/// canonically verified updated merkle proofs. Also runs a periodic recent-height
+/// sweep (`recent_depth = 12`) and checkpoints unresolved work in `monitor_events`.
 pub struct TaskReorg {
     /// Storage manager for persistence operations.
     storage: Arc<WalletStorageManager>,
@@ -32,16 +138,28 @@ pub struct TaskReorg {
     services: Arc<dyn WalletServices>,
     /// How long to age headers before processing (default 10 minutes).
     aged_msecs: u64,
-    /// Maximum retries per deactivated header (default 3).
+    /// Soft retry threshold before logging elevated warnings (default 3).
+    /// Headers are retained in durable `"ReorgRecovery"` checkpoint with backoff
+    /// rather than silently dropped while proofs remain unresolved.
     max_retries: u32,
     /// Last time this task ran (epoch ms).
     last_run_msecs: u64,
     /// Trigger interval (default 30 seconds).
     trigger_msecs: u64,
-    /// Shared queue of deactivated headers from Monitor.
+    /// Shared queue of deactivated headers from Monitor / Chaintracks.
     deactivated_headers: Arc<tokio::sync::Mutex<Vec<DeactivatedHeader>>>,
     /// Headers staged for processing in the current run.
     process: Vec<DeactivatedHeader>,
+    /// Depth behind the chain tip to audit during recent-height sweeps.
+    recent_depth: u32,
+    /// Last chain tip height swept for recent-height orphaned proofs.
+    last_swept_tip: Option<u32>,
+    /// Interval between recent-height sweeps (default 2 minutes).
+    recent_sweep_msecs: u64,
+    /// Last time a recent-height sweep executed (epoch ms).
+    last_sweep_msecs: u64,
+    /// Whether the durable `"ReorgRecovery"` checkpoint has been loaded.
+    checkpoint_loaded: bool,
 }
 
 impl TaskReorg {
@@ -60,6 +178,11 @@ impl TaskReorg {
             trigger_msecs: ONE_SECOND * 30,
             deactivated_headers,
             process: Vec::new(),
+            recent_depth: DEFAULT_RECENT_DEPTH,
+            last_swept_tip: None,
+            recent_sweep_msecs: ONE_MINUTE * 2,
+            last_sweep_msecs: 0,
+            checkpoint_loaded: false,
         }
     }
 
@@ -81,7 +204,321 @@ impl TaskReorg {
             trigger_msecs,
             deactivated_headers,
             process: Vec::new(),
+            recent_depth: DEFAULT_RECENT_DEPTH,
+            last_swept_tip: None,
+            recent_sweep_msecs: ONE_MINUTE * 2,
+            last_sweep_msecs: 0,
+            checkpoint_loaded: false,
         }
+    }
+
+    /// Override the recent-height sweep depth (default 12).
+    pub fn with_recent_depth(mut self, recent_depth: u32) -> Self {
+        self.recent_depth = recent_depth;
+        self
+    }
+
+    /// Override the recent-height sweep interval in milliseconds.
+    pub fn with_recent_sweep_msecs(mut self, recent_sweep_msecs: u64) -> Self {
+        self.recent_sweep_msecs = recent_sweep_msecs;
+        self
+    }
+
+    /// Load the latest durable `"ReorgRecovery"` checkpoint from `monitor_events`.
+    async fn load_checkpoint(&mut self) -> Result<(), WalletError> {
+        if self.checkpoint_loaded {
+            return Ok(());
+        }
+        self.checkpoint_loaded = true;
+
+        let events = self
+            .storage
+            .find_monitor_events(&FindMonitorEventsArgs {
+                partial: MonitorEventPartial {
+                    id: None,
+                    event: Some(REORG_RECOVERY_EVENT.to_string()),
+                    ..Default::default()
+                },
+                since: None,
+                paged: Some(Paged {
+                    limit: 5,
+                    offset: 0,
+                }),
+            })
+            .await?;
+
+        // Pick the newest parseable checkpoint (highest id).
+        let mut sorted = events;
+        sorted.sort_by(|a, b| b.id.cmp(&a.id));
+
+        for ev in sorted {
+            if let Some(ref details) = ev.details {
+                if let Ok(cp) = serde_json::from_str::<ReorgRecoveryCheckpoint>(details) {
+                    self.last_swept_tip = cp.last_swept_tip;
+                    if !cp.pending_headers.is_empty() {
+                        let mut queue = self.deactivated_headers.lock().await;
+                        let existing_keys: HashSet<(u32, String)> = queue
+                            .iter()
+                            .map(|h| (h.header.height, h.header.hash.clone()))
+                            .collect();
+                        for persisted in cp.pending_headers {
+                            let key = (persisted.height, persisted.hash.clone());
+                            if !existing_keys.contains(&key) {
+                                queue.push(DeactivatedHeader::from(persisted));
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist the current pending deactivated headers and sweep watermark to `monitor_events`.
+    async fn save_checkpoint(&self) -> Result<(), WalletError> {
+        let pending_headers: Vec<PersistedDeactivatedHeader> = {
+            let queue = self.deactivated_headers.lock().await;
+            queue
+                .iter()
+                .chain(self.process.iter())
+                .map(PersistedDeactivatedHeader::from)
+                .collect()
+        };
+
+        let cp = ReorgRecoveryCheckpoint {
+            pending_headers,
+            last_swept_tip: self.last_swept_tip,
+        };
+        let now = chrono::Utc::now().naive_utc();
+        let event = MonitorEvent {
+            created_at: now,
+            updated_at: now,
+            id: 0,
+            event: REORG_RECOVERY_EVENT.to_string(),
+            details: serde_json::to_string(&cp).ok(),
+        };
+        let inserted_id = self.storage.insert_monitor_event(&event).await?;
+        let _ = self
+            .storage
+            .delete_monitor_events_before_id(REORG_RECOVERY_EVENT, inserted_id)
+            .await;
+        Ok(())
+    }
+
+    /// Find all `ProvenTx` records affected by a deactivated header.
+    ///
+    /// Queries by BOTH `block_hash` AND `height` (deduplicated by `proven_tx_id`) so
+    /// rows inserted via `internalize_action` with `block_hash == ""` are always caught.
+    async fn find_affected_proven_txs(
+        &self,
+        header: &BlockHeader,
+        chain_tracker: Option<&dyn bsv::transaction::chain_tracker::ChainTracker>,
+    ) -> Result<Vec<ProvenTx>, WalletError> {
+        let mut by_id = std::collections::HashMap::<i64, ProvenTx>::new();
+
+        if !header.hash.is_empty() {
+            let by_hash = self
+                .storage
+                .find_proven_txs(&FindProvenTxsArgs {
+                    partial: ProvenTxPartial {
+                        block_hash: Some(header.hash.clone()),
+                        ..Default::default()
+                    },
+                    since: None,
+                    paged: None,
+                })
+                .await?;
+            for ptx in by_hash {
+                by_id.insert(ptx.proven_tx_id, ptx);
+            }
+        }
+
+        let by_height = self
+            .storage
+            .find_proven_txs(&FindProvenTxsArgs {
+                partial: ProvenTxPartial {
+                    height: Some(header.height as i32),
+                    ..Default::default()
+                },
+                since: None,
+                paged: None,
+            })
+            .await?;
+
+        for ptx in by_height {
+            if by_id.contains_key(&ptx.proven_tx_id) {
+                continue;
+            }
+            let hash_matches_or_empty = ptx.block_hash.is_empty() || ptx.block_hash == header.hash;
+            let root_matches_deactivated =
+                !header.merkle_root.is_empty() && ptx.merkle_root == header.merkle_root;
+            let root_invalid_on_chain = match chain_tracker {
+                Some(ct) => matches!(
+                    ct.is_valid_root_for_height(&ptx.merkle_root, ptx.height as u32)
+                        .await,
+                    Ok(false)
+                ),
+                None => false,
+            };
+
+            if hash_matches_or_empty || root_matches_deactivated || root_invalid_on_chain {
+                by_id.insert(ptx.proven_tx_id, ptx);
+            }
+        }
+
+        let mut rows: Vec<ProvenTx> = by_id.into_values().collect();
+        rows.sort_by_key(|p| p.proven_tx_id);
+        Ok(rows)
+    }
+
+    /// Reprove a single affected `ProvenTx` with strict canonical Merkle path validation.
+    /// Returns `Ok(true)` if updated with a valid canonical proof, `Ok(false)` if unavailable
+    /// or non-canonical.
+    async fn reprove_single(&self, ptx: &ProvenTx, log: &mut String) -> bool {
+        let mut verified_proof: Option<(Vec<u8>, BlockHeader, VerifiedMerkleProof)> = None;
+        for attempt_idx in 0..2 {
+            let use_next = attempt_idx > 0;
+            let gmpr = self.services.get_merkle_path(&ptx.txid, use_next).await;
+            let (Some(merkle_path), Some(new_header)) = (gmpr.merkle_path, gmpr.header) else {
+                break;
+            };
+
+            match validate_proof_against_services(
+                self.services.as_ref(),
+                &ptx.txid,
+                &merkle_path,
+                &new_header,
+            )
+            .await
+            {
+                Ok(verified) => {
+                    verified_proof = Some((merkle_path, new_header, verified));
+                    break;
+                }
+                Err(reason) => {
+                    log.push_str(&format!(
+                        "    rejected non-canonical proof for txid {} (attempt {}): {}\n",
+                        ptx.txid,
+                        attempt_idx + 1,
+                        reason
+                    ));
+                }
+            }
+        }
+
+        let Some((merkle_path, new_header, verified)) = verified_proof else {
+            log.push_str(&format!(
+                "    no canonical updated proof available for txid {}\n",
+                ptx.txid
+            ));
+            return false;
+        };
+
+        let update =
+            build_reproved_proven_tx_partial(ptx.proven_tx_id, &new_header, merkle_path, &verified);
+        match self
+            .storage
+            .update_proven_tx(ptx.proven_tx_id, &update)
+            .await
+        {
+            Ok(_) => {
+                log.push_str(&format!(
+                    "    updated proof for txid {} to height {} index {} block {}\n",
+                    ptx.txid, verified.block_height, verified.index, new_header.hash
+                ));
+                true
+            }
+            Err(e) => {
+                log.push_str(&format!(
+                    "    error updating proof for txid {}: {}\n",
+                    ptx.txid, e
+                ));
+                false
+            }
+        }
+    }
+
+    /// Sweep the most recent `recent_depth` block heights for any `ProvenTx` records
+    /// whose stored `merkle_root` no longer matches the canonical chain (e.g., after a
+    /// process restart that missed an in-memory reorg notification, or `internalize_action`
+    /// rows with empty `block_hash`).
+    async fn sweep_recent_heights(
+        &mut self,
+        chain_tracker: &dyn bsv::transaction::chain_tracker::ChainTracker,
+        log: &mut String,
+    ) -> Result<(), WalletError> {
+        if self.recent_depth == 0 {
+            return Ok(());
+        }
+
+        let tip = match self.services.get_height().await {
+            Ok(h) if h > 0 => h,
+            _ => return Ok(()),
+        };
+
+        let start = tip.saturating_sub(self.recent_depth.saturating_sub(1));
+        for height in start..=tip {
+            let ptxs = self
+                .storage
+                .find_proven_txs(&FindProvenTxsArgs {
+                    partial: ProvenTxPartial {
+                        height: Some(height as i32),
+                        ..Default::default()
+                    },
+                    since: None,
+                    paged: None,
+                })
+                .await?;
+
+            for ptx in &ptxs {
+                match chain_tracker
+                    .is_valid_root_for_height(&ptx.merkle_root, height)
+                    .await
+                {
+                    Ok(true) => continue,
+                    Err(e) => {
+                        log.push_str(&format!(
+                            "  recent sweep height={} txid={}: chain tracker error ({e}), skipping\n",
+                            height, ptx.txid
+                        ));
+                        continue;
+                    }
+                    Ok(false) => {
+                        log.push_str(&format!(
+                            "  recent sweep detected orphaned proof at height={} txid={}\n",
+                            height, ptx.txid
+                        ));
+                        if !self.reprove_single(ptx, log).await {
+                            // Queue a synthetic deactivated header so durable checkpoint retries it.
+                            let mut queue = self.deactivated_headers.lock().await;
+                            let already = queue.iter().any(|h| {
+                                h.header.height == height && h.header.hash == ptx.block_hash
+                            });
+                            if !already {
+                                queue.push(DeactivatedHeader {
+                                    when_msecs: now_msecs(),
+                                    tries: 0,
+                                    header: BlockHeader {
+                                        version: 0,
+                                        previous_hash: String::new(),
+                                        merkle_root: ptx.merkle_root.clone(),
+                                        time: 0,
+                                        bits: 0,
+                                        nonce: 0,
+                                        height,
+                                        hash: ptx.block_hash.clone(),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.last_swept_tip = Some(tip);
+        Ok(())
     }
 }
 
@@ -95,6 +532,12 @@ impl WalletMonitorTask for TaskReorg {
         "Reorg"
     }
 
+    async fn async_setup(&mut self) -> Result<(), WalletError> {
+        crate::monitor::task_trait::default_async_setup(self).await?;
+        let _ = self.load_checkpoint().await;
+        Ok(())
+    }
+
     fn trigger(&mut self, now_msecs_since_epoch: u64) -> bool {
         if now_msecs_since_epoch <= self.last_run_msecs + self.trigger_msecs {
             return false;
@@ -105,7 +548,7 @@ impl WalletMonitorTask for TaskReorg {
         if let Ok(mut queue) = self.deactivated_headers.try_lock() {
             let mut remaining = Vec::new();
             for header in queue.drain(..) {
-                if header.when_msecs < cutoff {
+                if header.when_msecs <= cutoff {
                     self.process.push(header);
                 } else {
                     remaining.push(header);
@@ -114,7 +557,11 @@ impl WalletMonitorTask for TaskReorg {
             *queue = remaining;
         }
 
-        if !self.process.is_empty() {
+        let sweep_due = self.recent_depth > 0
+            && (self.last_sweep_msecs == 0
+                || now_msecs_since_epoch > self.last_sweep_msecs + self.recent_sweep_msecs);
+
+        if !self.process.is_empty() || sweep_due {
             self.last_run_msecs = now_msecs_since_epoch;
             true
         } else {
@@ -125,26 +572,49 @@ impl WalletMonitorTask for TaskReorg {
     async fn run_task(&mut self) -> Result<String, WalletError> {
         let mut log = String::new();
 
+        // Ensure durable checkpoint is restored if run_task is invoked directly without async_setup.
+        let _ = self.load_checkpoint().await;
+
+        // Also drain any aged headers if run_task was invoked directly (e.g., via run_task("Reorg")).
+        let now = now_msecs();
+        let cutoff = now.saturating_sub(self.aged_msecs);
+        {
+            let mut queue = self.deactivated_headers.lock().await;
+            let mut remaining = Vec::new();
+            for header in queue.drain(..) {
+                if header.when_msecs <= cutoff {
+                    self.process.push(header);
+                } else {
+                    remaining.push(header);
+                }
+            }
+            *queue = remaining;
+        }
+
+        let chain_tracker = self.services.get_chain_tracker().await.ok();
+        let mut checkpoint_dirty = false;
+
         while let Some(header) = self.process.pop() {
+            checkpoint_dirty = true;
             log.push_str(&format!(
                 "  processing deactivated header height={} hash={} tries={}\n",
                 header.header.height, header.header.hash, header.tries
             ));
 
-            // Find ProvenTx records with this block_hash
-            let find_args = FindProvenTxsArgs {
-                partial: ProvenTxPartial {
-                    block_hash: Some(header.header.hash.clone()),
-                    ..Default::default()
-                },
-                since: None,
-                paged: None,
-            };
-
-            let proven_txs = match self.storage.find_proven_txs(&find_args).await {
+            let proven_txs = match self
+                .find_affected_proven_txs(&header.header, chain_tracker.as_deref())
+                .await
+            {
                 Ok(txs) => txs,
                 Err(e) => {
                     log.push_str(&format!("    error finding proven txs: {e}\n"));
+                    // Re-queue on storage error so work is not dropped.
+                    let mut queue = self.deactivated_headers.lock().await;
+                    queue.push(DeactivatedHeader {
+                        header: header.header,
+                        when_msecs: now_msecs(),
+                        tries: header.tries + 1,
+                    });
                     continue;
                 }
             };
@@ -155,86 +625,55 @@ impl WalletMonitorTask for TaskReorg {
             }
 
             log.push_str(&format!(
-                "    found {} proven_txs records for block {}\n",
+                "    found {} proven_txs records for block height={} hash={}\n",
                 proven_txs.len(),
+                header.header.height,
                 header.header.hash
             ));
 
-            let mut unavailable_count = 0;
-
+            let mut unavailable_count = 0u32;
             for ptx in &proven_txs {
-                // Try to get an updated merkle proof
-                let gmpr = self.services.get_merkle_path(&ptx.txid, false).await;
-
-                if let (Some(merkle_path), Some(new_header)) = (&gmpr.merkle_path, &gmpr.header) {
-                    // Got updated proof -- update the ProvenTx record
-                    let now = chrono::Utc::now().naive_utc();
-                    let _updated_ptx = ProvenTx {
-                        created_at: ptx.created_at,
-                        updated_at: now,
-                        proven_tx_id: ptx.proven_tx_id,
-                        txid: ptx.txid.clone(),
-                        height: new_header.height as i32,
-                        index: 0,
-                        merkle_path: merkle_path.clone(),
-                        raw_tx: ptx.raw_tx.clone(),
-                        block_hash: new_header.hash.clone(),
-                        merkle_root: new_header.merkle_root.clone(),
-                    };
-
-                    let update = crate::storage::find_args::ProvenTxPartial {
-                        proven_tx_id: Some(ptx.proven_tx_id),
-                        height: Some(new_header.height as i32),
-                        block_hash: Some(new_header.hash.clone()),
-                        ..Default::default()
-                    };
-                    match self
-                        .storage
-                        .update_proven_tx(ptx.proven_tx_id, &update)
-                        .await
-                    {
-                        Ok(_) => {
-                            log.push_str(&format!(
-                                "    updated proof for txid {} to height {}\n",
-                                ptx.txid, new_header.height
-                            ));
-                        }
-                        Err(e) => {
-                            log.push_str(&format!(
-                                "    error updating proof for txid {}: {}\n",
-                                ptx.txid, e
-                            ));
-                            unavailable_count += 1;
-                        }
-                    }
-                } else {
-                    log.push_str(&format!(
-                        "    no updated proof available for txid {}\n",
-                        ptx.txid
-                    ));
+                if !self.reprove_single(ptx, &mut log).await {
                     unavailable_count += 1;
                 }
             }
 
-            // If some proofs were unavailable, retry if under max_retries
+            // Retain unresolved headers in durable recovery rather than silently dropping them.
             if unavailable_count > 0 {
-                if header.tries + 1 >= self.max_retries {
+                let next_tries = header.tries.saturating_add(1);
+                if next_tries >= self.max_retries {
                     log.push_str(&format!(
-                        "    maximum retries {} exceeded\n",
-                        self.max_retries
+                        "    retry threshold {} reached (tries={}) — retaining in durable ReorgRecovery checkpoint with backoff\n",
+                        self.max_retries, next_tries
                     ));
                 } else {
                     log.push_str("    retrying...\n");
-                    // Push back to the shared queue for another attempt
-                    if let Ok(mut queue) = self.deactivated_headers.try_lock() {
-                        queue.push(DeactivatedHeader {
-                            header: header.header.clone(),
-                            when_msecs: now_msecs(),
-                            tries: header.tries + 1,
-                        });
-                    }
+                }
+                let mut queue = self.deactivated_headers.lock().await;
+                queue.push(DeactivatedHeader {
+                    header: header.header,
+                    when_msecs: now_msecs(),
+                    tries: next_tries,
+                });
+            }
+        }
+
+        // Run periodic recent-height sweep when a ChainTracker is available.
+        let sweep_due = self.recent_depth > 0
+            && (self.last_sweep_msecs == 0 || now > self.last_sweep_msecs + self.recent_sweep_msecs);
+        if sweep_due {
+            self.last_sweep_msecs = now;
+            if let Some(ref ct) = chain_tracker {
+                if let Err(e) = self.sweep_recent_heights(ct.as_ref(), &mut log).await {
+                    log.push_str(&format!("  recent-height sweep error: {e}\n"));
+                } else {
+                    checkpoint_dirty = true;
                 }
             }
+        }
+
+        if checkpoint_dirty {
+            let _ = self.save_checkpoint().await;
         }
 
         Ok(log)
@@ -254,6 +693,7 @@ mod tests {
     fn test_default_intervals() {
         assert_eq!(ONE_MINUTE * 10, 600_000);
         assert_eq!(ONE_SECOND * 30, 30_000);
+        assert_eq!(DEFAULT_RECENT_DEPTH, 12);
     }
 
     #[test]
@@ -277,7 +717,6 @@ mod tests {
             hash: "blockhash".to_string(),
         };
 
-        // Add a header with old timestamp (should be aged)
         {
             let mut q = queue.lock().await;
             q.push(DeactivatedHeader {
@@ -287,9 +726,38 @@ mod tests {
             });
         }
 
-        // Verify it's in the queue
         let q = queue.lock().await;
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].tries, 0);
+    }
+
+    #[test]
+    fn test_reorg_checkpoint_roundtrip() {
+        let dh = DeactivatedHeader {
+            when_msecs: 42_000,
+            tries: 2,
+            header: BlockHeader {
+                version: 1,
+                previous_hash: "11".repeat(32),
+                merkle_root: "22".repeat(32),
+                time: 1700000000,
+                bits: 0x1d00ffff,
+                nonce: 99,
+                height: 800_000,
+                hash: "33".repeat(32),
+            },
+        };
+        let cp = ReorgRecoveryCheckpoint {
+            pending_headers: vec![PersistedDeactivatedHeader::from(&dh)],
+            last_swept_tip: Some(800_010),
+        };
+        let json = serde_json::to_string(&cp).unwrap();
+        let decoded: ReorgRecoveryCheckpoint = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.last_swept_tip, Some(800_010));
+        assert_eq!(decoded.pending_headers.len(), 1);
+        let restored = DeactivatedHeader::from(decoded.pending_headers[0].clone());
+        assert_eq!(restored.header.height, 800_000);
+        assert_eq!(restored.header.hash, "33".repeat(32));
+        assert_eq!(restored.tries, 2);
     }
 }

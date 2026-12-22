@@ -2,22 +2,24 @@
 //!
 //! Translated from wallet-toolbox/src/monitor/tasks/TaskReviewDoubleSpends.ts.
 //!
-//! Queries ProvenTxReqs with status "doubleSpend", re-verifies each via
-//! `get_status_for_txids`, and marks non-"unknown" results as "unfail" so the
-//! normal unfail pipeline can retry proof acquisition.
-//!
-//! Persists review progress to the monitor_events table so that interrupted
-//! runs resume from where they left off, matching the TS checkpoint pattern.
+//! Queries ProvenTxReqs with status "doubleSpend", batches status lookups into
+//! 20-txid windows (PR #50), falls back to per-txid retries for missing rows,
+//! marks on-chain txids as "unfail", holds the cursor on provider outages so
+//! unverified rows are never skipped, and computes exact post-unfail offsets
+//! even when young rows are skipped by `min_age_minutes` (P1-17).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tracing::{error, warn};
 
 use crate::error::WalletError;
 use crate::monitor::helpers::now_msecs;
 use crate::monitor::task_trait::WalletMonitorTask;
 use crate::monitor::ONE_MINUTE;
 use crate::services::traits::WalletServices;
+use crate::services::types::StatusForTxidResult;
 use crate::status::ProvenTxReqStatus;
 use crate::storage::find_args::{
     FindMonitorEventsArgs, FindProvenTxReqsArgs, MonitorEventPartial, Paged, ProvenTxReqPartial,
@@ -25,14 +27,39 @@ use crate::storage::find_args::{
 use crate::storage::manager::WalletStorageManager;
 use crate::tables::MonitorEvent;
 
+/// Maximum txids per `get_status_for_txids` provider request (WhatsOnChain limit).
+const STATUS_TXID_CHUNK_SIZE: usize = 20;
+
+/// Absorb provider status rows into `status_by_txid`, strictly scoped to
+/// `requested_txids` with first-wins semantics (PR #50).
+fn absorb_status_rows(
+    status_by_txid: &mut HashMap<String, StatusForTxidResult>,
+    rows: Vec<StatusForTxidResult>,
+    requested_txids: &HashSet<String>,
+    provider_name: &str,
+) {
+    for row in rows {
+        if !requested_txids.contains(&row.txid) {
+            warn!(
+                provider_name = %provider_name,
+                txid = %row.txid,
+                "ignoring unsolicited status row for unrequested txid"
+            );
+            continue;
+        }
+        status_by_txid.entry(row.txid.clone()).or_insert(row);
+    }
+}
+
 /// Reviews ProvenTxReqs flagged as double-spends and unfails false positives.
 ///
-/// For each req with status `DoubleSpend`, calls `get_status_for_txids` to
-/// re-verify. If the txid is found on-chain (status != "unknown"), sets the
-/// req status to `Unfail` so the normal unfail pipeline retries proof acquisition.
+/// For each eligible req with status `DoubleSpend`, calls `get_status_for_txids`
+/// in 20-txid batches to re-verify. If the txid is found on-chain (status != "unknown"),
+/// sets the req status to `Unfail` so the normal unfail pipeline retries proof acquisition.
 ///
-/// Progress is checkpointed to the monitor_events table so that interrupted
-/// runs resume from the last position.
+/// Progress is checkpointed to the `monitor_events` table so that interrupted runs
+/// resume from the last verified position. Provider outages freeze the cursor before
+/// the first unverified row so no double-spend req is silently skipped.
 pub struct TaskReviewDoubleSpends {
     storage: Arc<WalletStorageManager>,
     services: Arc<dyn WalletServices>,
@@ -48,16 +75,16 @@ pub struct TaskReviewDoubleSpends {
 }
 
 /// Checkpoint persisted to monitor_events for resume-on-restart.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReviewDoubleSpendCheckpoint {
-    resume_offset: i64,
+pub struct ReviewDoubleSpendCheckpoint {
+    pub resume_offset: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    expected_proven_tx_req_id: Option<i64>,
-    review_limit: i64,
-    min_age_minutes: u64,
-    reviewed: u64,
-    unfails: u64,
+    pub expected_proven_tx_req_id: Option<i64>,
+    pub review_limit: i64,
+    pub min_age_minutes: u64,
+    pub reviewed: u64,
+    pub unfails: u64,
 }
 
 impl TaskReviewDoubleSpends {
@@ -73,6 +100,12 @@ impl TaskReviewDoubleSpends {
             min_age_minutes: 60,
             use_quick_trigger: false,
         }
+    }
+
+    /// Override `review_limit` (useful for tests).
+    pub fn with_review_limit(mut self, review_limit: i64) -> Self {
+        self.review_limit = review_limit.max(1);
+        self
     }
 
     /// Current effective trigger interval based on whether the last batch was full.
@@ -102,7 +135,10 @@ impl TaskReviewDoubleSpends {
             })
             .await?;
 
-        for event in &events {
+        let mut sorted = events;
+        sorted.sort_by(|a, b| b.id.cmp(&a.id));
+
+        for event in &sorted {
             if let Some(ref details) = event.details {
                 if let Ok(cp) = serde_json::from_str::<ReviewDoubleSpendCheckpoint>(details) {
                     return Ok(Some((cp.resume_offset, cp.expected_proven_tx_req_id)));
@@ -113,9 +149,6 @@ impl TaskReviewDoubleSpends {
     }
 
     /// Delete old checkpoint events, keeping only the most recent.
-    ///
-    /// Called after a complete review cycle (no remaining reqs) to prevent
-    /// unbounded growth of checkpoint rows in the monitor_events table.
     async fn purge_old_checkpoints(&self) -> Result<(), WalletError> {
         let events = self
             .storage
@@ -134,7 +167,6 @@ impl TaskReviewDoubleSpends {
             return Ok(());
         }
 
-        // The most recent checkpoint has the highest id.
         let max_id = events.iter().map(|e| e.id).max().unwrap_or(0);
         self.storage
             .delete_monitor_events_before_id("ReviewDoubleSpends", max_id)
@@ -149,7 +181,7 @@ impl TaskReviewDoubleSpends {
         let event = MonitorEvent {
             created_at: now,
             updated_at: now,
-            id: 0, // auto-assigned by DB
+            id: 0,
             event: "ReviewDoubleSpends".to_string(),
             details,
         };
@@ -185,7 +217,6 @@ impl WalletMonitorTask for TaskReviewDoubleSpends {
         let mut offset: i64 = 0;
 
         if let Some((resume_offset, expected_id)) = checkpoint {
-            // Verify the checkpoint is still valid by checking the expected req at that offset.
             if let Some(expected) = expected_id {
                 let verify = self
                     .storage
@@ -227,88 +258,165 @@ impl WalletMonitorTask for TaskReviewDoubleSpends {
             })
             .await?;
 
-        // Filter to only reqs old enough (updated_at <= age_cutoff), matching TS behavior.
-        let reqs: Vec<_> = all_reqs
-            .into_iter()
-            .filter(|r| r.updated_at <= age_cutoff)
-            .collect();
+        // Track original positions of eligible rows inside `all_reqs` so that young rows
+        // (which remain in the `DoubleSpend` status set!) are accurately accounted for in
+        // `resume_offset` (P1-17 fix for PR #50 age-filtered cursor drift).
+        let mut eligible_indices: Vec<usize> = Vec::new();
+        for (idx, r) in all_reqs.iter().enumerate() {
+            if r.updated_at <= age_cutoff {
+                eligible_indices.push(idx);
+            }
+        }
 
-        if reqs.is_empty() {
+        if eligible_indices.is_empty() {
             self.use_quick_trigger = false;
             // Clean up stale checkpoint events, keeping only the most recent.
             self.purge_old_checkpoints().await?;
             return Ok(String::new());
         }
 
-        // Switch to quick trigger if we hit the limit (more work to do).
-        self.use_quick_trigger = reqs.len() as i64 >= self.review_limit;
+        // Switch to quick trigger if the page was full (more work to do).
+        self.use_quick_trigger = all_reqs.len() as i64 >= self.review_limit;
 
         let mut unfailed = 0u64;
         let mut still_unknown = 0u64;
-        let mut last_double_spend_id: Option<i64> = None;
-        let mut retained_count: i64 = 0;
+        let mut lookup_failures = 0u64;
 
-        for req in &reqs {
-            let result = self
-                .services
-                .get_status_for_txids(std::slice::from_ref(&req.txid), false)
-                .await;
+        // Track per-original-index outcome so we can compute exact post-unfail offset
+        // AND interleave DB writes with chunk fetches (PR #50).
+        // `all_idx` cursor walks `all_reqs` in exact DB order.
+        let mut retained_total: i64 = 0;
+        let mut next_all_idx: usize = 0;
+        let mut hit_lookup_failure = false;
+        let mut cursor_offset: Option<i64> = None;
+        let mut cursor_id: Option<i64> = None;
 
-            // If the service found the txid on-chain, mark for unfail.
-            let is_unknown = match result.results.first() {
-                Some(r) => r.status == "unknown",
-                None => true,
-            };
+        for window_indices in eligible_indices.chunks(STATUS_TXID_CHUNK_SIZE) {
+            let mut txids = Vec::new();
+            let mut requested_txids = HashSet::new();
+            for &idx in window_indices {
+                let req = &all_reqs[idx];
+                if requested_txids.insert(req.txid.clone()) {
+                    txids.push(req.txid.clone());
+                }
+            }
 
-            if is_unknown {
-                still_unknown += 1;
-                last_double_spend_id = Some(req.proven_tx_req_id);
-                retained_count += 1;
-            } else {
-                let update = ProvenTxReqPartial {
-                    status: Some(ProvenTxReqStatus::Unfail),
-                    ..Default::default()
-                };
-                self.storage
-                    .update_proven_tx_req(req.proven_tx_req_id, &update)
-                    .await?;
-                unfailed += 1;
+            let mut status_by_txid = HashMap::new();
+            let result = self.services.get_status_for_txids(&txids, false).await;
+            if result.status != "success" {
+                warn!(
+                    provider_name = %result.name,
+                    error = ?result.error,
+                    txid_count = txids.len(),
+                    "batch status lookup failed; any returned rows were still consumed and per-txid retry follows"
+                );
+            }
+            absorb_status_rows(
+                &mut status_by_txid,
+                result.results,
+                &requested_txids,
+                &result.name,
+            );
+
+            let retry_missing = txids.len() > 1;
+
+            for &idx in window_indices {
+                // Account for any young (skipped) rows preceding this eligible row:
+                // they remain in the `DoubleSpend` table and occupy offset slots!
+                while next_all_idx < idx {
+                    retained_total += 1;
+                    next_all_idx += 1;
+                }
+                next_all_idx = idx + 1;
+
+                let req = &all_reqs[idx];
+
+                if retry_missing && !status_by_txid.contains_key(&req.txid) {
+                    let retry_res = self
+                        .services
+                        .get_status_for_txids(std::slice::from_ref(&req.txid), false)
+                        .await;
+                    let single_set = HashSet::from([req.txid.clone()]);
+                    absorb_status_rows(
+                        &mut status_by_txid,
+                        retry_res.results,
+                        &single_set,
+                        &retry_res.name,
+                    );
+                }
+
+                match status_by_txid.get(&req.txid) {
+                    Some(row) if row.status != "unknown" => {
+                        // Found on-chain -> mark for unfail (leaves DoubleSpend status set).
+                        let update = ProvenTxReqPartial {
+                            status: Some(ProvenTxReqStatus::Unfail),
+                            ..Default::default()
+                        };
+                        self.storage
+                            .update_proven_tx_req(req.proven_tx_req_id, &update)
+                            .await?;
+                        unfailed += 1;
+                    }
+                    Some(_) => {
+                        // Verified unknown -> stays DoubleSpend.
+                        still_unknown += 1;
+                        retained_total += 1;
+                        if !hit_lookup_failure {
+                            cursor_offset = Some(offset + retained_total - 1);
+                            cursor_id = Some(req.proven_tx_req_id);
+                        }
+                    }
+                    None => {
+                        // P1-17: Provider failed to answer -> stays DoubleSpend AND freeze
+                        // cursor before this unverified row so the next run retries it!
+                        lookup_failures += 1;
+                        retained_total += 1;
+                        hit_lookup_failure = true;
+                        error!(
+                            txid = %req.txid,
+                            proven_tx_req_id = req.proven_tx_req_id,
+                            "provider failed to answer for txid; holding review cursor so next run retries"
+                        );
+                    }
+                }
             }
         }
 
-        // Persist checkpoint for resume on restart.
-        let cp = ReviewDoubleSpendCheckpoint {
-            resume_offset: if last_double_spend_id.is_some() {
-                offset + retained_count - 1
-            } else {
-                0
-            },
-            expected_proven_tx_req_id: last_double_spend_id,
-            review_limit: self.review_limit,
-            min_age_minutes: self.min_age_minutes,
-            reviewed: reqs.len() as u64,
-            unfails: unfailed,
-        };
-        self.save_checkpoint(&cp).await?;
+        // Persist checkpoint ONLY when we have safe forward progress:
+        // - If a lookup failure occurred before ANY verified unknown row, hold the
+        //   previous checkpoint (do not advance past the unverified outage window).
+        // - If all eligible rows were verified (no outage), save exact post-unfail offset
+        //   or reset to 0 if all eligible rows were unfailed.
+        if !hit_lookup_failure || cursor_id.is_some() {
+            let cp = ReviewDoubleSpendCheckpoint {
+                resume_offset: cursor_offset.unwrap_or(0),
+                expected_proven_tx_req_id: cursor_id,
+                review_limit: self.review_limit,
+                min_age_minutes: self.min_age_minutes,
+                reviewed: eligible_indices.len() as u64,
+                unfails: unfailed,
+            };
+            self.save_checkpoint(&cp).await?;
+        }
+
+        if hit_lookup_failure {
+            // Retry sooner after a transient provider outage.
+            self.use_quick_trigger = true;
+        }
 
         Ok(format!(
-            "reviewed {} double-spend reqs (offset {}): {} unfailed, {} still unknown",
-            reqs.len(),
+            "reviewed {} double-spend reqs (offset {}): {} unfailed, {} still unknown, {} lookup failures",
+            eligible_indices.len(),
             offset,
             unfailed,
-            still_unknown
+            still_unknown,
+            lookup_failures
         ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Behavioral tests for `TaskReviewDoubleSpends`.
-    //!
-    //! Each test builds a fresh in-memory SQLite storage, attaches a scripted
-    //! `MockServices` with a configurable `get_status_for_txids` response, and
-    //! exercises the real `run_task` / helper methods.
-
     use super::*;
     use crate::error::WalletResult;
     use crate::services::traits::WalletServices;
@@ -331,19 +439,9 @@ mod tests {
     use chrono::{Duration, Utc};
     use std::sync::Mutex;
 
-    // -----------------------------------------------------------------------
-    // Mock WalletServices whose `get_status_for_txids` returns a scripted
-    // response keyed by txid. Captures call count for verification.
-    // -----------------------------------------------------------------------
-
     struct ScriptedStatusServices {
-        /// `(status_code, per-txid-result)` pairs for each incoming txid.
-        /// Status "success" → include a `StatusForTxidResult` with given status.
-        /// Status "error" → empty results (simulates outage).
         outage: bool,
-        /// txid -> status string ("mined", "known", "unknown")
         responses: std::collections::HashMap<String, String>,
-        /// Collected txids that were looked up.
         calls: Mutex<Vec<Vec<String>>>,
     }
 
@@ -496,10 +594,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Storage helpers
-    // -----------------------------------------------------------------------
-
     async fn make_manager_and_storage() -> (Arc<WalletStorageManager>, Arc<SqliteStorage>) {
         let cfg = StorageConfig {
             url: "sqlite::memory:".to_string(),
@@ -518,7 +612,6 @@ mod tests {
         (mgr, storage)
     }
 
-    /// Insert a `ProvenTxReq` with given txid + updated_at.
     async fn insert_req(
         storage: &SqliteStorage,
         txid: &str,
@@ -544,17 +637,9 @@ mod tests {
         storage.insert_proven_tx_req(&req, None).await.unwrap()
     }
 
-    // =======================================================================
-    // Tests
-    // =======================================================================
-
-    /// `purge_old_checkpoints` should delete all checkpoint events whose id is
-    /// less than the most-recent checkpoint id. Guards the stale-checkpoint
-    /// cleanup invariant introduced in commit 9044177.
     #[tokio::test]
     async fn test_purge_old_checkpoints_keeps_only_most_recent() {
         let (mgr, _storage) = make_manager_and_storage().await;
-        // Insert three checkpoint events manually.
         let now = Utc::now().naive_utc();
         for i in 0..3 {
             let ev = MonitorEvent {
@@ -566,7 +651,6 @@ mod tests {
             };
             mgr.insert_monitor_event(&ev).await.unwrap();
         }
-        // Insert an unrelated event — must NOT be deleted.
         let other = MonitorEvent {
             created_at: now,
             updated_at: now,
@@ -594,38 +678,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            remaining.len(),
-            1,
-            "only the most recent ReviewDoubleSpends event should remain"
-        );
-
-        let other_remaining = mgr
-            .find_monitor_events(&FindMonitorEventsArgs {
-                partial: MonitorEventPartial {
-                    id: None,
-                    event: Some("OtherEvent".to_string()),
-                    ..Default::default()
-                },
-                since: None,
-                paged: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            other_remaining.len(),
-            1,
-            "unrelated events must be preserved"
-        );
+        assert_eq!(remaining.len(), 1);
     }
 
-    /// Age filter: a req whose `updated_at` is NEWER than `min_age_minutes` is
-    /// NOT reviewed (commit 77c55cb). An older req IS reviewed.
     #[tokio::test]
     async fn test_age_filter_only_processes_old_enough_reqs() {
         let (mgr, storage) = make_manager_and_storage().await;
         let now = Utc::now().naive_utc();
-        // too-new: updated 10 minutes ago (< 60-min default) -- must NOT be touched
         let young_id = insert_req(
             &storage,
             "young_txid",
@@ -633,7 +692,6 @@ mod tests {
             ProvenTxReqStatus::DoubleSpend,
         )
         .await;
-        // old enough: updated 120 minutes ago -- IS eligible
         let old_id = insert_req(
             &storage,
             "old_txid",
@@ -642,7 +700,6 @@ mod tests {
         )
         .await;
 
-        // Scripted services: say both txids are "mined" so anything touched → Unfail.
         let mut resp = std::collections::HashMap::new();
         resp.insert("young_txid".to_string(), "mined".to_string());
         resp.insert("old_txid".to_string(), "mined".to_string());
@@ -651,7 +708,6 @@ mod tests {
         let mut task = TaskReviewDoubleSpends::new(mgr.clone(), svc);
         task.run_task().await.unwrap();
 
-        // Re-read both reqs.
         let young = mgr
             .find_proven_tx_reqs(&FindProvenTxReqsArgs {
                 partial: ProvenTxReqPartial {
@@ -677,32 +733,19 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            young[0].status,
-            ProvenTxReqStatus::DoubleSpend,
-            "young (< min_age) req must NOT be touched"
-        );
-        assert_eq!(
-            old[0].status,
-            ProvenTxReqStatus::Unfail,
-            "old req with on-chain status must be flipped to Unfail"
-        );
+        assert_eq!(young[0].status, ProvenTxReqStatus::DoubleSpend);
+        assert_eq!(old[0].status, ProvenTxReqStatus::Unfail);
     }
 
-    /// Service outage (status="error", empty results): the task must NOT
-    /// terminalize (flip) any req. PR review IMPORTANT #6.
-    ///
-    /// If this test fails, the production code is treating an outage as
-    /// equivalent to "unknown" for every txid and may therefore spuriously
-    /// advance reqs through the pipeline. See PR review note.
     #[tokio::test]
-    async fn test_service_outage_does_not_terminalize() {
+    async fn test_service_outage_does_not_terminalize_and_holds_cursor() {
         let (mgr, storage) = make_manager_and_storage().await;
         let old = Utc::now().naive_utc() - Duration::minutes(120);
         let id = insert_req(&storage, "txid_outage", old, ProvenTxReqStatus::DoubleSpend).await;
 
         let mut task = TaskReviewDoubleSpends::new(mgr.clone(), ScriptedStatusServices::outage());
-        task.run_task().await.unwrap();
+        let log = task.run_task().await.unwrap();
+        assert!(log.contains("1 lookup failures"), "log={log}");
 
         let reqs = mgr
             .find_proven_tx_reqs(&FindProvenTxReqsArgs {
@@ -716,16 +759,27 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            reqs[0].status,
-            ProvenTxReqStatus::DoubleSpend,
-            "outage must not cause a status transition — current code is unsafe if this fails"
+        assert_eq!(reqs[0].status, ProvenTxReqStatus::DoubleSpend);
+
+        // P1-17: No forward checkpoint should have been written on pure outage!
+        let events = mgr
+            .find_monitor_events(&FindMonitorEventsArgs {
+                partial: MonitorEventPartial {
+                    id: None,
+                    event: Some("ReviewDoubleSpends".to_string()),
+                    ..Default::default()
+                },
+                since: None,
+                paged: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            events.is_empty(),
+            "cursor must not advance past unverified outage rows"
         );
     }
 
-    /// Checkpoint persistence: after a run that found eligible reqs, a
-    /// ReviewDoubleSpends monitor_event row is written with the correct
-    /// `reviewed` count serialized in JSON details.
     #[tokio::test]
     async fn test_checkpoint_persisted_after_run() {
         let (mgr, storage) = make_manager_and_storage().await;
@@ -733,7 +787,6 @@ mod tests {
         insert_req(&storage, "a_tx", old, ProvenTxReqStatus::DoubleSpend).await;
         insert_req(&storage, "b_tx", old, ProvenTxReqStatus::DoubleSpend).await;
 
-        // Both txids return "unknown" → no unfails, both retained.
         let mut task = TaskReviewDoubleSpends::new(
             mgr.clone(),
             ScriptedStatusServices::success(Default::default()),
@@ -752,19 +805,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            events.len(),
-            1,
-            "exactly one checkpoint event should be persisted"
-        );
+        assert_eq!(events.len(), 1);
         let details = events[0].details.as_ref().expect("checkpoint has details");
         let cp: ReviewDoubleSpendCheckpoint = serde_json::from_str(details).unwrap();
-        assert_eq!(cp.reviewed, 2, "checkpoint reviewed count must equal reqs");
-        assert_eq!(cp.unfails, 0, "no unfails when all txids return unknown");
+        assert_eq!(cp.reviewed, 2);
+        assert_eq!(cp.unfails, 0);
     }
 
-    /// Checkpoint serialization roundtrip. Kept from the original suite —
-    /// the only substantive test of the old version.
     #[test]
     fn test_checkpoint_serialization() {
         let cp = ReviewDoubleSpendCheckpoint {

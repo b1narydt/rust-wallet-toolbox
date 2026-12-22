@@ -10,12 +10,173 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 use super::{
-    BaseBlockHeader, BlockHeader, ChaintracksClient, ChaintracksInfo, ChaintracksManagement,
-    ChaintracksOptions, ChaintracksStorage, HeaderCallback, LiveBlockHeader, ReorgCallback,
+    compute_block_hash, validate_block_header_pow, validate_header_pow, BaseBlockHeader,
+    BlockHeader, BulkIngestor, ChaintracksClient, ChaintracksInfo, ChaintracksManagement,
+    ChaintracksOptions, ChaintracksStorage, ChaintracksStorageIngest, ChaintracksStorageQuery,
+    HeaderCallback, HeightRange, InsertHeaderResult, LiveBlockHeader, LiveIngestor, ReorgCallback,
     ReorgEvent,
 };
 use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
+
+const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Adapter allowing `Arc<RwLock<Box<dyn ChaintracksStorage>>>` to be shared with
+/// `BulkIngestor` and `LiveIngestor` instances as `Arc<dyn ChaintracksStorageIngest>`.
+struct StorageIngestAdapter {
+    storage: Arc<RwLock<Box<dyn ChaintracksStorage>>>,
+    chain: Chain,
+    live_height_threshold: u32,
+    reorg_height_threshold: u32,
+}
+
+#[async_trait]
+impl ChaintracksStorageQuery for StorageIngestAdapter {
+    fn chain(&self) -> Chain {
+        self.chain.clone()
+    }
+
+    fn live_height_threshold(&self) -> u32 {
+        self.live_height_threshold
+    }
+
+    fn reorg_height_threshold(&self) -> u32 {
+        self.reorg_height_threshold
+    }
+
+    async fn find_chain_tip_header(&self) -> WalletResult<Option<LiveBlockHeader>> {
+        self.storage.read().await.find_chain_tip_header().await
+    }
+
+    async fn find_chain_tip_hash(&self) -> WalletResult<Option<String>> {
+        self.storage.read().await.find_chain_tip_hash().await
+    }
+
+    async fn find_header_for_height(&self, height: u32) -> WalletResult<Option<BlockHeader>> {
+        self.storage
+            .read()
+            .await
+            .find_header_for_height(height)
+            .await
+    }
+
+    async fn find_live_header_for_block_hash(
+        &self,
+        hash: &str,
+    ) -> WalletResult<Option<LiveBlockHeader>> {
+        self.storage
+            .read()
+            .await
+            .find_live_header_for_block_hash(hash)
+            .await
+    }
+
+    async fn find_header_for_block_hash(&self, hash: &str) -> WalletResult<Option<BlockHeader>> {
+        self.storage
+            .read()
+            .await
+            .find_header_for_block_hash(hash)
+            .await
+    }
+
+    async fn find_live_header_for_merkle_root(
+        &self,
+        merkle_root: &str,
+    ) -> WalletResult<Option<LiveBlockHeader>> {
+        self.storage
+            .read()
+            .await
+            .find_live_header_for_merkle_root(merkle_root)
+            .await
+    }
+
+    async fn get_headers_bytes(&self, height: u32, count: u32) -> WalletResult<Vec<u8>> {
+        self.storage
+            .read()
+            .await
+            .get_headers_bytes(height, count)
+            .await
+    }
+
+    async fn get_live_headers(&self) -> WalletResult<Vec<LiveBlockHeader>> {
+        self.storage.read().await.get_live_headers().await
+    }
+
+    async fn get_available_height_ranges(&self) -> WalletResult<Vec<HeightRange>> {
+        self.storage
+            .read()
+            .await
+            .get_available_height_ranges()
+            .await
+    }
+
+    async fn find_live_height_range(&self) -> WalletResult<Option<HeightRange>> {
+        self.storage.read().await.find_live_height_range().await
+    }
+
+    async fn find_common_ancestor(
+        &self,
+        h1: &LiveBlockHeader,
+        h2: &LiveBlockHeader,
+    ) -> WalletResult<Option<LiveBlockHeader>> {
+        self.storage
+            .read()
+            .await
+            .find_common_ancestor(h1, h2)
+            .await
+    }
+
+    async fn find_reorg_depth(&self, new_header: &LiveBlockHeader) -> WalletResult<u32> {
+        self.storage
+            .read()
+            .await
+            .find_reorg_depth(new_header)
+            .await
+    }
+}
+
+#[async_trait]
+impl ChaintracksStorageIngest for StorageIngestAdapter {
+    async fn insert_header(&self, header: LiveBlockHeader) -> WalletResult<InsertHeaderResult> {
+        self.storage.read().await.insert_header(header).await
+    }
+
+    async fn prune_live_block_headers(&self, active_tip_height: u32) -> WalletResult<u32> {
+        self.storage
+            .read()
+            .await
+            .prune_live_block_headers(active_tip_height)
+            .await
+    }
+
+    async fn migrate_live_to_bulk(&self, count: u32) -> WalletResult<u32> {
+        self.storage.read().await.migrate_live_to_bulk(count).await
+    }
+
+    async fn delete_older_live_block_headers(&self, max_height: u32) -> WalletResult<u32> {
+        self.storage
+            .read()
+            .await
+            .delete_older_live_block_headers(max_height)
+            .await
+    }
+
+    async fn make_available(&self) -> WalletResult<()> {
+        self.storage.read().await.make_available().await
+    }
+
+    async fn migrate_latest(&self) -> WalletResult<()> {
+        self.storage.read().await.migrate_latest().await
+    }
+
+    async fn drop_all_data(&self) -> WalletResult<()> {
+        self.storage.read().await.drop_all_data().await
+    }
+
+    async fn destroy(&self) -> WalletResult<()> {
+        self.storage.read().await.destroy().await
+    }
+}
 
 /// Main Chaintracks orchestrator.
 ///
@@ -31,7 +192,9 @@ pub struct Chaintracks {
     synchronized: Arc<RwLock<bool>>,
     is_syncing: Arc<AtomicBool>,
 
-    // Ingestor tracking
+    // Registered ingestors + explicit override counts for backwards compatibility
+    bulk_ingestors: Arc<RwLock<Vec<Arc<dyn BulkIngestor>>>>,
+    live_ingestors: Arc<RwLock<Vec<Arc<dyn LiveIngestor>>>>,
     bulk_ingestor_count: Arc<RwLock<usize>>,
     live_ingestor_count: Arc<RwLock<usize>>,
 
@@ -41,7 +204,6 @@ pub struct Chaintracks {
 
     // Queues for header processing
     base_headers: Arc<RwLock<Vec<BaseBlockHeader>>>,
-    #[allow(dead_code)]
     live_headers: Arc<RwLock<Vec<BlockHeader>>>,
 
     // Background sync task handle
@@ -64,6 +226,8 @@ impl Chaintracks {
             listening: Arc::new(RwLock::new(false)),
             synchronized: Arc::new(RwLock::new(false)),
             is_syncing: Arc::new(AtomicBool::new(false)),
+            bulk_ingestors: Arc::new(RwLock::new(vec![])),
+            live_ingestors: Arc::new(RwLock::new(vec![])),
             bulk_ingestor_count: Arc::new(RwLock::new(0)),
             live_ingestor_count: Arc::new(RwLock::new(0)),
             header_subscribers: Arc::new(RwLock::new(vec![])),
@@ -74,6 +238,24 @@ impl Chaintracks {
         }
     }
 
+    /// Register a bulk ingestor to drive during synchronization.
+    pub async fn add_bulk_ingestor(&self, ingestor: Arc<dyn BulkIngestor>) {
+        let mut list = self.bulk_ingestors.write().await;
+        list.push(ingestor);
+        let len = list.len();
+        drop(list);
+        *self.bulk_ingestor_count.write().await = len;
+    }
+
+    /// Register a live ingestor for real-time updates and missing-parent backfill.
+    pub async fn add_live_ingestor(&self, ingestor: Arc<dyn LiveIngestor>) {
+        let mut list = self.live_ingestors.write().await;
+        list.push(ingestor);
+        let len = list.len();
+        drop(list);
+        *self.live_ingestor_count.write().await = len;
+    }
+
     /// Set the number of bulk ingestors.
     pub async fn set_bulk_ingestor_count(&self, count: usize) {
         *self.bulk_ingestor_count.write().await = count;
@@ -82,6 +264,16 @@ impl Chaintracks {
     /// Set the number of live ingestors.
     pub async fn set_live_ingestor_count(&self, count: usize) {
         *self.live_ingestor_count.write().await = count;
+    }
+
+    /// Build a `ChaintracksStorageIngest` adapter backed by this instance's storage.
+    fn storage_adapter(&self) -> Arc<dyn ChaintracksStorageIngest> {
+        Arc::new(StorageIngestAdapter {
+            storage: Arc::clone(&self.storage),
+            chain: self.options.chain.clone(),
+            live_height_threshold: self.options.live_height_threshold,
+            reorg_height_threshold: self.options.reorg_height_threshold,
+        })
     }
 
     /// Initialize storage and mark the instance as available.
@@ -104,13 +296,261 @@ impl Chaintracks {
         *self.listening.write().await = value;
     }
 
+    /// Shared core ingestion pipeline for a single `BaseBlockHeader`.
+    ///
+    /// - Validates Proof-of-Work when `options.validate_pow` is enabled.
+    /// - Resolves the parent across live + bulk storage; if missing, recursively
+    ///   backfills up to `options.add_live_recursion_limit` ancestors via live ingestors.
+    /// - Rejects unanchored orphans instead of inserting them at `height = 0`.
+    /// - Inserts into storage, triggers auto-migration to bulk when the live window
+    ///   exceeds `live_height_threshold + bulk_migration_chunk_size`.
+    /// - Fires `header_subscribers` ONLY after canonical insertion with the real height,
+    ///   and fires `reorg_subscribers` on reorganizations.
+    async fn ingest_base_header_inner(
+        options: &ChaintracksOptions,
+        storage: &Arc<RwLock<Box<dyn ChaintracksStorage>>>,
+        live_ingestors: &Arc<RwLock<Vec<Arc<dyn LiveIngestor>>>>,
+        header_subscribers: &Arc<RwLock<Vec<(String, HeaderCallback)>>>,
+        reorg_subscribers: &Arc<RwLock<Vec<(String, ReorgCallback)>>>,
+        base_header: BaseBlockHeader,
+    ) -> WalletResult<()> {
+        if options.validate_pow && !validate_header_pow(&base_header) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "header".to_string(),
+                must_be: "a block header satisfying Proof-of-Work".to_string(),
+            });
+        }
+
+        let block_hash = compute_block_hash(&base_header.to_bytes());
+
+        // Resolve parent height & optional live header_id (with recursive backfill if needed).
+        let (height, previous_header_id) =
+            if base_header.previous_hash == ZERO_HASH || base_header.previous_hash.is_empty() {
+                (0u32, None)
+            } else {
+                // First check live storage, then bulk storage.
+                let found_parent = {
+                    let stor = storage.read().await;
+                    if let Some(live_parent) = stor
+                        .find_live_header_for_block_hash(&base_header.previous_hash)
+                        .await?
+                    {
+                        Some((live_parent.height + 1, live_parent.header_id))
+                    } else if let Some(bulk_parent) = stor
+                        .find_header_for_block_hash(&base_header.previous_hash)
+                        .await?
+                    {
+                        Some((bulk_parent.height + 1, None))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(resolved) = found_parent {
+                    resolved
+                } else {
+                    // Attempt recursive missing-parent backfill via registered live ingestors
+                    // bounded by `options.add_live_recursion_limit`.
+                    let mut chain_to_insert: Vec<BlockHeader> = Vec::new();
+                    let mut needed_hash = base_header.previous_hash.clone();
+                    let mut anchor_height: Option<u32> = None;
+
+                    let ingestors = live_ingestors.read().await.clone();
+                    for _depth in 0..options.add_live_recursion_limit {
+                        let mut fetched: Option<BlockHeader> = None;
+                        for ing in &ingestors {
+                            match ing.get_header_by_hash(&needed_hash).await {
+                                Ok(Some(hdr)) => {
+                                    fetched = Some(hdr);
+                                    break;
+                                }
+                                _ => continue,
+                            }
+                        }
+
+                        let hdr = match fetched {
+                            Some(h) => h,
+                            None => break,
+                        };
+
+                        if options.validate_pow && !validate_block_header_pow(&hdr) {
+                            tracing::warn!(
+                                "Backfilled ancestor {} failed Proof-of-Work validation; aborting backfill",
+                                hdr.hash
+                            );
+                            chain_to_insert.clear();
+                            break;
+                        }
+
+                        let parent_hash = hdr.previous_hash.clone();
+                        chain_to_insert.push(hdr);
+
+                        if parent_hash == ZERO_HASH || parent_hash.is_empty() {
+                            anchor_height = Some(0);
+                            break;
+                        }
+
+                        let stor = storage.read().await;
+                        if let Some(existing_parent) =
+                            stor.find_header_for_block_hash(&parent_hash).await?
+                        {
+                            anchor_height = Some(existing_parent.height + 1);
+                            break;
+                        }
+                        needed_hash = parent_hash;
+                    }
+
+                    if let Some(mut cur_height) = anchor_height {
+                        // Insert ancestors oldest-first
+                        chain_to_insert.reverse();
+                        let stor = storage.read().await;
+                        for anc in chain_to_insert {
+                            let prev_id = stor
+                                .find_live_header_for_block_hash(&anc.previous_hash)
+                                .await?
+                                .and_then(|p| p.header_id);
+                            let live_anc = LiveBlockHeader {
+                                version: anc.version,
+                                previous_hash: anc.previous_hash.clone(),
+                                merkle_root: anc.merkle_root.clone(),
+                                time: anc.time,
+                                bits: anc.bits,
+                                nonce: anc.nonce,
+                                height: cur_height,
+                                hash: anc.hash.clone(),
+                                chain_work: String::new(),
+                                is_chain_tip: false,
+                                is_active: false,
+                                header_id: None,
+                                previous_header_id: prev_id,
+                            };
+                            stor.insert_header(live_anc).await?;
+                            cur_height += 1;
+                        }
+                        // Now look up the direct parent again
+                        if let Some(parent) = stor
+                            .find_live_header_for_block_hash(&base_header.previous_hash)
+                            .await?
+                        {
+                            (parent.height + 1, parent.header_id)
+                        } else {
+                            tracing::warn!(
+                                "Parent header {} still unavailable after backfill for {}; skipping orphan",
+                                &base_header.previous_hash[..16.min(base_header.previous_hash.len())],
+                                &block_hash[..16.min(block_hash.len())]
+                            );
+                            return Ok(());
+                        }
+                    } else {
+                        tracing::warn!(
+                            "Parent header {} not found for header {}; skipping orphan instead of inserting at height 0",
+                            &base_header.previous_hash[..16.min(base_header.previous_hash.len())],
+                            &block_hash[..16.min(block_hash.len())]
+                        );
+                        return Ok(());
+                    }
+                }
+            };
+
+        let live_header = LiveBlockHeader {
+            version: base_header.version,
+            previous_hash: base_header.previous_hash.clone(),
+            merkle_root: base_header.merkle_root.clone(),
+            time: base_header.time,
+            bits: base_header.bits,
+            nonce: base_header.nonce,
+            height,
+            hash: block_hash.clone(),
+            // Left empty: storage computes cumulative chain work from the parent.
+            chain_work: String::new(),
+            is_chain_tip: false,
+            is_active: false,
+            header_id: None,
+            previous_header_id,
+        };
+
+        let result = {
+            let stor = storage.read().await;
+            stor.insert_header(live_header).await?
+        };
+
+        if result.dupe {
+            tracing::debug!(
+                "Skipping duplicate header {}",
+                &block_hash[..block_hash.len().min(16)]
+            );
+            return Ok(());
+        }
+
+        if result.added {
+            let canonical = base_header.to_block_header_at_height(height);
+            tracing::debug!(
+                "Inserted header at height {} hash={}",
+                height,
+                &canonical.hash[..canonical.hash.len().min(16)]
+            );
+
+            // Notify header subscribers ONLY AFTER canonical insertion with the real height.
+            {
+                let callbacks = header_subscribers.read().await;
+                for (_id, cb) in callbacks.iter() {
+                    cb(canonical.clone());
+                }
+            }
+
+            // Fire reorg callbacks if a reorg was detected
+            if result.reorg_depth > 0 {
+                let old_tip_header: BlockHeader = result
+                    .prior_tip
+                    .clone()
+                    .unwrap_or_else(|| canonical.clone());
+
+                let event = ReorgEvent {
+                    depth: result.reorg_depth,
+                    old_tip: old_tip_header,
+                    new_tip: canonical,
+                    deactivated_headers: result.deactivated_headers.clone(),
+                };
+
+                tracing::info!(
+                    "Reorg detected: depth={}, firing {} callbacks",
+                    result.reorg_depth,
+                    reorg_subscribers.read().await.len()
+                );
+
+                let callbacks = reorg_subscribers.read().await;
+                for (_id, cb) in callbacks.iter() {
+                    cb(event.clone());
+                }
+            }
+
+            // Auto-trigger live-to-bulk migration when live window exceeds threshold + chunk size.
+            if options.bulk_migration_chunk_size > 0 {
+                let stor = storage.read().await;
+                if let Some(live_range) = stor.find_live_height_range().await? {
+                    let span = live_range.high.saturating_sub(live_range.low);
+                    let trigger_span = options
+                        .live_height_threshold
+                        .saturating_add(options.bulk_migration_chunk_size);
+                    if span >= trigger_span {
+                        let _ = stor
+                            .migrate_live_to_bulk(options.bulk_migration_chunk_size)
+                            .await;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Process all pending base headers from the queue.
     ///
-    /// Drains the `base_headers` queue, computes the hash and determines
-    /// the height for each header, validates parent linkage, inserts valid
-    /// headers into storage, and fires reorg callbacks when necessary.
+    /// Drains the `base_headers` queue, validates Proof-of-Work, resolves parent
+    /// linkage (backfilling missing parents via live ingestors if needed), inserts
+    /// valid headers into storage, and fires header/reorg callbacks only after
+    /// canonical insertion.
     pub async fn process_pending_headers(&self) -> WalletResult<()> {
-        // Drain the queue
         let pending: Vec<BaseBlockHeader> = {
             let mut queue = self.base_headers.write().await;
             std::mem::take(&mut *queue)
@@ -122,96 +562,16 @@ impl Chaintracks {
 
         tracing::debug!("Processing {} pending headers", pending.len());
 
-        let storage = self.storage.read().await;
-
         for base_header in pending {
-            // Compute the hash and build a BlockHeader (height 0 placeholder)
-            let block_header = base_header.to_block_header_at_height(0);
-
-            // Determine the height by looking up the parent
-            let genesis_hash = "0".repeat(64);
-            let (height, previous_header_id) = if base_header.previous_hash == genesis_hash
-                || base_header.previous_hash.is_empty()
-            {
-                // Genesis block
-                (0u32, None)
-            } else {
-                // Look up parent in storage
-                match storage
-                    .find_live_header_for_block_hash(&base_header.previous_hash)
-                    .await?
-                {
-                    Some(parent) => (parent.height + 1, parent.header_id),
-                    None => {
-                        tracing::warn!(
-                            "Parent header {} not found for header {}, inserting anyway",
-                            &base_header.previous_hash[..16.min(base_header.previous_hash.len())],
-                            &block_header.hash[..16.min(block_header.hash.len())]
-                        );
-                        // Insert with height 0 and let storage figure it out
-                        (0u32, None)
-                    }
-                }
-            };
-
-            // Build a LiveBlockHeader for insertion
-            let live_header = LiveBlockHeader {
-                version: base_header.version,
-                previous_hash: base_header.previous_hash.clone(),
-                merkle_root: base_header.merkle_root.clone(),
-                time: base_header.time,
-                bits: base_header.bits,
-                nonce: base_header.nonce,
-                height,
-                hash: block_header.hash.clone(),
-                // Left empty: storage computes cumulative chain work from the parent.
-                chain_work: String::new(),
-                is_chain_tip: false,
-                is_active: false,
-                header_id: None,
-                previous_header_id,
-            };
-
-            // Insert into storage
-            let result = storage.insert_header(live_header).await?;
-
-            if result.dupe {
-                tracing::debug!("Skipping duplicate header {}", &block_header.hash[..16]);
-                continue;
-            }
-
-            if result.added {
-                tracing::debug!(
-                    "Inserted header at height {} hash={}",
-                    height,
-                    &block_header.hash[..16]
-                );
-            }
-
-            // Fire reorg callbacks if a reorg was detected
-            if result.reorg_depth > 0 {
-                let old_tip_header: BlockHeader = result
-                    .prior_tip
-                    .clone()
-                    .unwrap_or_else(|| block_header.clone());
-
-                let new_tip_header = base_header.to_block_header_at_height(height);
-
-                let event = ReorgEvent {
-                    depth: result.reorg_depth,
-                    old_tip: old_tip_header,
-                    new_tip: new_tip_header,
-                    deactivated_headers: result.deactivated_headers.clone(),
-                };
-
-                tracing::info!(
-                    "Reorg detected: depth={}, firing {} callbacks",
-                    result.reorg_depth,
-                    self.reorg_subscribers.read().await.len()
-                );
-
-                self.notify_reorg_subscribers(&event).await;
-            }
+            Self::ingest_base_header_inner(
+                &self.options,
+                &self.storage,
+                &self.live_ingestors,
+                &self.header_subscribers,
+                &self.reorg_subscribers,
+                base_header,
+            )
+            .await?;
         }
 
         Ok(())
@@ -234,21 +594,92 @@ impl Chaintracks {
             self.validate_ingestor_config().await?;
         }
 
+        // Attach storage to all registered bulk and live ingestors
+        let adapter = self.storage_adapter();
+        let bulk_list = self.bulk_ingestors.read().await.clone();
+        for bulk in &bulk_list {
+            bulk.set_storage(Arc::clone(&adapter)).await?;
+        }
+        let live_list = self.live_ingestors.read().await.clone();
+        for live in &live_list {
+            live.set_storage(Arc::clone(&adapter)).await?;
+        }
+
         // Mark as listening
         self.set_listening(true).await;
 
-        // Clone the Arcs needed by the background task
+        let options = self.options.clone();
         let is_syncing = Arc::clone(&self.is_syncing);
         let synchronized = Arc::clone(&self.synchronized);
         let base_headers = Arc::clone(&self.base_headers);
+        let live_headers_cache = Arc::clone(&self.live_headers);
         let storage = Arc::clone(&self.storage);
+        let bulk_ingestors = Arc::clone(&self.bulk_ingestors);
+        let live_ingestors = Arc::clone(&self.live_ingestors);
+        let header_subscribers = Arc::clone(&self.header_subscribers);
         let reorg_subscribers = Arc::clone(&self.reorg_subscribers);
 
         let handle = tokio::spawn(async move {
-            let mut first_pass_done = false;
+            let mut bulk_synced = false;
+            let mut live_started = false;
 
             while is_syncing.load(Ordering::SeqCst) {
-                // Drain the queue
+                // 1. Run registered bulk ingestors until synchronized
+                if !bulk_synced {
+                    let bulks = bulk_ingestors.read().await.clone();
+                    let mut all_bulk_ok = true;
+                    for bulk in &bulks {
+                        match bulk.synchronize().await {
+                            Ok(sync_res) => {
+                                if !sync_res.live_headers.is_empty() {
+                                    let mut lh = live_headers_cache.write().await;
+                                    lh.extend(sync_res.live_headers);
+                                }
+                                if !sync_res.done {
+                                    all_bulk_ok = false;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("Background sync: bulk ingestor failed: {}", e);
+                                all_bulk_ok = false;
+                            }
+                        }
+                    }
+
+                    // Start live ingestors once bulk sync completes (or when no bulk ingestors exist)
+                    if all_bulk_ok && !live_started {
+                        let lives = live_ingestors.read().await.clone();
+                        let mut initial_live = live_headers_cache.write().await;
+                        for live in &lives {
+                            if let Err(e) = live.start_listening(&mut initial_live).await {
+                                tracing::warn!("Background sync: live ingestor failed to start: {}", e);
+                            }
+                        }
+                        live_started = true;
+                    }
+
+                    // Only mark synchronized when:
+                    // - all registered bulk ingestors succeeded, AND
+                    // - either we have headers in storage OR no ingestors are required & none configured.
+                    let has_tip = storage
+                        .read()
+                        .await
+                        .find_chain_tip_header()
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    let has_ingestors = !bulks.is_empty() || !live_ingestors.read().await.is_empty();
+                    if all_bulk_ok && (has_tip || (!options.require_ingestors && !has_ingestors)) {
+                        bulk_synced = true;
+                        if has_tip {
+                            *synchronized.write().await = true;
+                            tracing::info!("Background sync: initial synchronization complete");
+                        }
+                    }
+                }
+
+                // 2. Drain queued base headers
                 let pending: Vec<BaseBlockHeader> = {
                     let mut queue = base_headers.write().await;
                     std::mem::take(&mut *queue)
@@ -259,88 +690,34 @@ impl Chaintracks {
                         "Background sync: processing {} pending headers",
                         pending.len()
                     );
-
-                    let stor = storage.read().await;
-
-                    for base_header in &pending {
-                        let block_header = base_header.to_block_header_at_height(0);
-
-                        let genesis_hash = "0".repeat(64);
-                        let (height, previous_header_id) = if base_header.previous_hash
-                            == genesis_hash
-                            || base_header.previous_hash.is_empty()
+                    for base_header in pending {
+                        if let Err(e) = Self::ingest_base_header_inner(
+                            &options,
+                            &storage,
+                            &live_ingestors,
+                            &header_subscribers,
+                            &reorg_subscribers,
+                            base_header,
+                        )
+                        .await
                         {
-                            (0u32, None)
-                        } else {
-                            match stor
-                                .find_live_header_for_block_hash(&base_header.previous_hash)
-                                .await
-                            {
-                                Ok(Some(parent)) => (parent.height + 1, parent.header_id),
-                                _ => (0u32, None),
-                            }
-                        };
+                            tracing::error!("Background sync: failed to ingest header: {}", e);
+                        }
+                    }
 
-                        let live_header = LiveBlockHeader {
-                            version: base_header.version,
-                            previous_hash: base_header.previous_hash.clone(),
-                            merkle_root: base_header.merkle_root.clone(),
-                            time: base_header.time,
-                            bits: base_header.bits,
-                            nonce: base_header.nonce,
-                            height,
-                            hash: block_header.hash.clone(),
-                            // Left empty: storage computes cumulative chain work from the parent.
-                            chain_work: String::new(),
-                            is_chain_tip: false,
-                            is_active: false,
-                            header_id: None,
-                            previous_header_id,
-                        };
-
-                        match stor.insert_header(live_header).await {
-                            Ok(result) => {
-                                if result.reorg_depth > 0 {
-                                    let old_tip_header: BlockHeader = result
-                                        .prior_tip
-                                        .clone()
-                                        .unwrap_or_else(|| block_header.clone());
-                                    let new_tip_header =
-                                        base_header.to_block_header_at_height(height);
-                                    let event = ReorgEvent {
-                                        depth: result.reorg_depth,
-                                        old_tip: old_tip_header,
-                                        new_tip: new_tip_header,
-                                        deactivated_headers: result.deactivated_headers.clone(),
-                                    };
-                                    let callbacks = reorg_subscribers.read().await;
-                                    for (_id, cb) in callbacks.iter() {
-                                        cb(event.clone());
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!("Background sync: failed to insert header: {}", e);
-                            }
+                    if !*synchronized.read().await {
+                        if let Ok(Some(_)) = storage.read().await.find_chain_tip_header().await {
+                            *synchronized.write().await = true;
                         }
                     }
                 }
 
-                // Mark synchronized after first successful processing pass
-                if !first_pass_done {
-                    first_pass_done = true;
-                    *synchronized.write().await = true;
-                    tracing::info!("Background sync: initial synchronization complete");
-                }
-
-                // Sleep before polling the queue again
                 tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
             }
 
             tracing::info!("Background sync task exiting");
         });
 
-        // Store the handle so stop_background_sync can abort it
         *self.sync_handle.write().await = Some(handle);
 
         Ok(())
@@ -355,11 +732,16 @@ impl Chaintracks {
         self.is_syncing.store(false, Ordering::SeqCst);
         self.set_listening(false).await;
 
+        // Stop registered live ingestors
+        let lives = self.live_ingestors.read().await.clone();
+        for live in &lives {
+            let _ = live.stop_listening().await;
+        }
+
         // Abort and clean up the background task
         let handle = self.sync_handle.write().await.take();
         if let Some(h) = handle {
             h.abort();
-            // Ignore JoinError from abort
             let _ = h.await;
         }
 
@@ -373,8 +755,10 @@ impl Chaintracks {
 
     /// Validate that required ingestors are configured.
     pub async fn validate_ingestor_config(&self) -> WalletResult<()> {
-        let bulk_count = *self.bulk_ingestor_count.read().await;
-        let live_count = *self.live_ingestor_count.read().await;
+        let bulk_count = (*self.bulk_ingestor_count.read().await)
+            .max(self.bulk_ingestors.read().await.len());
+        let live_count = (*self.live_ingestor_count.read().await)
+            .max(self.live_ingestors.read().await.len());
 
         if bulk_count == 0 {
             tracing::warn!("No bulk ingestors configured - bulk sync will not be available");
@@ -385,22 +769,6 @@ impl Chaintracks {
             );
         }
         Ok(())
-    }
-
-    /// Fire header callbacks for all subscribers.
-    async fn notify_header_subscribers(&self, header: &BlockHeader) {
-        let callbacks = self.header_subscribers.read().await;
-        for (_id, callback) in callbacks.iter() {
-            callback(header.clone());
-        }
-    }
-
-    /// Fire reorg callbacks for all subscribers.
-    async fn notify_reorg_subscribers(&self, event: &ReorgEvent) {
-        let callbacks = self.reorg_subscribers.read().await;
-        for (_id, callback) in callbacks.iter() {
-            callback(event.clone());
-        }
     }
 
     /// Check if the instance is in readonly mode.
@@ -424,12 +792,15 @@ impl ChaintracksClient for Chaintracks {
         let storage = self.storage.read().await;
         let tip = storage.find_chain_tip_header().await?;
         let live_range = storage.find_live_height_range().await?;
+        let bulk_n = (*self.bulk_ingestor_count.read().await)
+            .max(self.bulk_ingestors.read().await.len());
+        let live_n = (*self.live_ingestor_count.read().await)
+            .max(self.live_ingestors.read().await.len());
 
         Ok(ChaintracksInfo {
             chain: Some(self.options.chain.clone()),
             storage_type: storage.storage_type().to_string(),
-            ingestor_count: (*self.bulk_ingestor_count.read().await
-                + *self.live_ingestor_count.read().await) as u32,
+            ingestor_count: (bulk_n + live_n) as u32,
             tip_height: tip.as_ref().map(|h| h.height),
             live_range,
             is_listening: *self.listening.read().await,
@@ -470,10 +841,7 @@ impl ChaintracksClient for Chaintracks {
 
     async fn find_header_for_block_hash(&self, hash: &str) -> WalletResult<Option<BlockHeader>> {
         let storage = self.storage.read().await;
-        storage
-            .find_live_header_for_block_hash(hash)
-            .await
-            .map(|opt| opt.map(|h| h.into()))
+        storage.find_header_for_block_hash(hash).await
     }
 
     async fn find_chain_tip_header(&self) -> WalletResult<Option<BlockHeader>> {
@@ -503,18 +871,16 @@ impl ChaintracksClient for Chaintracks {
 
     async fn add_header(&self, header: BaseBlockHeader) -> WalletResult<()> {
         self.check_readonly()?;
-        let block_header: BlockHeader = header.to_block_header_at_height(0);
+        if self.options.validate_pow && !validate_header_pow(&header) {
+            return Err(WalletError::InvalidParameter {
+                parameter: "header".to_string(),
+                must_be: "a block header satisfying Proof-of-Work".to_string(),
+            });
+        }
         let mut queue = self.base_headers.write().await;
         queue.push(header);
-
-        // Notify subscribers that a header was queued for processing
-        tracing::debug!(
-            "Header with hash {} queued, notifying subscribers",
-            block_header.hash
-        );
-        drop(queue); // Release the write lock before notifying
-        self.notify_header_subscribers(&block_header).await;
-
+        // Subscribers are notified ONLY AFTER canonical insertion in `process_pending_headers`
+        // / `start_background_sync`, with the resolved canonical height.
         Ok(())
     }
 
@@ -525,7 +891,6 @@ impl ChaintracksClient for Chaintracks {
     }
 
     async fn listening(&self) -> WalletResult<()> {
-        // Wait until listening is true
         loop {
             if *self.listening.read().await {
                 return Ok(());
@@ -571,13 +936,20 @@ impl ChaintracksManagement for Chaintracks {
         self.check_readonly()?;
         *self.listening.write().await = false;
         *self.available.write().await = false;
+        *self.synchronized.write().await = false;
 
-        // Stop background sync if running
+        // Stop background sync and shutdown registered ingestors
         self.is_syncing.store(false, Ordering::SeqCst);
         let handle = self.sync_handle.write().await.take();
         if let Some(h) = handle {
             h.abort();
             let _ = h.await;
+        }
+        for live in self.live_ingestors.read().await.iter() {
+            let _ = live.shutdown().await;
+        }
+        for bulk in self.bulk_ingestors.read().await.iter() {
+            let _ = bulk.shutdown().await;
         }
 
         let storage = self.storage.read().await;
@@ -587,33 +959,59 @@ impl ChaintracksManagement for Chaintracks {
     }
 
     async fn validate(&self) -> WalletResult<bool> {
-        // Validate that the hash chain is consistent
+        // Validate hash linkage, block-hash integrity, PoW (when enabled), and
+        // height continuity across BOTH bulk and live ranges.
         let storage = self.storage.read().await;
+        let bulk_ranges = storage.get_available_height_ranges().await?;
         let live_range = storage.find_live_height_range().await?;
 
-        if live_range.is_none() {
-            // No headers to validate
-            return Ok(true);
+        let mut min_height: Option<u32> = None;
+        let mut max_height: Option<u32> = None;
+        for r in &bulk_ranges {
+            min_height = Some(min_height.map_or(r.low, |m| m.min(r.low)));
+            max_height = Some(max_height.map_or(r.high, |m| m.max(r.high)));
+        }
+        if let Some(ref r) = live_range {
+            min_height = Some(min_height.map_or(r.low, |m| m.min(r.low)));
+            max_height = Some(max_height.map_or(r.high, |m| m.max(r.high)));
         }
 
-        let range = live_range.unwrap();
-        let mut prev_hash: Option<String> = None;
+        let (low, high) = match (min_height, max_height) {
+            (Some(l), Some(h)) => (l, h),
+            _ => return Ok(true),
+        };
 
-        for height in range.low..=range.high {
-            if let Some(header) = storage.find_header_for_height(height).await? {
-                if let Some(expected_prev) = &prev_hash {
-                    if header.previous_hash != *expected_prev {
-                        tracing::warn!(
-                            height = height,
-                            expected = %expected_prev,
-                            actual = %header.previous_hash,
-                            "Chain validation failed: previous hash mismatch"
-                        );
-                        return Ok(false);
-                    }
+        let mut prev_hash: Option<String> = None;
+        for height in low..=high {
+            let header = match storage.find_header_for_height(height).await? {
+                Some(h) => h,
+                None => {
+                    tracing::warn!(height = height, "Chain validation failed: missing height gap");
+                    return Ok(false);
                 }
-                prev_hash = Some(header.hash.clone());
+            };
+
+            if self.options.validate_pow && !validate_block_header_pow(&header) {
+                tracing::warn!(
+                    height = height,
+                    hash = %header.hash,
+                    "Chain validation failed: invalid PoW or block hash mismatch"
+                );
+                return Ok(false);
             }
+
+            if let Some(expected_prev) = &prev_hash {
+                if header.previous_hash != *expected_prev {
+                    tracing::warn!(
+                        height = height,
+                        expected = %expected_prev,
+                        actual = %header.previous_hash,
+                        "Chain validation failed: previous hash mismatch"
+                    );
+                    return Ok(false);
+                }
+            }
+            prev_hash = Some(header.hash.clone());
         }
 
         Ok(true)
@@ -881,23 +1279,31 @@ mod tests {
         let count_clone = call_count.clone();
 
         let _sub_id = ct
-            .subscribe_headers(Box::new(move |_header| {
+            .subscribe_headers(Box::new(move |header| {
+                assert_eq!(header.height, 0);
+                assert_eq!(
+                    header.hash,
+                    "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+                );
                 count_clone.fetch_add(1, Ordering::SeqCst);
             }))
             .await
             .unwrap();
 
-        // Add a header - should trigger the subscriber callback
+        // Add a valid PoW genesis header — subscriber should fire only after canonical ingestion
         let header = BaseBlockHeader {
             version: 1,
             previous_hash: "0".repeat(64),
-            merkle_root: "b".repeat(64),
-            time: 1234567890,
+            merkle_root: "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+                .to_string(),
+            time: 1231006505,
             bits: 0x1d00ffff,
-            nonce: 99,
+            nonce: 2083236893,
         };
         ct.add_header(header).await.unwrap();
+        assert_eq!(call_count.load(Ordering::SeqCst), 0);
 
+        ct.process_pending_headers().await.unwrap();
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
     }
 

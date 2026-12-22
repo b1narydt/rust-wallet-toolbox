@@ -65,6 +65,8 @@ pub struct ChaintracksOptions {
     pub require_ingestors: bool,
     /// If true, storage mutations are disallowed.
     pub readonly: bool,
+    /// If true (default), verify Bitcoin Proof-of-Work (`hash <= target(bits)`) on ingested headers.
+    pub validate_pow: bool,
 }
 
 impl ChaintracksOptions {
@@ -79,6 +81,7 @@ impl ChaintracksOptions {
             bulk_migration_chunk_size: 500,
             require_ingestors: false,
             readonly: false,
+            validate_pow: true,
         }
     }
 
@@ -93,6 +96,7 @@ impl ChaintracksOptions {
             bulk_migration_chunk_size: 500,
             require_ingestors: false,
             readonly: false,
+            validate_pow: true,
         }
     }
 }
@@ -133,6 +137,14 @@ pub trait ChaintracksStorageQuery: Send + Sync {
         &self,
         hash: &str,
     ) -> WalletResult<Option<LiveBlockHeader>>;
+
+    /// Returns the block header matching the given block hash across both live and bulk storage.
+    async fn find_header_for_block_hash(&self, hash: &str) -> WalletResult<Option<BlockHeader>> {
+        Ok(self
+            .find_live_header_for_block_hash(hash)
+            .await?
+            .map(BlockHeader::from))
+    }
 
     /// Returns the live block header matching the given merkle root, if available.
     async fn find_live_header_for_merkle_root(
