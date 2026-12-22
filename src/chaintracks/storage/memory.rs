@@ -6,14 +6,104 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use async_trait::async_trait;
 
 use crate::chaintracks::{
-    add_work, calculate_work, is_more_work, BaseBlockHeader, BlockHeader, ChaintracksStorage,
-    ChaintracksStorageIngest, ChaintracksStorageQuery, HeightRange, InsertHeaderResult,
-    LiveBlockHeader,
+    add_work, calculate_work, compute_block_hash, is_more_work, BaseBlockHeader, BlockHeader,
+    ChaintracksStorage, ChaintracksStorageIngest, ChaintracksStorageQuery, HeightRange,
+    InsertHeaderResult, LiveBlockHeader,
 };
 use crate::error::{WalletError, WalletResult};
 use crate::types::Chain;
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn is_lowercase_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Compact representation of an archived bulk header.
+///
+/// Canonical 80-byte Bitcoin block headers (with valid 64-char lowercase hex
+/// hashes whose double-SHA256 matches `hash`) are stored inline as `[u8; 80]`
+/// with zero heap allocations (~80 B vs ~320 B for `BlockHeader` with three
+/// heap `String`s). Non-canonical synthetic test headers fall back to `Full`.
+enum PackedBulkHeader {
+    Raw80([u8; 80]),
+    Full(Box<BlockHeader>),
+}
+
+impl PackedBulkHeader {
+    fn from_block_header(header: BlockHeader) -> Self {
+        if is_lowercase_hex64(&header.previous_hash)
+            && is_lowercase_hex64(&header.merkle_root)
+            && is_lowercase_hex64(&header.hash)
+        {
+            let base = BaseBlockHeader {
+                version: header.version,
+                previous_hash: header.previous_hash.clone(),
+                merkle_root: header.merkle_root.clone(),
+                time: header.time,
+                bits: header.bits,
+                nonce: header.nonce,
+            };
+            let raw = base.to_bytes();
+            if compute_block_hash(&raw) == header.hash {
+                return Self::Raw80(raw);
+            }
+        }
+        Self::Full(Box::new(header))
+    }
+
+    fn to_block_header(&self, height: u32) -> BlockHeader {
+        match self {
+            Self::Raw80(raw) => {
+                let base = BaseBlockHeader::from_bytes(raw);
+                BlockHeader {
+                    version: base.version,
+                    previous_hash: base.previous_hash,
+                    merkle_root: base.merkle_root,
+                    time: base.time,
+                    bits: base.bits,
+                    nonce: base.nonce,
+                    height,
+                    hash: compute_block_hash(raw),
+                }
+            }
+            Self::Full(h) => (**h).clone(),
+        }
+    }
+
+    fn to_raw_80(&self) -> [u8; 80] {
+        match self {
+            Self::Raw80(raw) => *raw,
+            Self::Full(h) => BaseBlockHeader {
+                version: h.version,
+                previous_hash: h.previous_hash.clone(),
+                merkle_root: h.merkle_root.clone(),
+                time: h.time,
+                bits: h.bits,
+                nonce: h.nonce,
+            }
+            .to_bytes(),
+        }
+    }
+
+    fn matches_hash(&self, hash: &str, target_internal_digest: Option<&[u8; 32]>) -> bool {
+        match self {
+            Self::Raw80(raw) => {
+                if let Some(target) = target_internal_digest {
+                    use sha2::{Digest, Sha256};
+                    let first = Sha256::digest(raw);
+                    let second = Sha256::digest(first);
+                    second.as_slice() == target.as_slice()
+                } else {
+                    false
+                }
+            }
+            Self::Full(h) => h.hash == hash,
+        }
+    }
+}
 
 /// Collapse an ascending-sorted sequence of heights into inclusive contiguous
 /// ranges. `heights` MUST be sorted ascending and de-duplicated (a `BTreeMap`
@@ -41,7 +131,7 @@ struct Inner {
     /// migrated here out of the live window by `migrate_live_to_bulk` so old
     /// heights stay reachable while live storage stays bounded. Mirrors the TS
     /// `BulkFileDataManager`, minus the CDN file layout (a local-only store).
-    bulk: BTreeMap<u32, BlockHeader>,
+    bulk: BTreeMap<u32, PackedBulkHeader>,
 }
 
 /// In-memory storage backend implementing the full `ChaintracksStorage` trait.
@@ -364,7 +454,7 @@ impl ChaintracksStorageQuery for MemoryStorage {
         // validate. Matches TS `findHeaderForHeightOrUndefined`.
         match inner.height_to_id.get(&height) {
             Some(&id) => Ok(inner.headers.get(&id).cloned().map(BlockHeader::from)),
-            None => Ok(inner.bulk.get(&height).cloned()),
+            None => Ok(inner.bulk.get(&height).map(|p| p.to_block_header(height))),
         }
     }
 
@@ -386,7 +476,25 @@ impl ChaintracksStorageQuery for MemoryStorage {
                 return Ok(Some(BlockHeader::from(live.clone())));
             }
         }
-        Ok(inner.bulk.values().find(|h| h.hash == hash).cloned())
+        let target_internal_digest: Option<[u8; 32]> = if hash.len() == 64 {
+            hex::decode(hash).ok().and_then(|mut bytes| {
+                if bytes.len() == 32 {
+                    bytes.reverse();
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    Some(arr)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        Ok(inner
+            .bulk
+            .iter()
+            .find(|(_, p)| p.matches_hash(hash, target_internal_digest.as_ref()))
+            .map(|(&height, p)| p.to_block_header(height)))
     }
 
     async fn find_live_header_for_merkle_root(
@@ -407,27 +515,23 @@ impl ChaintracksStorageQuery for MemoryStorage {
         for h in height..height + count {
             // Live (active) window first, then archived bulk storage, so ranges
             // spanning the live/bulk boundary serialize contiguously.
-            let base = if let Some(&id) = inner.height_to_id.get(&h) {
-                inner.headers.get(&id).map(|header| BaseBlockHeader {
-                    version: header.version,
-                    previous_hash: header.previous_hash.clone(),
-                    merkle_root: header.merkle_root.clone(),
-                    time: header.time,
-                    bits: header.bits,
-                    nonce: header.nonce,
+            let raw = if let Some(&id) = inner.height_to_id.get(&h) {
+                inner.headers.get(&id).map(|header| {
+                    BaseBlockHeader {
+                        version: header.version,
+                        previous_hash: header.previous_hash.clone(),
+                        merkle_root: header.merkle_root.clone(),
+                        time: header.time,
+                        bits: header.bits,
+                        nonce: header.nonce,
+                    }
+                    .to_bytes()
                 })
             } else {
-                inner.bulk.get(&h).map(|header| BaseBlockHeader {
-                    version: header.version,
-                    previous_hash: header.previous_hash.clone(),
-                    merkle_root: header.merkle_root.clone(),
-                    time: header.time,
-                    bits: header.bits,
-                    nonce: header.nonce,
-                })
+                inner.bulk.get(&h).map(PackedBulkHeader::to_raw_80)
             };
-            if let Some(base) = base {
-                result.extend_from_slice(&base.to_bytes());
+            if let Some(raw) = raw {
+                result.extend_from_slice(&raw);
             }
         }
 
@@ -659,6 +763,21 @@ impl ChaintracksStorageIngest for MemoryStorage {
         Ok(result)
     }
 
+    async fn insert_bulk_headers_batch(&self, headers: &[BlockHeader]) -> WalletResult<u32> {
+        if headers.is_empty() {
+            return Ok(0);
+        }
+        let mut inner = self.write_inner()?;
+        let mut inserted = 0u32;
+        for h in headers {
+            if let std::collections::btree_map::Entry::Vacant(e) = inner.bulk.entry(h.height) {
+                e.insert(PackedBulkHeader::from_block_header(h.clone()));
+                inserted += 1;
+            }
+        }
+        Ok(inserted)
+    }
+
     async fn prune_live_block_headers(&self, active_tip_height: u32) -> WalletResult<u32> {
         let threshold = active_tip_height.saturating_sub(self.live_height_threshold);
         let mut inner = self.write_inner()?;
@@ -686,6 +805,11 @@ impl ChaintracksStorageIngest for MemoryStorage {
                 }
             }
         }
+
+        crate::utility::maybe_shrink_map(&mut inner.headers);
+        crate::utility::maybe_shrink_map(&mut inner.hash_to_id);
+        crate::utility::maybe_shrink_map(&mut inner.height_to_id);
+        crate::utility::maybe_shrink_map(&mut inner.merkle_to_id);
 
         Ok(count)
     }
@@ -718,7 +842,9 @@ impl ChaintracksStorageIngest for MemoryStorage {
         // Archive the confirmed headers into bulk storage keyed by height.
         for h in &candidates {
             let bh = BlockHeader::from(h.clone());
-            inner.bulk.insert(bh.height, bh);
+            inner
+                .bulk
+                .insert(bh.height, PackedBulkHeader::from_block_header(bh));
         }
         let migrated = candidates.len() as u32;
 
@@ -744,6 +870,11 @@ impl ChaintracksStorageIngest for MemoryStorage {
                 }
             }
         }
+
+        crate::utility::maybe_shrink_map(&mut inner.headers);
+        crate::utility::maybe_shrink_map(&mut inner.hash_to_id);
+        crate::utility::maybe_shrink_map(&mut inner.height_to_id);
+        crate::utility::maybe_shrink_map(&mut inner.merkle_to_id);
 
         Ok(migrated)
     }
@@ -780,6 +911,11 @@ impl ChaintracksStorageIngest for MemoryStorage {
             }
         }
 
+        crate::utility::maybe_shrink_map(&mut inner.headers);
+        crate::utility::maybe_shrink_map(&mut inner.hash_to_id);
+        crate::utility::maybe_shrink_map(&mut inner.height_to_id);
+        crate::utility::maybe_shrink_map(&mut inner.merkle_to_id);
+
         Ok(count)
     }
 
@@ -794,9 +930,13 @@ impl ChaintracksStorageIngest for MemoryStorage {
     async fn drop_all_data(&self) -> WalletResult<()> {
         let mut inner = self.write_inner()?;
         inner.headers.clear();
+        inner.headers.shrink_to(0);
         inner.hash_to_id.clear();
+        inner.hash_to_id.shrink_to(0);
         inner.height_to_id.clear();
+        inner.height_to_id.shrink_to(0);
         inner.merkle_to_id.clear();
+        inner.merkle_to_id.shrink_to(0);
         inner.bulk.clear();
         inner.next_id = 1;
         inner.tip_id = None;

@@ -34,3 +34,37 @@ pub use tx_size::transaction_output_size;
 pub use tx_size::transaction_size;
 /// Byte size of a Bitcoin VarUint encoding.
 pub use tx_size::var_uint_size;
+
+/// Minimum retained capacity floor for hysteretic container compaction.
+const MIN_SHRINK_CAP: usize = 16;
+
+/// Hysteretically shrink a `HashMap` when capacity exceeds `4 * MIN_SHRINK_CAP`
+/// and length has fallen below 25% of capacity.
+#[inline]
+pub(crate) fn maybe_shrink_map<K, V, S>(map: &mut std::collections::HashMap<K, V, S>)
+where
+    K: Eq + std::hash::Hash,
+    S: std::hash::BuildHasher,
+{
+    if map.capacity() > MIN_SHRINK_CAP * 4 && map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to(map.len().max(MIN_SHRINK_CAP));
+    }
+}
+
+/// Hysteretically shrink a `Vec` when capacity exceeds `4 * MIN_SHRINK_CAP`
+/// and length has fallen below 25% of capacity.
+#[inline]
+pub(crate) fn maybe_shrink_vec<T>(vec: &mut Vec<T>) {
+    if vec.capacity() > MIN_SHRINK_CAP * 4 && vec.len().saturating_mul(4) < vec.capacity() {
+        vec.shrink_to(vec.len().max(MIN_SHRINK_CAP));
+    }
+}
+
+/// Hysteretically shrink a `VecDeque` when capacity exceeds `4 * MIN_SHRINK_CAP`
+/// and length has fallen below 25% of capacity.
+#[inline]
+pub(crate) fn maybe_shrink_deque<T>(deque: &mut std::collections::VecDeque<T>) {
+    if deque.capacity() > MIN_SHRINK_CAP * 4 && deque.len().saturating_mul(4) < deque.capacity() {
+        deque.shrink_to(deque.len().max(MIN_SHRINK_CAP));
+    }
+}

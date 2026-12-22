@@ -153,7 +153,9 @@ impl Drop for ActiveRequestHandle {
                 .active_requests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            active.remove(&self.key)
+            let removed = active.remove(&self.key);
+            crate::utility::maybe_shrink_map(&mut active);
+            removed
         };
         if let Some(req) = removed {
             {
@@ -215,6 +217,7 @@ impl PermissionCache {
             }
             // Expired -- clean up
             cache.remove(key);
+            crate::utility::maybe_shrink_map(&mut cache);
         }
         None
     }
@@ -230,6 +233,7 @@ impl PermissionCache {
         let mut cache = self.manifest_cache.lock().await;
         if cache.len() >= MAX_MANIFEST_CACHE_ENTRIES && !cache.contains_key(key) {
             cache.retain(|_, e| now < e.expires_at);
+            crate::utility::maybe_shrink_map(&mut cache);
             if cache.len() >= MAX_MANIFEST_CACHE_ENTRIES {
                 if let Some(oldest_key) = cache
                     .iter()
@@ -251,6 +255,7 @@ impl PermissionCache {
                 return true;
             }
             grants.remove(key);
+            crate::utility::maybe_shrink_map(&mut grants);
         }
         false
     }
@@ -262,6 +267,7 @@ impl PermissionCache {
         let mut grants = self.recent_grants.lock().await;
         if grants.len() >= MAX_RECENT_GRANTS_ENTRIES && !grants.contains_key(key) {
             grants.retain(|_, when| now.duration_since(*when) < RECENT_GRANT_WINDOW);
+            crate::utility::maybe_shrink_map(&mut grants);
             if grants.len() >= MAX_RECENT_GRANTS_ENTRIES {
                 if let Some(oldest_key) = grants
                     .iter()
@@ -278,21 +284,31 @@ impl PermissionCache {
     /// Invalidate all cached grants and recent grants for a specific originator
     /// using exact originator matching (no delimiter substring collisions).
     pub async fn invalidate_originator(&self, originator: &str) {
-        self.manifest_cache
-            .lock()
-            .await
-            .retain(|k, _| extract_key_originator(k).as_deref() != Some(originator));
-        self.recent_grants
-            .lock()
-            .await
-            .retain(|k, _| extract_key_originator(k).as_deref() != Some(originator));
+        {
+            let mut cache = self.manifest_cache.lock().await;
+            cache.retain(|k, _| extract_key_originator(k).as_deref() != Some(originator));
+            crate::utility::maybe_shrink_map(&mut cache);
+        }
+        {
+            let mut grants = self.recent_grants.lock().await;
+            grants.retain(|k, _| extract_key_originator(k).as_deref() != Some(originator));
+            crate::utility::maybe_shrink_map(&mut grants);
+        }
     }
 
     /// Invalidate all cached grants and recent grants without disrupting active
     /// in-flight requests.
     pub async fn invalidate_all_grants(&self) {
-        self.manifest_cache.lock().await.clear();
-        self.recent_grants.lock().await.clear();
+        {
+            let mut cache = self.manifest_cache.lock().await;
+            cache.clear();
+            cache.shrink_to(0);
+        }
+        {
+            let mut grants = self.recent_grants.lock().await;
+            grants.clear();
+            grants.shrink_to(0);
+        }
     }
 
     /// Attempt to deduplicate a permission request.
@@ -344,7 +360,9 @@ impl PermissionCache {
                 .active_requests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            active.remove(key)
+            let removed = active.remove(key);
+            crate::utility::maybe_shrink_map(&mut active);
+            removed
         };
         if let Some(req) = removed {
             *req.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -375,15 +393,25 @@ impl PermissionCache {
 
     /// Clear all caches and active requests.
     pub async fn clear(&self) {
-        self.manifest_cache.lock().await.clear();
-        self.recent_grants.lock().await.clear();
+        {
+            let mut cache = self.manifest_cache.lock().await;
+            cache.clear();
+            cache.shrink_to(0);
+        }
+        {
+            let mut grants = self.recent_grants.lock().await;
+            grants.clear();
+            grants.shrink_to(0);
+        }
         // Notify any waiters before clearing
         let drained: Vec<ActiveRequest> = {
             let mut active = self
                 .active_requests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            active.drain().map(|(_, req)| req).collect()
+            let drained = active.drain().map(|(_, req)| req).collect();
+            active.shrink_to(0);
+            drained
         };
         for req in drained {
             *req.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(

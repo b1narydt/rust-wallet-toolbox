@@ -15,10 +15,50 @@ pub mod types;
 /// UMP token struct and overlay lookup/creation.
 pub mod ump_token;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+
+/// Process-wide semaphore bounding concurrent Argon2id key derivations.
+///
+/// Each Argon2id invocation allocates ~64 MiB of working memory (OWASP
+/// interactive parameters). Capping concurrency to `(cpus / 2).clamp(2, 4)`
+/// prevents unbounded RAM spikes under burst authentication load.
+static ARGON2_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Maximum time an auth request waits for an Argon2id derivation slot.
+const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Return the process-wide semaphore limiting concurrent Argon2id derivations.
+pub(crate) fn argon2_semaphore() -> &'static Arc<Semaphore> {
+    ARGON2_SEMAPHORE.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|n| n.get() / 2)
+            .unwrap_or(2)
+            .clamp(2, 4);
+        Arc::new(Semaphore::new(permits))
+    })
+}
+
+/// Acquire an owned permit for a single Argon2id derivation with a bounded wait.
+///
+/// Callers must move the returned permit into the `spawn_blocking` closure so
+/// concurrency stays bounded even if the awaiting async task is cancelled.
+pub(crate) async fn acquire_argon2_permit() -> Result<OwnedSemaphorePermit, WalletError> {
+    tokio::time::timeout(
+        ARGON2_ACQUIRE_TIMEOUT,
+        Arc::clone(argon2_semaphore()).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        WalletError::Internal(
+            "Timed out waiting for Argon2id key derivation slot (server busy)".to_string(),
+        )
+    })?
+    .map_err(|_| WalletError::Internal("Argon2id semaphore unexpectedly closed".to_string()))
+}
 
 use bsv::primitives::big_number::BigNumber;
 use bsv::primitives::hash::sha256;
@@ -526,7 +566,12 @@ impl WalletAuthenticationManager {
                         )
                         .await);
                 }
+                let kdf_permit = match acquire_argon2_permit().await {
+                    Ok(permit) => permit,
+                    Err(e) => return Err(self.fail_auth(e.to_string()).await),
+                };
                 let derive_res = tokio::task::spawn_blocking(move || {
+                    let _permit = kdf_permit;
                     let password_key = zeroize::Zeroizing::new(cwi_logic::derive_password_key(
                         &tok.password_salt,
                         &password_owned,
@@ -563,7 +608,12 @@ impl WalletAuthenticationManager {
                 (tok, false, rk, rpk)
             }
             None => {
+                let kdf_permit = match acquire_argon2_permit().await {
+                    Ok(permit) => permit,
+                    Err(e) => return Err(self.fail_auth(e.to_string()).await),
+                };
                 let mint_res = tokio::task::spawn_blocking(move || {
+                    let _permit = kdf_permit;
                     let (minted, password_key) = ump_token::build_new_user_ump_token_with_key(
                         &pres_key_owned,
                         &password_owned,
@@ -1446,5 +1496,43 @@ mod tests {
             auth.authenticated,
             "Should be authenticated after setting inner"
         );
+    }
+
+    #[tokio::test]
+    async fn test_argon2_semaphore_bounds_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let max_permits = argon2_semaphore().available_permits();
+        assert!(
+            (2..=4).contains(&max_permits),
+            "expected 2..=4 Argon2 permits, got {max_permits}"
+        );
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..(max_permits * 3) {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = acquire_argon2_permit().await.expect("permit acquired");
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+
+        for h in handles {
+            h.await.expect("task succeeded");
+        }
+
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak <= max_permits,
+            "concurrent Argon2 derivations ({observed_peak}) exceeded semaphore cap ({max_permits})"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 }

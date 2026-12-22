@@ -242,11 +242,11 @@ pub fn sync_transfer_digest(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn visit_for_encode(
-    value: &SyncTransferValue,
+fn visit_for_encode<'a>(
+    value: &'a SyncTransferValue,
     path: &mut Vec<PathSegment>,
     fields: &mut Vec<BinaryField>,
-    parts: &mut Vec<Vec<u8>>,
+    parts: &mut Vec<&'a [u8]>,
 ) -> WalletResult<Value> {
     if path.len() > MAX_NESTING_DEPTH {
         return Err(WalletError::InvalidParameter {
@@ -264,7 +264,7 @@ fn visit_for_encode(
                 path: path.clone(),
                 length: bytes.len(),
             });
-            parts.push(bytes.clone());
+            parts.push(bytes.as_slice());
             Ok(Value::Null)
         }
         SyncTransferValue::Array(items) => {
@@ -312,7 +312,7 @@ fn visit_for_encode(
 pub fn encode_sync_transfer(value: &SyncTransferValue) -> WalletResult<Vec<u8>> {
     let mut path = Vec::new();
     let mut fields = Vec::new();
-    let mut parts = Vec::new();
+    let mut parts: Vec<&[u8]> = Vec::new();
     let metadata = visit_for_encode(value, &mut path, &mut fields, &mut parts)?;
     if fields.len() > MAX_BINARY_FIELDS {
         return Err(WalletError::InvalidParameter {
@@ -327,7 +327,7 @@ pub fn encode_sync_transfer(value: &SyncTransferValue) -> WalletResult<Vec<u8>> 
     })
     .map_err(|e| WalletError::Internal(format!("sync transfer header serialize: {e}")))?;
 
-    let parts_len: usize = parts.iter().map(Vec::len).sum();
+    let parts_len: usize = parts.iter().map(|p| p.len()).sum();
     let total_len = 4usize
         .checked_add(header_bytes.len())
         .and_then(|n| n.checked_add(parts_len))
@@ -345,8 +345,9 @@ pub fn encode_sync_transfer(value: &SyncTransferValue) -> WalletResult<Vec<u8>> 
     let mut frame = Vec::with_capacity(total_len);
     frame.extend_from_slice(&header_len_u32.to_be_bytes());
     frame.extend_from_slice(&header_bytes);
+    drop(header_bytes);
     for part in parts {
-        frame.extend_from_slice(&part);
+        frame.extend_from_slice(part);
     }
     Ok(frame)
 }
@@ -415,28 +416,28 @@ pub fn decode_sync_transfer(bytes: &[u8]) -> WalletResult<SyncTransferValue> {
     }
     let header_str = std::str::from_utf8(&bytes[4..4 + header_len]).map_err(|_| invalid_frame())?;
     let header_json: Value = serde_json::from_str(header_str).map_err(|_| invalid_frame())?;
-    let header_obj = header_json.as_object().ok_or_else(invalid_frame)?;
+    let Value::Object(mut header_obj) = header_json else {
+        return Err(invalid_frame());
+    };
     if header_obj.get("version").and_then(Value::as_u64) != Some(1) {
         return Err(invalid_frame());
     }
-    let fields = header_obj
-        .get("fields")
-        .and_then(Value::as_array)
-        .ok_or_else(invalid_frame)?;
-    if fields.len() > MAX_BINARY_FIELDS {
+    let fields_raw = match header_obj.remove("fields") {
+        Some(Value::Array(arr)) => arr,
+        _ => return Err(invalid_frame()),
+    };
+    if fields_raw.len() > MAX_BINARY_FIELDS {
         return Err(invalid_frame());
     }
-    let raw_value = header_obj.get("value").unwrap_or(&Value::Null);
-    let mut decoded =
-        SyncTransferValue::from_binary_json(raw_value).map_err(|_| invalid_frame())?;
-
-    let mut offset = 4 + header_len;
-    for field in fields {
-        let field_obj = field.as_object().ok_or_else(invalid_frame)?;
-        let path = field_obj
-            .get("path")
-            .and_then(Value::as_array)
-            .ok_or_else(invalid_frame)?;
+    let mut parsed_fields: Vec<(Vec<Value>, usize)> = Vec::with_capacity(fields_raw.len());
+    for field in fields_raw {
+        let Value::Object(mut field_obj) = field else {
+            return Err(invalid_frame());
+        };
+        let path = match field_obj.remove("path") {
+            Some(Value::Array(arr)) => arr,
+            _ => return Err(invalid_frame()),
+        };
         if path.len() > MAX_NESTING_DEPTH {
             return Err(invalid_frame());
         }
@@ -445,11 +446,21 @@ pub fn decode_sync_transfer(bytes: &[u8]) -> WalletResult<SyncTransferValue> {
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(invalid_frame)?;
+        parsed_fields.push((path, len));
+    }
+    let raw_value = header_obj.remove("value").unwrap_or(Value::Null);
+    drop(header_obj);
+    let mut decoded =
+        SyncTransferValue::from_binary_json(&raw_value).map_err(|_| invalid_frame())?;
+    drop(raw_value);
+
+    let mut offset = 4 + header_len;
+    for (path, len) in parsed_fields {
         if len > bytes.len() - offset {
             return Err(invalid_frame());
         }
         let slice = bytes[offset..offset + len].to_vec();
-        restore_binary_field(&mut decoded, path, slice)?;
+        restore_binary_field(&mut decoded, &path, slice)?;
         offset += len;
     }
     if offset != bytes.len() {

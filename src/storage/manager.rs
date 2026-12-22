@@ -856,12 +856,42 @@ impl WalletStorageManager {
     // -----------------------------------------------------------------------
 
     /// Destroy all stores, cleaning up all resources.
+    ///
+    /// Attempts to destroy every registered store without short-circuiting on
+    /// the first error, drains all internal store/partition/service references,
+    /// and marks the manager unavailable.
     pub async fn destroy(&self) -> WalletResult<()> {
-        let state = self.state.lock().await;
-        for store in &state.stores {
-            store.storage.destroy().await?;
+        let stores = {
+            let mut state = self.state.lock().await;
+            let stores = std::mem::take(&mut state.stores);
+            state.stores.shrink_to(0);
+            state.active_index = None;
+            state.backup_indices.clear();
+            state.backup_indices.shrink_to(0);
+            state.conflicting_active_indices.clear();
+            state.conflicting_active_indices.shrink_to(0);
+            stores
+        };
+
+        let mut first_err: Option<WalletError> = None;
+        for store in stores {
+            store.is_available.store(false, Ordering::Release);
+            *store.settings.lock().await = None;
+            *store.user.lock().await = None;
+            if let Err(e) = store.storage.destroy().await {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        Ok(())
+
+        *self.services.lock().await = None;
+        self.is_available_flag.store(false, Ordering::Release);
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Get wallet services.

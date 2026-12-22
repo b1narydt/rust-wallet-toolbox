@@ -134,7 +134,8 @@ impl LiveWebSocketOptions {
 /// Provides lower latency than polling but requires persistent connection.
 pub struct LiveWebSocketIngestor {
     options: LiveWebSocketOptions,
-    http_client: reqwest::Client,
+    http_client: &'static reqwest::Client,
+    api_key_header: Option<reqwest::header::HeaderValue>,
     storage: Arc<RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>>,
 
     /// Whether the ingestor should be running
@@ -170,35 +171,24 @@ impl Drop for LiveWebSocketIngestor {
 impl LiveWebSocketIngestor {
     /// Create a new WebSocket live ingestor
     pub fn new(options: LiveWebSocketOptions) -> WalletResult<Self> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(options.http_timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(&options.user_agent);
+        let api_key_header = match options.api_key {
+            Some(ref key) => Some(reqwest::header::HeaderValue::from_str(key).map_err(|_| {
+                WalletError::InvalidParameter {
+                    parameter: "api_key".to_string(),
+                    must_be: "a valid HTTP header value".to_string(),
+                }
+            })?),
+            None => None,
+        };
 
-        if let Some(ref key) = options.api_key {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(
-                "woc-api-key",
-                reqwest::header::HeaderValue::from_str(key).map_err(|_| {
-                    WalletError::InvalidParameter {
-                        parameter: "api_key".to_string(),
-                        must_be: "a valid HTTP header value".to_string(),
-                    }
-                })?,
-            );
-            builder = builder.default_headers(headers);
-        }
-
-        let http_client = builder
-            .build()
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let http_client = crate::utility::http::shared_streaming_http_client()?;
 
         let (sender, _) = broadcast::channel(100);
 
         Ok(LiveWebSocketIngestor {
             options,
             http_client,
+            api_key_header,
             storage: Arc::new(RwLock::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             sender,
@@ -216,6 +206,20 @@ impl LiveWebSocketIngestor {
     /// Create a default testnet ingestor
     pub fn testnet() -> WalletResult<Self> {
         Self::new(LiveWebSocketOptions::testnet())
+    }
+
+    fn get_request(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self
+            .http_client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(
+                self.options.http_timeout_secs,
+            ))
+            .header(reqwest::header::USER_AGENT, &self.options.user_agent);
+        if let Some(ref key) = self.api_key_header {
+            req = req.header("woc-api-key", key.clone());
+        }
+        req
     }
 
     /// Get WebSocket URL for the configured chain
@@ -251,8 +255,7 @@ impl LiveWebSocketIngestor {
         debug!("Fetching header by hash via HTTP: {}", hash);
 
         let response = self
-            .http_client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -566,10 +569,14 @@ impl LiveWebSocketIngestor {
                 }
             }
 
-            // Add to live headers
+            // Add to bounded live headers window
             {
                 let mut live = live_headers.write().await;
                 live.push(header);
+                if live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                    let excess = live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                    live.drain(..excess);
+                }
             }
 
             // Broadcast to subscribers
@@ -619,14 +626,18 @@ impl LiveIngestor for LiveWebSocketIngestor {
         }
         self.running.store(true, Ordering::SeqCst);
 
-        // Wrap headers in Arc for the WebSocket loop
-        let headers_arc = Arc::new(RwLock::new(live_headers.clone()));
+        // Wrap only the bounded tail of existing headers in Arc for the WebSocket loop
+        let start = live_headers
+            .len()
+            .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
+        let headers_arc = Arc::new(RwLock::new(live_headers[start..].to_vec()));
 
         // Clone self into Arc for the spawned task (with a fresh empty task_handle
         // so the spawned task never owns or drops its own JoinHandle).
         let self_arc = Arc::new(LiveWebSocketIngestor {
             options: self.options.clone(),
-            http_client: self.http_client.clone(),
+            http_client: self.http_client,
+            api_key_header: self.api_key_header.clone(),
             storage: self.storage.clone(),
             running: self.running.clone(),
             sender: self.sender.clone(),
@@ -648,10 +659,14 @@ impl LiveIngestor for LiveWebSocketIngestor {
         // Wait for initial connection
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-        // Copy any new headers back
+        // Copy bounded recent headers back
         let updated = headers_arc.read().await;
+        let copy_start = updated
+            .len()
+            .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
         live_headers.clear();
-        live_headers.extend(updated.iter().cloned());
+        live_headers.extend(updated[copy_start..].iter().cloned());
+        crate::utility::maybe_shrink_vec(live_headers);
 
         Ok(())
     }
@@ -683,7 +698,9 @@ impl LiveIngestor for LiveWebSocketIngestor {
     }
 
     async fn shutdown(&self) -> WalletResult<()> {
-        self.stop_listening().await
+        let res = self.stop_listening().await;
+        *self.storage.write().await = None;
+        res
     }
 }
 

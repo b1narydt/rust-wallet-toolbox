@@ -31,9 +31,15 @@ pub const MAX_RAW_TX_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Default response body ceiling for bulk block-header downloads (128 MiB).
 pub const MAX_BULK_HEADERS_BODY_BYTES: usize = 128 * 1024 * 1024;
 
+/// Maximum idle keep-alive connections retained per host in pooled HTTP clients.
+pub const DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// Maximum duration an idle keep-alive connection is retained in the pool.
+pub const DEFAULT_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Construct a hardened [`reqwest::Client`] with explicit connect timeout,
-/// optional total request timeout, and redirects disabled
-/// (`Policy::none()`).
+/// optional total request timeout, bounded idle connection pooling, and
+/// redirects disabled (`Policy::none()`).
 ///
 /// # Security
 /// Disabling automatic redirects prevents 302/307 redirect bypasses of URL/SSRF
@@ -45,6 +51,8 @@ pub fn build_hardened_http_client(
 ) -> WalletResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
+        .pool_max_idle_per_host(DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(DEFAULT_HTTP_POOL_IDLE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
     if let Some(timeout) = request_timeout {
         builder = builder.timeout(timeout);
@@ -55,8 +63,8 @@ pub fn build_hardened_http_client(
 }
 
 /// Return a process-wide pooled, hardened [`reqwest::Client`] configured with
-/// [`DEFAULT_HTTP_CONNECT_TIMEOUT`], [`DEFAULT_HTTP_REQUEST_TIMEOUT`], and
-/// redirects disabled.
+/// [`DEFAULT_HTTP_CONNECT_TIMEOUT`], [`DEFAULT_HTTP_REQUEST_TIMEOUT`], bounded
+/// idle connection pooling, and redirects disabled.
 pub fn shared_http_client() -> WalletResult<&'static reqwest::Client> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match CLIENT.get_or_init(|| {
@@ -65,6 +73,23 @@ pub fn shared_http_client() -> WalletResult<&'static reqwest::Client> {
             Some(DEFAULT_HTTP_REQUEST_TIMEOUT),
         )
         .map_err(|e| e.to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(WalletError::Internal(msg.clone())),
+    }
+}
+
+/// Return a process-wide pooled, hardened [`reqwest::Client`] with
+/// [`DEFAULT_HTTP_CONNECT_TIMEOUT`], bounded idle connection pooling, redirects
+/// disabled, and **no client-wide total request timeout**.
+///
+/// Use this for long-lived streams (SSE) or callers that attach a custom
+/// per-request `.timeout(...)` (such as bulk header downloads), avoiding
+/// duplicate TLS root stores and connection pools per component.
+pub fn shared_streaming_http_client() -> WalletResult<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        build_hardened_http_client(DEFAULT_HTTP_CONNECT_TIMEOUT, None).map_err(|e| e.to_string())
     }) {
         Ok(client) => Ok(client),
         Err(msg) => Err(WalletError::Internal(msg.clone())),

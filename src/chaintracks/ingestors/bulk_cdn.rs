@@ -78,7 +78,7 @@ impl BulkCdnOptions {
 /// Files are organised by height ranges and contain 80 bytes per header.
 pub struct BulkCdnIngestor {
     options: BulkCdnOptions,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
     storage: RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>,
     /// Cached file listing from the CDN JSON index.
     available_files: RwLock<Option<BulkHeaderFilesInfo>>,
@@ -87,13 +87,7 @@ pub struct BulkCdnIngestor {
 impl BulkCdnIngestor {
     /// Create a new CDN bulk ingestor from `options`.
     pub fn new(options: BulkCdnOptions) -> WalletResult<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(options.timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(&options.user_agent)
-            .build()
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let client = crate::utility::http::shared_streaming_http_client()?;
 
         Ok(BulkCdnIngestor {
             options,
@@ -111,6 +105,13 @@ impl BulkCdnIngestor {
     /// Create a default testnet ingestor.
     pub fn testnet() -> WalletResult<Self> {
         Self::new(BulkCdnOptions::testnet())
+    }
+
+    fn get_request(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(self.options.timeout_secs))
+            .header(reqwest::header::USER_AGENT, &self.options.user_agent)
     }
 
     /// Build the full URL for a given resource path.
@@ -137,8 +138,7 @@ impl BulkCdnIngestor {
         debug!("Fetching CDN file listing from: {}", url);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .header("Accept", "application/json")
             .send()
             .await
@@ -175,8 +175,7 @@ impl BulkCdnIngestor {
         );
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -387,9 +386,14 @@ impl BulkCdnIngestor {
         Ok(None)
     }
 
-    /// Synchronize missing height ranges from CDN files into attached storage.
+    /// Synchronize missing height ranges from CDN files into attached storage,
+    /// streaming one file at a time in bounded batches so peak RAM stays flat.
     async fn sync_missing_files(&self) -> WalletResult<BulkSyncResult> {
+        const BULK_BATCH_SIZE: usize = 2_000;
+        const LIVE_TIP_WINDOW: u32 = 200;
+
         let listing = self.fetch_file_listing().await?;
+        let files = listing.files.clone();
         *self.available_files.write().await = Some(listing);
 
         let avail = match self.get_available_range_from_cache().await? {
@@ -419,40 +423,87 @@ impl BulkCdnIngestor {
             }
         }
 
-        let mut ingested_headers = Vec::new();
+        let bulk_cutoff = avail.high.saturating_sub(LIVE_TIP_WINDOW);
+        let mut bulk_batch: Vec<BlockHeader> = Vec::with_capacity(BULK_BATCH_SIZE);
+        let mut recent_live: Vec<BlockHeader> = Vec::new();
+
         for range in missing_ranges {
-            let headers = self.fetch_headers_for_range(&range).await?;
-            for header in headers {
-                if !validate_block_header_pow(&header) {
-                    return Err(WalletError::Internal(format!(
-                        "CDN header at height {} ({}) failed Proof-of-Work validation",
-                        header.height, header.hash
-                    )));
+            let mut selected = self.select_files_for_range(&files, &range);
+            selected.sort_by_key(|f| f.from_height);
+
+            for file in selected {
+                let data = self.download_file(&file).await?;
+                for (i, chunk) in data.as_chunks::<80>().0.iter().enumerate() {
+                    let height = file.from_height + i as u32;
+                    if !range.contains(height) {
+                        continue;
+                    }
+                    let header = self.deserialize_header(chunk, height);
+                    if !validate_block_header_pow(&header) {
+                        return Err(WalletError::Internal(format!(
+                            "CDN header at height {} ({}) failed Proof-of-Work validation",
+                            header.height, header.hash
+                        )));
+                    }
+
+                    if let Some(ref stor) = storage {
+                        if header.height < bulk_cutoff {
+                            bulk_batch.push(header);
+                            if bulk_batch.len() >= BULK_BATCH_SIZE {
+                                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+                                bulk_batch.clear();
+                            }
+                        } else {
+                            if !bulk_batch.is_empty() {
+                                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+                                bulk_batch.clear();
+                            }
+                            let live = LiveBlockHeader {
+                                version: header.version,
+                                previous_hash: header.previous_hash.clone(),
+                                merkle_root: header.merkle_root.clone(),
+                                time: header.time,
+                                bits: header.bits,
+                                nonce: header.nonce,
+                                height: header.height,
+                                hash: header.hash.clone(),
+                                chain_work: String::new(),
+                                is_chain_tip: false,
+                                is_active: false,
+                                header_id: None,
+                                previous_header_id: None,
+                            };
+                            stor.insert_header(live).await?;
+                            recent_live.push(header);
+                            if recent_live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                                let excess =
+                                    recent_live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                                recent_live.drain(..excess);
+                            }
+                        }
+                    } else {
+                        recent_live.push(header);
+                        if recent_live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                            let excess =
+                                recent_live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                            recent_live.drain(..excess);
+                        }
+                    }
                 }
-                if let Some(ref stor) = storage {
-                    let live = LiveBlockHeader {
-                        version: header.version,
-                        previous_hash: header.previous_hash.clone(),
-                        merkle_root: header.merkle_root.clone(),
-                        time: header.time,
-                        bits: header.bits,
-                        nonce: header.nonce,
-                        height: header.height,
-                        hash: header.hash.clone(),
-                        chain_work: String::new(),
-                        is_chain_tip: false,
-                        is_active: false,
-                        header_id: None,
-                        previous_header_id: None,
-                    };
-                    stor.insert_header(live).await?;
-                }
-                ingested_headers.push(header);
             }
         }
 
+        if !bulk_batch.is_empty() {
+            if let Some(ref stor) = storage {
+                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+            }
+            bulk_batch.clear();
+        }
+
+        recent_live.sort_by_key(|h| h.height);
+
         Ok(BulkSyncResult {
-            live_headers: ingested_headers,
+            live_headers: recent_live,
             done: true,
         })
     }
@@ -490,6 +541,8 @@ impl BulkIngestor for BulkCdnIngestor {
 
     async fn shutdown(&self) -> WalletResult<()> {
         info!("CDN bulk ingestor shutting down");
+        *self.storage.write().await = None;
+        *self.available_files.write().await = None;
         Ok(())
     }
 }

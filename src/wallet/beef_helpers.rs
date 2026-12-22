@@ -230,6 +230,218 @@ pub fn serialize_result_beef(
         .map_err(|e| WalletError::Internal(format!("failed to serialize AtomicBEEF: {e}")))
 }
 
+/// Default maximum number of transactions retained in `Wallet`'s in-memory `BeefParty` cache (F-03).
+pub const DEFAULT_BEEF_CACHE_MAX_TXS: usize = 256;
+
+/// Default maximum approximate byte budget (8 MiB) for `Wallet`'s in-memory `BeefParty` cache (F-03).
+pub const DEFAULT_BEEF_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bounded LRU/byte-budget wrapper around [`BeefParty`] preventing unbounded
+/// monotonic heap growth in long-lived wallets (F-03, F-12).
+pub(crate) struct BoundedBeefParty {
+    pub(crate) party: BeefParty,
+    user_party: String,
+    tx_order: std::collections::VecDeque<String>,
+    tx_sizes: std::collections::HashMap<String, usize>,
+    total_tx_bytes: usize,
+    max_txs: usize,
+    max_bytes: usize,
+}
+
+impl BoundedBeefParty {
+    pub(crate) fn new(user_party: String) -> Self {
+        Self::with_limits(
+            user_party,
+            DEFAULT_BEEF_CACHE_MAX_TXS,
+            DEFAULT_BEEF_CACHE_MAX_BYTES,
+        )
+    }
+
+    pub(crate) fn with_limits(user_party: String, max_txs: usize, max_bytes: usize) -> Self {
+        let party = BeefParty::new([user_party.clone()]);
+        Self {
+            party,
+            user_party,
+            tx_order: std::collections::VecDeque::new(),
+            tx_sizes: std::collections::HashMap::new(),
+            total_tx_bytes: 0,
+            max_txs,
+            max_bytes,
+        }
+    }
+
+    /// Estimate the in-memory footprint of a single `BeefTx`.
+    fn estimate_btx_bytes(btx: &bsv::transaction::beef_tx::BeefTx) -> usize {
+        let tx_bytes = match btx.tx {
+            Some(ref tx) => {
+                let mut raw = Vec::new();
+                if tx.to_binary(&mut raw).is_ok() {
+                    raw.len()
+                } else {
+                    256
+                }
+            }
+            None => 0,
+        };
+        btx.txid.len().saturating_add(tx_bytes).saturating_add(64)
+    }
+
+    /// Estimate approximate bytes retained by BUMP merkle paths.
+    fn estimate_bumps_bytes(&self) -> usize {
+        self.party
+            .beef
+            .bumps
+            .iter()
+            .map(|b| {
+                let leaf_count: usize = b.path.iter().map(Vec::len).sum();
+                leaf_count.saturating_mul(48).saturating_add(64)
+            })
+            .sum()
+    }
+
+    /// Approximate total in-memory bytes held by this bounded BEEF cache.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.total_tx_bytes
+            .saturating_add(self.estimate_bumps_bytes())
+    }
+
+    /// Merge an incoming [`Beef`] into the inner [`BeefParty`] and update
+    /// tracking metadata (call [`Self::evict_to_budget`] once the current
+    /// action's verification finishes).
+    pub(crate) fn merge_beef(
+        &mut self,
+        incoming: &Beef,
+    ) -> Result<(), bsv::transaction::error::TransactionError> {
+        let incoming_txids: Vec<String> = incoming.txs.iter().map(|t| t.txid.clone()).collect();
+        self.party.beef.merge_beef(incoming)?;
+        for txid in incoming_txids {
+            if let Some(btx) = self.party.beef.find_txid(&txid) {
+                let sz = Self::estimate_btx_bytes(btx);
+                self.record_txid(&txid, sz);
+            }
+        }
+        Ok(())
+    }
+
+    /// Synchronize tracking metadata after direct mutation of `self.party`
+    /// (such as `get_known_txids` adding txid-only entries), then enforce budget.
+    pub(crate) fn sync_and_evict(&mut self) {
+        let missing: Vec<(String, usize)> = self
+            .party
+            .beef
+            .txs
+            .iter()
+            .filter(|btx| !self.tx_sizes.contains_key(&btx.txid))
+            .map(|btx| (btx.txid.clone(), Self::estimate_btx_bytes(btx)))
+            .collect();
+        for (txid, sz) in missing {
+            self.record_txid(&txid, sz);
+        }
+        self.evict_to_budget();
+    }
+
+    fn record_txid(&mut self, txid: &str, size: usize) {
+        if let Some(prev) = self.tx_sizes.insert(txid.to_string(), size) {
+            self.total_tx_bytes = self
+                .total_tx_bytes
+                .saturating_sub(prev)
+                .saturating_add(size);
+            if let Some(pos) = self.tx_order.iter().position(|t| t == txid) {
+                self.tx_order.remove(pos);
+            }
+        } else {
+            self.total_tx_bytes = self.total_tx_bytes.saturating_add(size);
+        }
+        self.tx_order.push_back(txid.to_string());
+    }
+
+    /// Evict oldest transactions until both `max_txs` and `max_bytes` budgets
+    /// are satisfied, compact unreferenced BUMPs, and hysteretically shrink
+    /// backing allocations (F-03, F-12).
+    pub(crate) fn evict_to_budget(&mut self) {
+        let mut evicted_any = false;
+        while self.party.beef.txs.len() > self.max_txs || self.approx_bytes() > self.max_bytes {
+            let Some(oldest) = self.tx_order.pop_front() else {
+                // Defensive fallback if `txs` ever drifted from `tx_order`.
+                if let Some(first_txid) = self.party.beef.txs.first().map(|t| t.txid.clone()) {
+                    self.remove_txid_inner(&first_txid);
+                    evicted_any = true;
+                    continue;
+                }
+                break;
+            };
+            self.remove_txid_inner(&oldest);
+            evicted_any = true;
+        }
+
+        if evicted_any {
+            self.compact_bumps();
+            crate::utility::maybe_shrink_vec(&mut self.party.beef.txs);
+            crate::utility::maybe_shrink_vec(&mut self.party.beef.bumps);
+            crate::utility::maybe_shrink_deque(&mut self.tx_order);
+            crate::utility::maybe_shrink_map(&mut self.tx_sizes);
+        }
+    }
+
+    fn remove_txid_inner(&mut self, txid: &str) {
+        if let Some(sz) = self.tx_sizes.remove(txid) {
+            self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
+        }
+        self.party.beef.txs.retain(|btx| btx.txid != txid);
+    }
+
+    /// Drop any BUMP merkle paths no longer referenced by remaining `BeefTx`s
+    /// and remap `bump_index` values in place.
+    fn compact_bumps(&mut self) {
+        if self.party.beef.bumps.is_empty() {
+            return;
+        }
+        let mut referenced = vec![false; self.party.beef.bumps.len()];
+        for btx in &self.party.beef.txs {
+            if let Some(bi) = btx.bump_index {
+                if bi < referenced.len() {
+                    referenced[bi] = true;
+                }
+            }
+        }
+        if referenced.iter().all(|&used| used) {
+            return;
+        }
+        let mut index_remap = vec![None; referenced.len()];
+        let mut new_bumps = Vec::new();
+        for (old_idx, bump) in self.party.beef.bumps.drain(..).enumerate() {
+            if referenced[old_idx] {
+                let new_idx = new_bumps.len();
+                index_remap[old_idx] = Some(new_idx);
+                new_bumps.push(bump);
+            }
+        }
+        self.party.beef.bumps = new_bumps;
+        for btx in &mut self.party.beef.txs {
+            if let Some(old_bi) = btx.bump_index {
+                btx.bump_index = index_remap.get(old_bi).copied().flatten();
+            }
+        }
+    }
+
+    /// Reset all cached transactions and release backing buffers (on `Wallet::destroy`).
+    pub(crate) fn reset(&mut self) {
+        self.party = BeefParty::new([self.user_party.clone()]);
+        self.tx_order.clear();
+        self.tx_order.shrink_to(0);
+        self.tx_sizes.clear();
+        self.tx_sizes.shrink_to(0);
+        self.total_tx_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits(&mut self, max_txs: usize, max_bytes: usize) {
+        self.max_txs = max_txs;
+        self.max_bytes = max_bytes;
+        self.evict_to_budget();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +529,63 @@ mod tests {
             "a caller-declared input-less txid-only entry is in TS's `valid` \
              set and must be advertised — dropping it un-declares knownTxids"
         );
+    }
+
+    #[test]
+    fn bounded_beef_party_plateaus_under_1000_txs_and_compacts_bumps() {
+        use bsv::transaction::merkle_path::{MerklePath, MerklePathLeaf};
+
+        let mut bounded = BoundedBeefParty::new("user test".to_string());
+        bounded.set_limits(32, 64 * 1024);
+
+        // Insert 1,000 distinct transactions with synthetic BUMPs.
+        let mut all_txids = Vec::with_capacity(1000);
+        for i in 0..1000u64 {
+            let tx = simple_tx(1000 + i);
+            let txid = tx.id().unwrap();
+            let mut raw = Vec::new();
+            tx.to_binary(&mut raw).unwrap();
+
+            let mut beef = Beef::new(BEEF_V2);
+            let leaf = MerklePathLeaf {
+                offset: 0,
+                hash: Some(txid.clone()),
+                txid: true,
+                duplicate: false,
+            };
+            let bump = MerklePath::new(100 + i as u32, vec![vec![leaf]]).expect("merkle path");
+            let bump_idx = beef.bumps.len();
+            beef.bumps.push(bump);
+            beef.merge_raw_tx(&raw, Some(bump_idx)).unwrap();
+
+            bounded.merge_beef(&beef).unwrap();
+            bounded.evict_to_budget();
+            all_txids.push(txid);
+
+            assert!(
+                bounded.party.beef.txs.len() <= 32,
+                "tx count exceeded cap at step {i}"
+            );
+            assert!(
+                bounded.approx_bytes() <= 64 * 1024,
+                "byte budget exceeded at step {i}"
+            );
+            assert!(
+                bounded.party.beef.bumps.len() <= 32,
+                "orphaned BUMPs were not compacted at step {i}"
+            );
+        }
+
+        // Oldest transactions must have been evicted; newest must be retained.
+        assert!(bounded.party.beef.find_txid(&all_txids[0]).is_none());
+        assert!(bounded.party.beef.find_txid(&all_txids[999]).is_some());
+
+        // Reset releases all entries and shrinks backing buffers.
+        bounded.reset();
+        assert!(bounded.party.beef.txs.is_empty());
+        assert!(bounded.party.beef.bumps.is_empty());
+        assert_eq!(bounded.total_tx_bytes, 0);
+        assert_eq!(bounded.tx_order.capacity(), 0);
+        assert_eq!(bounded.tx_sizes.capacity(), 0);
     }
 }

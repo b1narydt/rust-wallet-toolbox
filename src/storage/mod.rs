@@ -91,6 +91,11 @@ pub struct StorageConfig {
     pub write_acquire_timeout: Duration,
     /// Writer `PRAGMA synchronous` level (SQLite only).
     pub sqlite_synchronous: SqliteSyncMode,
+    /// Maximum lifetime of a pooled connection before it is recycled (reclaims
+    /// backend per-connection caches and buffers). `None` disables recycling.
+    pub max_lifetime: Option<Duration>,
+    /// Maximum number of prepared statements cached per connection.
+    pub statement_cache_capacity: usize,
 }
 
 impl std::fmt::Debug for StorageConfig {
@@ -104,6 +109,8 @@ impl std::fmt::Debug for StorageConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("write_acquire_timeout", &self.write_acquire_timeout)
             .field("sqlite_synchronous", &self.sqlite_synchronous)
+            .field("max_lifetime", &self.max_lifetime)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
             .finish()
     }
 }
@@ -112,13 +119,15 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             url: String::from("sqlite::memory:"),
-            sqlite_read_connections: 4,
-            min_connections: 2,
-            max_connections: 50,
-            idle_timeout: Duration::from_secs(600), // 10 minutes
+            sqlite_read_connections: 2,
+            min_connections: 0,
+            max_connections: 16,
+            idle_timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(5),
             write_acquire_timeout: Duration::from_secs(60),
             sqlite_synchronous: SqliteSyncMode::Full,
+            max_lifetime: Some(Duration::from_secs(1800)),
+            statement_cache_capacity: 32,
         }
     }
 }

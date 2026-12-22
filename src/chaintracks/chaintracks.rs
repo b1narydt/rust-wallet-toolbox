@@ -21,6 +21,10 @@ use crate::types::Chain;
 
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Maximum number of recent live headers cached in memory across Chaintracks
+/// and its ingestors so long-running nodes never accumulate unbounded headers.
+pub(crate) const MAX_LIVE_HEADER_CACHE: usize = 256;
+
 /// Adapter allowing `Arc<RwLock<Box<dyn ChaintracksStorage>>>` to be shared with
 /// `BulkIngestor` and `LiveIngestor` instances as `Arc<dyn ChaintracksStorageIngest>`.
 struct StorageIngestAdapter {
@@ -133,6 +137,14 @@ impl ChaintracksStorageIngest for StorageIngestAdapter {
         self.storage.read().await.insert_header(header).await
     }
 
+    async fn insert_bulk_headers_batch(&self, headers: &[BlockHeader]) -> WalletResult<u32> {
+        self.storage
+            .read()
+            .await
+            .insert_bulk_headers_batch(headers)
+            .await
+    }
+
     async fn prune_live_block_headers(&self, active_tip_height: u32) -> WalletResult<u32> {
         self.storage
             .read()
@@ -198,8 +210,21 @@ pub struct Chaintracks {
     base_headers: Arc<RwLock<Vec<BaseBlockHeader>>>,
     live_headers: Arc<RwLock<Vec<BlockHeader>>>,
 
-    // Background sync task handle
-    sync_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
+    // Background sync task handle + cancellation notifier
+    sync_handle: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    stop_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for Chaintracks {
+    fn drop(&mut self) {
+        self.is_syncing.store(false, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        if let Ok(mut guard) = self.sync_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl Chaintracks {
@@ -226,7 +251,8 @@ impl Chaintracks {
             reorg_subscribers: Arc::new(RwLock::new(vec![])),
             base_headers: Arc::new(RwLock::new(vec![])),
             live_headers: Arc::new(RwLock::new(vec![])),
-            sync_handle: Arc::new(RwLock::new(None)),
+            sync_handle: Arc::new(std::sync::Mutex::new(None)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -603,6 +629,7 @@ impl Chaintracks {
 
         let options = self.options.clone();
         let is_syncing = Arc::clone(&self.is_syncing);
+        let stop_notify = Arc::clone(&self.stop_notify);
         let synchronized = Arc::clone(&self.synchronized);
         let base_headers = Arc::clone(&self.base_headers);
         let live_headers_cache = Arc::clone(&self.live_headers);
@@ -627,6 +654,11 @@ impl Chaintracks {
                                 if !sync_res.live_headers.is_empty() {
                                     let mut lh = live_headers_cache.write().await;
                                     lh.extend(sync_res.live_headers);
+                                    if lh.len() > MAX_LIVE_HEADER_CACHE {
+                                        let excess = lh.len() - MAX_LIVE_HEADER_CACHE;
+                                        lh.drain(..excess);
+                                    }
+                                    crate::utility::maybe_shrink_vec(&mut lh);
                                 }
                                 if !sync_res.done {
                                     all_bulk_ok = false;
@@ -651,6 +683,11 @@ impl Chaintracks {
                                 );
                             }
                         }
+                        if initial_live.len() > MAX_LIVE_HEADER_CACHE {
+                            let excess = initial_live.len() - MAX_LIVE_HEADER_CACHE;
+                            initial_live.drain(..excess);
+                        }
+                        crate::utility::maybe_shrink_vec(&mut initial_live);
                         live_started = true;
                     }
 
@@ -709,24 +746,38 @@ impl Chaintracks {
                     }
                 }
 
-                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                if !is_syncing.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                tokio::select! {
+                    _ = stop_notify.notified() => break,
+                    _ = tokio::time::sleep(tokio::time::Duration::from_millis(500)) => {}
+                }
             }
 
             tracing::info!("Background sync task exiting");
         });
 
-        *self.sync_handle.write().await = Some(handle);
+        let prev = self
+            .sync_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(handle);
+        if let Some(old) = prev {
+            old.abort();
+        }
 
         Ok(())
     }
 
     /// Stop background synchronization.
     pub async fn stop_background_sync(&self) -> WalletResult<()> {
-        if !self.is_syncing.load(Ordering::SeqCst) {
-            return Ok(());
+        let was_syncing = self.is_syncing.swap(false, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+        if was_syncing {
+            tracing::info!("Stopping background header sync");
         }
-        tracing::info!("Stopping background header sync");
-        self.is_syncing.store(false, Ordering::SeqCst);
         self.set_listening(false).await;
 
         // Stop registered live ingestors
@@ -735,11 +786,20 @@ impl Chaintracks {
             let _ = live.stop_listening().await;
         }
 
-        // Abort and clean up the background task
-        let handle = self.sync_handle.write().await.take();
-        if let Some(h) = handle {
-            h.abort();
-            let _ = h.await;
+        // Wait briefly for graceful exit, then abort if still running
+        let handle = self
+            .sync_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(mut h) = handle {
+            if tokio::time::timeout(tokio::time::Duration::from_secs(2), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
         }
 
         Ok(())
@@ -930,23 +990,55 @@ impl ChaintracksClient for Chaintracks {
 #[async_trait]
 impl ChaintracksManagement for Chaintracks {
     async fn destroy(&self) -> WalletResult<()> {
-        self.check_readonly()?;
         *self.listening.write().await = false;
         *self.available.write().await = false;
         *self.synchronized.write().await = false;
 
         // Stop background sync and shutdown registered ingestors
         self.stop_background_sync().await?;
-        let handle = self.sync_handle.write().await.take();
-        if let Some(h) = handle {
-            h.abort();
-            let _ = h.await;
-        }
-        for live in self.live_ingestors.read().await.iter() {
+
+        let live_ingestors = {
+            let mut guard = self.live_ingestors.write().await;
+            let taken = std::mem::take(&mut *guard);
+            guard.shrink_to(0);
+            taken
+        };
+        let bulk_ingestors = {
+            let mut guard = self.bulk_ingestors.write().await;
+            let taken = std::mem::take(&mut *guard);
+            guard.shrink_to(0);
+            taken
+        };
+        *self.live_ingestor_count.write().await = 0;
+        *self.bulk_ingestor_count.write().await = 0;
+
+        for live in live_ingestors {
             let _ = live.shutdown().await;
         }
-        for bulk in self.bulk_ingestors.read().await.iter() {
+        for bulk in bulk_ingestors {
             let _ = bulk.shutdown().await;
+        }
+
+        // Clear subscribers and in-memory queues so closure captures and Arc cycles are released
+        {
+            let mut subs = self.header_subscribers.write().await;
+            subs.clear();
+            subs.shrink_to(0);
+        }
+        {
+            let mut subs = self.reorg_subscribers.write().await;
+            subs.clear();
+            subs.shrink_to(0);
+        }
+        {
+            let mut queue = self.base_headers.write().await;
+            queue.clear();
+            queue.shrink_to(0);
+        }
+        {
+            let mut cache = self.live_headers.write().await;
+            cache.clear();
+            cache.shrink_to(0);
         }
 
         let storage = self.storage.read().await;
@@ -1010,9 +1102,8 @@ impl ChaintracksManagement for Chaintracks {
                 return Ok(false);
             }
 
-            for (offset, chunk) in raw_bytes.chunks_exact(80).enumerate() {
+            for (offset, raw_arr) in raw_bytes.as_chunks::<80>().0.iter().enumerate() {
                 let height = batch_start + offset as u32;
-                let raw_arr: &[u8; 80] = chunk.try_into().expect("chunks_exact(80)");
                 let base = BaseBlockHeader::from_bytes(raw_arr);
                 let hash = compute_block_hash(raw_arr);
 
@@ -1283,9 +1374,9 @@ mod tests {
         let result = ct.start_listening().await;
         assert!(result.is_err());
 
-        // destroy should fail in readonly mode
+        // destroy must succeed even in readonly mode so tasks, subscribers, and pools can be released
         let result = ct.destroy().await;
-        assert!(result.is_err());
+        assert!(result.is_ok());
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::{Pool, Row, Sqlite, SqlitePool};
+use sqlx::{Pool, Row, Sqlite};
 use std::sync::RwLock;
 use tracing::{debug, info, warn};
 
@@ -67,9 +67,9 @@ impl SqliteStorage {
         })
     }
 
-    /// Connect with WAL journal mode and a busy timeout so concurrent
-    /// header reads and writes queue instead of failing with SQLITE_BUSY
-    /// (the pool holds multiple connections that can all write).
+    /// Connect with WAL journal mode, bounded SQLite page/statement caches,
+    /// and a busy timeout so concurrent header reads and writes queue cleanly
+    /// without unbounded SQLite memory growth.
     async fn connect_pool(database_url: &str) -> WalletResult<Pool<Sqlite>> {
         use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
         use std::str::FromStr;
@@ -77,7 +77,11 @@ impl SqliteStorage {
         let is_memory = database_url.contains(":memory:");
         let mut opts = SqliteConnectOptions::from_str(database_url)?
             .busy_timeout(std::time::Duration::from_secs(30))
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .pragma("cache_size", "-512")
+            .pragma("journal_size_limit", "8388608")
+            .pragma("temp_store", "FILE")
+            .statement_cache_capacity(16);
         if !is_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }
@@ -87,7 +91,12 @@ impl SqliteStorage {
                 .connect_with(opts)
                 .await?
         } else {
-            SqlitePool::connect_with(opts).await?
+            SqlitePoolOptions::new()
+                .max_connections(2)
+                .min_connections(0)
+                .idle_timeout(Some(std::time::Duration::from_secs(60)))
+                .connect_with(opts)
+                .await?
         };
         Ok(pool)
     }
@@ -982,15 +991,26 @@ impl ChaintracksStorageQuery for SqliteStorage {
     }
 
     async fn get_available_height_ranges(&self) -> WalletResult<Vec<HeightRange>> {
-        // Contiguous height ranges covered by archived bulk storage. The live
-        // window is reported separately by `find_live_height_range`.
-        let rows: Vec<(i64,)> =
-            sqlx::query_as("SELECT height FROM chaintracks_bulk_headers ORDER BY height ASC")
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(super::memory::contiguous_ranges(
-            rows.into_iter().map(|(h,)| h as u32),
-        ))
+        // Contiguous height ranges covered by archived bulk storage via SQL
+        // gaps-and-islands so we return one row per contiguous island instead
+        // of materializing up to ~900,000 height rows in Rust memory.
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT MIN(height) AS low, MAX(height) AS high
+            FROM (
+                SELECT height, height - ROW_NUMBER() OVER (ORDER BY height) AS grp
+                FROM chaintracks_bulk_headers
+            )
+            GROUP BY grp
+            ORDER BY low ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(low, high)| HeightRange::new(low as u32, high as u32))
+            .collect())
     }
 
     async fn find_live_height_range(&self) -> WalletResult<Option<HeightRange>> {
@@ -1251,6 +1271,43 @@ impl ChaintracksStorageIngest for SqliteStorage {
         Ok(insert_result)
     }
 
+    async fn insert_bulk_headers_batch(&self, headers: &[BlockHeader]) -> WalletResult<u32> {
+        if headers.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now().to_rfc3339();
+        let mut inserted: u32 = 0;
+
+        for h in headers {
+            let work = calculate_work(h.bits);
+            let res = sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO chaintracks_bulk_headers
+                    (height, hash, previous_hash, merkle_root, chain_work,
+                     version, time, bits, nonce, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(h.height as i64)
+            .bind(&h.hash)
+            .bind(&h.previous_hash)
+            .bind(&h.merkle_root)
+            .bind(&work)
+            .bind(h.version as i64)
+            .bind(h.time as i64)
+            .bind(h.bits as i64)
+            .bind(h.nonce as i64)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            inserted += res.rows_affected() as u32;
+        }
+
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
     async fn prune_live_block_headers(&self, active_tip_height: u32) -> WalletResult<u32> {
         let threshold = active_tip_height.saturating_sub(self.live_height_threshold);
 
@@ -1326,6 +1383,8 @@ impl ChaintracksStorageIngest for SqliteStorage {
         let mut max_height: u32 = 0;
         let mut migrated: u32 = 0;
 
+        let mut tx = self.pool.begin().await?;
+
         // Archive each confirmed header into bulk storage (idempotent per height).
         for row in &candidates {
             let h = Self::row_to_header(row);
@@ -1349,14 +1408,33 @@ impl ChaintracksStorageIngest for SqliteStorage {
             .bind(h.bits as i64)
             .bind(h.nonce as i64)
             .bind(&now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         }
 
         // Remove every live header at or below the highest migrated height —
-        // active (now archived) and any stale forks alike. Reuses the existing
-        // FK-safe delete. Mirrors TS `deleteOlderLiveBlockHeaders(...)`.
-        self.delete_older_live_block_headers(max_height).await?;
+        // active (now archived) and any stale forks alike — atomically in the
+        // same transaction (FK-safe). Mirrors TS `deleteOlderLiveBlockHeaders(...)`.
+        sqlx::query(
+            r#"
+            UPDATE chaintracks_live_headers
+            SET previous_header_id = NULL
+            WHERE previous_header_id IN (
+                SELECT header_id FROM chaintracks_live_headers
+                WHERE height <= ?
+            )
+            "#,
+        )
+        .bind(max_height as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM chaintracks_live_headers WHERE height <= ?")
+            .bind(max_height as i64)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
 
         info!(
             "Migrated {} live headers (through height {}) to bulk storage",
@@ -1422,7 +1500,11 @@ impl ChaintracksStorageIngest for SqliteStorage {
     }
 
     async fn destroy(&self) -> WalletResult<()> {
-        self.drop_all_data().await
+        if let Ok(mut available) = self.available.write() {
+            *available = false;
+        }
+        self.pool.close().await;
+        Ok(())
     }
 }
 
@@ -2305,10 +2387,12 @@ mod tests {
         storage.insert_header(header).await.unwrap();
 
         assert_eq!(storage.header_count().await.unwrap(), 1);
+        assert!(storage.is_available().await);
 
         storage.destroy().await.unwrap();
 
-        assert_eq!(storage.header_count().await.unwrap(), 0);
+        assert!(!storage.is_available().await);
+        assert!(storage.pool().is_closed());
     }
 
     #[tokio::test]

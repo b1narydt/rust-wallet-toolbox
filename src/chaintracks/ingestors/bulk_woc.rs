@@ -86,7 +86,8 @@ impl BulkWocOptions {
 /// Slower than CDN but provides a reliable fallback.
 pub struct BulkWocIngestor {
     options: BulkWocOptions,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    api_key_header: Option<reqwest::header::HeaderValue>,
     storage: RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>,
     /// Cached chain info
     chain_info: RwLock<Option<(WocChainInfo, std::time::Instant)>>,
@@ -95,33 +96,22 @@ pub struct BulkWocIngestor {
 impl BulkWocIngestor {
     /// Create a new WhatsOnChain bulk ingestor
     pub fn new(options: BulkWocOptions) -> WalletResult<Self> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(options.timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(&options.user_agent);
+        let api_key_header = match options.api_key {
+            Some(ref key) => Some(reqwest::header::HeaderValue::from_str(key).map_err(|_| {
+                WalletError::InvalidParameter {
+                    parameter: "api_key".to_string(),
+                    must_be: "a valid HTTP header value".to_string(),
+                }
+            })?),
+            None => None,
+        };
 
-        if let Some(ref key) = options.api_key {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(
-                "woc-api-key",
-                reqwest::header::HeaderValue::from_str(key).map_err(|_| {
-                    WalletError::InvalidParameter {
-                        parameter: "api_key".to_string(),
-                        must_be: "a valid HTTP header value".to_string(),
-                    }
-                })?,
-            );
-            builder = builder.default_headers(headers);
-        }
-
-        let client = builder
-            .build()
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let client = crate::utility::http::shared_streaming_http_client()?;
 
         Ok(BulkWocIngestor {
             options,
             client,
+            api_key_header,
             storage: RwLock::new(None),
             chain_info: RwLock::new(None),
         })
@@ -135,6 +125,18 @@ impl BulkWocIngestor {
     /// Create a default testnet ingestor
     pub fn testnet() -> WalletResult<Self> {
         Self::new(BulkWocOptions::testnet())
+    }
+
+    fn get_request(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(self.options.timeout_secs))
+            .header(reqwest::header::USER_AGENT, &self.options.user_agent);
+        if let Some(ref key) = self.api_key_header {
+            req = req.header("woc-api-key", key.clone());
+        }
+        req
     }
 
     /// Get base API URL for the configured chain
@@ -165,8 +167,7 @@ impl BulkWocIngestor {
         debug!("Fetching chain info from: {}", url);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -212,8 +213,7 @@ impl BulkWocIngestor {
         debug!("Fetching header by hash: {}", hash);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -244,8 +244,7 @@ impl BulkWocIngestor {
         debug!("Fetching recent headers");
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -277,8 +276,7 @@ impl BulkWocIngestor {
         debug!("Fetching header file links");
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -344,8 +342,7 @@ impl BulkWocIngestor {
         debug!("Downloading header file: {}", link.file_name);
 
         let response = self
-            .client
-            .get(&link.url)
+            .get_request(&link.url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -454,8 +451,13 @@ impl BulkWocIngestor {
             hash: woc.hash.clone(),
         }
     }
-    /// Stream missing header files directly into attached storage (or return them if no storage is attached).
+
+    /// Stream missing header files directly into attached storage in bounded bulk batches
+    /// (keeping only a small tip window in live storage and in `BulkSyncResult.live_headers`).
     async fn sync_delta_files(&self) -> WalletResult<BulkSyncResult> {
+        const BULK_BATCH_SIZE: usize = 2_000;
+        const LIVE_TIP_WINDOW: u32 = 200;
+
         let links = self.get_header_byte_file_links().await?;
         let storage = self.storage.read().await.clone();
 
@@ -479,6 +481,7 @@ impl BulkWocIngestor {
             false
         };
 
+        let mut bulk_batch: Vec<BlockHeader> = Vec::with_capacity(BULK_BATCH_SIZE);
         let mut returned_headers = Vec::new();
         let mut last_height: Option<u32> = None;
         let mut ingested_count: usize = 0;
@@ -507,9 +510,13 @@ impl BulkWocIngestor {
                 .or(last_height.map(|h| h + 1))
                 .unwrap_or(0);
 
-            let headers = self.parse_headers(&data, start_height);
+            let chunks = data.as_chunks::<80>().0;
+            let file_high = start_height.saturating_add((chunks.len() as u32).saturating_sub(1));
+            let latest_live_cutoff = file_high.saturating_sub(LIVE_TIP_WINDOW);
 
-            for header in headers {
+            for (i, chunk) in chunks.iter().enumerate() {
+                let height = start_height + i as u32;
+                let header = self.deserialize_header(chunk, height);
                 last_height = Some(header.height);
 
                 if !validate_block_header_pow(&header) {
@@ -524,31 +531,59 @@ impl BulkWocIngestor {
                     if covered.iter().any(|c| c.contains(header.height)) {
                         continue;
                     }
-                    let live = LiveBlockHeader {
-                        version: header.version,
-                        previous_hash: header.previous_hash.clone(),
-                        merkle_root: header.merkle_root.clone(),
-                        time: header.time,
-                        bits: header.bits,
-                        nonce: header.nonce,
-                        height: header.height,
-                        hash: header.hash.clone(),
-                        chain_work: String::new(),
-                        is_chain_tip: false,
-                        is_active: false,
-                        header_id: None,
-                        previous_header_id: None,
-                    };
-                    stor.insert_header(live).await?;
-                    ingested_count += 1;
-                    // Keep only the latest file's headers in memory for BulkSyncResult
-                    if link.is_latest {
+                    let use_live = link.is_latest && header.height >= latest_live_cutoff;
+                    if !use_live {
+                        bulk_batch.push(header);
+                        ingested_count += 1;
+                        if bulk_batch.len() >= BULK_BATCH_SIZE {
+                            stor.insert_bulk_headers_batch(&bulk_batch).await?;
+                            bulk_batch.clear();
+                        }
+                    } else {
+                        if !bulk_batch.is_empty() {
+                            stor.insert_bulk_headers_batch(&bulk_batch).await?;
+                            bulk_batch.clear();
+                        }
+                        let live = LiveBlockHeader {
+                            version: header.version,
+                            previous_hash: header.previous_hash.clone(),
+                            merkle_root: header.merkle_root.clone(),
+                            time: header.time,
+                            bits: header.bits,
+                            nonce: header.nonce,
+                            height: header.height,
+                            hash: header.hash.clone(),
+                            chain_work: String::new(),
+                            is_chain_tip: false,
+                            is_active: false,
+                            header_id: None,
+                            previous_header_id: None,
+                        };
+                        stor.insert_header(live).await?;
+                        ingested_count += 1;
                         returned_headers.push(header);
+                        if returned_headers.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                            let excess =
+                                returned_headers.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                            returned_headers.drain(..excess);
+                        }
                     }
                 } else {
                     returned_headers.push(header);
+                    if returned_headers.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                        let excess =
+                            returned_headers.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                        returned_headers.drain(..excess);
+                    }
                 }
             }
+        }
+
+        if !bulk_batch.is_empty() {
+            if let Some(ref stor) = storage {
+                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+            }
+            bulk_batch.clear();
         }
 
         returned_headers.sort_by_key(|h| h.height);
@@ -590,6 +625,8 @@ impl BulkIngestor for BulkWocIngestor {
 
     async fn shutdown(&self) -> WalletResult<()> {
         info!("WOC bulk ingestor shutting down");
+        *self.storage.write().await = None;
+        *self.chain_info.write().await = None;
         Ok(())
     }
 }

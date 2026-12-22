@@ -158,14 +158,19 @@ pub type MysqlTrxInner =
 impl MysqlStorage {
     /// Create a new MySQL storage with a single connection pool.
     pub async fn new_mysql(config: StorageConfig, chain: Chain) -> WalletResult<Self> {
-        use sqlx::mysql::MySqlPoolOptions;
+        use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+        use std::str::FromStr;
+
+        let opts = MySqlConnectOptions::from_str(&config.url)?
+            .statement_cache_capacity(config.statement_cache_capacity);
 
         let pool = MySqlPoolOptions::new()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
             .idle_timeout(config.idle_timeout)
+            .max_lifetime(config.max_lifetime)
             .acquire_timeout(config.connect_timeout)
-            .connect(&config.url)
+            .connect_with(opts)
             .await?;
 
         Ok(Self {
@@ -212,14 +217,19 @@ pub type PgTrxInner =
 impl PgStorage {
     /// Create a new PostgreSQL storage with a single connection pool.
     pub async fn new_postgres(config: StorageConfig, chain: Chain) -> WalletResult<Self> {
-        use sqlx::postgres::PgPoolOptions;
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+        use std::str::FromStr;
+
+        let opts = PgConnectOptions::from_str(&config.url)?
+            .statement_cache_capacity(config.statement_cache_capacity);
 
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections)
             .min_connections(config.min_connections)
             .idle_timeout(config.idle_timeout)
+            .max_lifetime(config.max_lifetime)
             .acquire_timeout(config.connect_timeout)
-            .connect(&config.url)
+            .connect_with(opts)
             .await?;
 
         Ok(Self {

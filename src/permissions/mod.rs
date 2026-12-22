@@ -174,6 +174,7 @@ impl WalletPermissionsManager {
         let mut locks = self.spending_locks.lock().await;
         if locks.len() >= MAX_SPENDING_LOCKS && !locks.contains_key(canonical_originator) {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            crate::utility::maybe_shrink_map(&mut locks);
         }
         locks
             .entry(canonical_originator.to_string())
@@ -997,6 +998,7 @@ impl WalletInterface for WalletPermissionsManager {
                 let mut map = self.pending_actions.lock().await;
                 if map.len() >= MAX_PENDING_ACTIONS && !map.contains_key(&signable.reference) {
                     map.retain(|_, p| now.duration_since(p.created_at) < PENDING_ACTION_TTL);
+                    crate::utility::maybe_shrink_map(&mut map);
                     if map.len() >= MAX_PENDING_ACTIONS {
                         if let Some(oldest_ref) = map
                             .iter()
@@ -1034,7 +1036,10 @@ impl WalletInterface for WalletPermissionsManager {
         let is_admin = self.is_admin(Some(&canonical_orig));
 
         let pending = if is_admin {
-            self.pending_actions.lock().await.remove(&args.reference)
+            let mut map = self.pending_actions.lock().await;
+            let removed = map.remove(&args.reference);
+            crate::utility::maybe_shrink_map(&mut map);
+            removed
         } else {
             let mut map = self.pending_actions.lock().await;
             let entry = map.get(&args.reference).ok_or_else(|| {
@@ -1047,7 +1052,9 @@ impl WalletInterface for WalletPermissionsManager {
                     "Unauthorized sign_action: reference belongs to a different originator (caller: {canonical_orig})"
                 )));
             }
-            map.remove(&args.reference)
+            let removed = map.remove(&args.reference);
+            crate::utility::maybe_shrink_map(&mut map);
+            removed
         };
 
         let reference = args.reference.clone();
@@ -1084,7 +1091,9 @@ impl WalletInterface for WalletPermissionsManager {
         let is_admin = self.is_admin(Some(&canonical_orig));
 
         if is_admin {
-            self.pending_actions.lock().await.remove(&args.reference);
+            let mut map = self.pending_actions.lock().await;
+            map.remove(&args.reference);
+            crate::utility::maybe_shrink_map(&mut map);
         } else {
             let mut map = self.pending_actions.lock().await;
             let entry = map.get(&args.reference).ok_or_else(|| {
@@ -1098,6 +1107,7 @@ impl WalletInterface for WalletPermissionsManager {
                 )));
             }
             map.remove(&args.reference);
+            crate::utility::maybe_shrink_map(&mut map);
         }
 
         self.inner.abort_action(args, Some(&canonical_orig)).await

@@ -654,7 +654,7 @@ impl WalletBuilder {
                 if let Some(token) = self.arcade_callback_token {
                     builder = builder.callback_token(token);
                 }
-                let mut monitor = builder.build()?;
+                let monitor = builder.build()?;
                 monitor.start_tasks()?;
                 tracing::info!("wallet monitor started (default; opt out with without_monitor())");
                 Some(Arc::new(monitor))

@@ -24,7 +24,7 @@ use bsv::wallet::interfaces::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{wallet_error_from_object, WalletError, WalletErrorObject, WalletResult};
 use crate::services::traits::WalletServices;
@@ -295,6 +295,11 @@ pub struct UpdateProvenTxReqWithNewProvenTxResult {
 /// # Type Parameter
 ///
 /// `W` — a `WalletInterface` used for BRC-31 authentication during transport.
+/// Prefer `WalletArc<ProtoWallet>` over `WalletArc<Wallet>` when registering
+/// this client inside a `Wallet`'s own `WalletStorageManager` to avoid
+/// reference cycles. Calling [`WalletStorageProvider::destroy`] drops the
+/// internal `AuthFetch<W>` unconditionally, breaking any cycle even if the
+/// remote RPC fails.
 ///
 /// # Settings caching
 ///
@@ -302,10 +307,12 @@ pub struct UpdateProvenTxReqWithNewProvenTxResult {
 /// `is_available` is a cheap sync check (reads an `AtomicBool`).
 /// `get_settings` returns the cached value or errors if not yet fetched.
 pub struct StorageClient<W: WalletInterface + Clone + Send + Sync + 'static> {
-    /// BRC-31 authenticated HTTP client. `AuthFetch::fetch` takes `&self` and
-    /// manages its own internal synchronization, so callers can issue concurrent
-    /// RPC requests without holding a lock across network `.await` points.
-    auth_fetch: AuthFetch<W>,
+    /// BRC-31 authenticated HTTP client wrapped in an `RwLock<Option<_>>`.
+    /// Concurrent RPC calls take a shared read lock (since `AuthFetch::fetch`
+    /// takes `&self`), while `destroy()` takes a write lock and sets this to
+    /// `None` so any `Arc` cycle through `W` (e.g. `WalletArc<Wallet>`) is
+    /// deterministically broken.
+    auth_fetch: RwLock<Option<AuthFetch<W>>>,
     /// URL of the remote storage server RPC endpoint.
     endpoint_url: String,
     /// Client transport and validation options.
@@ -328,7 +335,7 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
     #[must_use]
     pub fn new(wallet: W, endpoint_url: impl Into<String>) -> Self {
         StorageClient {
-            auth_fetch: AuthFetch::new(wallet),
+            auth_fetch: RwLock::new(Some(AuthFetch::new(wallet))),
             endpoint_url: endpoint_url.into(),
             options: StorageClientOptions::default(),
             next_id: AtomicU64::new(1),
@@ -353,7 +360,7 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let raw = endpoint_url.into();
         let normalized = normalize_storage_endpoint_url(&raw)?;
         Ok(StorageClient {
-            auth_fetch: AuthFetch::new(wallet),
+            auth_fetch: RwLock::new(Some(AuthFetch::new(wallet))),
             endpoint_url: normalized,
             options,
             next_id: AtomicU64::new(1),
@@ -386,11 +393,15 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> StorageClient<W> {
         let mut headers = HashMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
 
+        let auth_guard = self.auth_fetch.read().await;
+        let auth_fetch = auth_guard.as_ref().ok_or_else(|| {
+            WalletError::InvalidOperation("StorageClient has been destroyed".to_string())
+        })?;
+
         let timeout = self.options.request_timeout;
         let response = tokio::time::timeout(
             timeout,
-            self.auth_fetch
-                .fetch(&url, "POST", Some(body_bytes), Some(headers)),
+            auth_fetch.fetch(&url, "POST", Some(body_bytes), Some(headers)),
         )
         .await
         .map_err(|_| {
@@ -562,7 +573,14 @@ impl<W: WalletInterface + Clone + Send + Sync + 'static> WalletStorageProvider
     }
 
     async fn destroy(&self) -> WalletResult<()> {
-        self.rpc_call_void("destroy", vec![]).await
+        let rpc_res = self.rpc_call_void("destroy", vec![]).await;
+        // Always release local state and drop `AuthFetch<W>` even if the remote
+        // RPC fails or times out, breaking any `Arc` reference cycle when `W`
+        // wraps a `Wallet` holding this `StorageClient`.
+        *self.settings.lock().await = None;
+        self.settings_cached.store(false, Ordering::Release);
+        *self.auth_fetch.write().await = None;
+        rpc_res
     }
 
     // -----------------------------------------------------------------------

@@ -204,19 +204,17 @@ impl WalletMonitorTask for TaskNewHeader {
                     "reorg header: {} {} (replaced {})",
                     current_header.height, current_header.hash, old.hash
                 );
-                // Queue the replaced header for TaskReorg processing.
+                // Queue the replaced header for TaskReorg processing (F-09: bounded & deduplicated).
                 if let Some(ref queue_arc) = self.deactivated_headers {
                     let mut queue = queue_arc.lock().await;
-                    let already = queue
-                        .iter()
-                        .any(|d| d.header.height == old.height && d.header.hash == old.hash);
-                    if !already {
-                        queue.push(DeactivatedHeader {
+                    crate::monitor::push_deactivated_header(
+                        &mut queue,
+                        DeactivatedHeader {
                             when_msecs: now_msecs(),
                             tries: 0,
                             header: old.clone(),
-                        });
-                    }
+                        },
+                    );
                 }
                 self.header = Some(current_header.clone());
             }

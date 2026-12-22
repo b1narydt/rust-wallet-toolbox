@@ -85,7 +85,8 @@ impl LivePollingOptions {
 /// Simple and reliable, suitable for most use cases.
 pub struct LivePollingIngestor {
     options: LivePollingOptions,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
+    api_key_header: Option<reqwest::header::HeaderValue>,
     storage: Arc<RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>>,
 
     /// Whether the ingestor is currently running
@@ -121,30 +122,21 @@ impl Drop for LivePollingIngestor {
 impl LivePollingIngestor {
     /// Create a new polling live ingestor
     pub fn new(options: LivePollingOptions) -> WalletResult<Self> {
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(options.timeout_secs))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(&options.user_agent);
-
-        if let Some(ref key) = options.api_key {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(
-                "woc-api-key",
+        let api_key_header = match options.api_key {
+            Some(ref key) => Some(
                 reqwest::header::HeaderValue::from_str(key)
                     .map_err(|_| WalletError::Internal("Invalid API key".to_string()))?,
-            );
-            builder = builder.default_headers(headers);
-        }
+            ),
+            None => None,
+        };
 
-        let client = builder
-            .build()
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let client = crate::utility::http::shared_streaming_http_client()?;
         let (sender, _) = broadcast::channel(100);
 
         Ok(LivePollingIngestor {
             options,
             client,
+            api_key_header,
             storage: Arc::new(RwLock::new(None)),
             running: Arc::new(AtomicBool::new(false)),
             sender,
@@ -166,6 +158,18 @@ impl LivePollingIngestor {
         Self::new(LivePollingOptions::testnet())
     }
 
+    fn get_request(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self
+            .client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(self.options.timeout_secs))
+            .header(reqwest::header::USER_AGENT, &self.options.user_agent);
+        if let Some(ref key) = self.api_key_header {
+            req = req.header("woc-api-key", key.clone());
+        }
+        req
+    }
+
     /// Get base API URL for the configured chain
     fn api_url(&self) -> &'static str {
         match self.options.chain {
@@ -182,8 +186,7 @@ impl LivePollingIngestor {
         debug!("Polling for recent headers: {}", url);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -205,8 +208,7 @@ impl LivePollingIngestor {
         debug!("Fetching header by hash: {}", hash);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::NetworkChain(e.to_string()))?;
@@ -316,10 +318,11 @@ impl LivePollingIngestor {
                     }
                 }
 
-                // Add to live headers (newest first)
+                // Add to bounded live headers window (newest first)
                 {
                     let mut live = live_headers.write().await;
                     live.insert(0, header);
+                    live.truncate(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
                 }
 
                 // Broadcast to subscribers
@@ -367,14 +370,18 @@ impl LiveIngestor for LivePollingIngestor {
         }
         self.running.store(true, Ordering::SeqCst);
 
-        // Wrap the existing headers in Arc<RwLock<>> for the polling loop
-        let headers_arc = Arc::new(RwLock::new(live_headers.clone()));
+        // Wrap only the bounded tail of existing headers for the polling loop
+        let start = live_headers
+            .len()
+            .saturating_sub(crate::chaintracks::MAX_LIVE_HEADER_CACHE);
+        let headers_arc = Arc::new(RwLock::new(live_headers[start..].to_vec()));
 
         // Clone self into Arc for the spawned task (with a fresh empty task_handle
         // so the spawned task never owns or drops its own JoinHandle).
         let self_arc = Arc::new(LivePollingIngestor {
             options: self.options.clone(),
-            client: self.client.clone(),
+            client: self.client,
+            api_key_header: self.api_key_header.clone(),
             storage: self.storage.clone(),
             running: self.running.clone(),
             sender: self.sender.clone(),
@@ -396,10 +403,16 @@ impl LiveIngestor for LivePollingIngestor {
         // Wait for initial poll
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-        // Copy any new headers back
+        // Copy bounded recent headers back
         let updated = headers_arc.read().await;
         live_headers.clear();
-        live_headers.extend(updated.iter().cloned());
+        live_headers.extend(
+            updated
+                .iter()
+                .take(crate::chaintracks::MAX_LIVE_HEADER_CACHE)
+                .cloned(),
+        );
+        crate::utility::maybe_shrink_vec(live_headers);
 
         Ok(())
     }
@@ -431,7 +444,9 @@ impl LiveIngestor for LivePollingIngestor {
     }
 
     async fn shutdown(&self) -> WalletResult<()> {
-        self.stop_listening().await
+        let res = self.stop_listening().await;
+        *self.storage.write().await = None;
+        res
     }
 }
 

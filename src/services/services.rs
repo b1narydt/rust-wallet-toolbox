@@ -1450,11 +1450,24 @@ impl Services {
         )
         .await?;
 
-        // Merge into cache and refresh per-currency timestamps
+        // Merge into cache and refresh per-currency timestamps (F-13: bounded cap).
+        const MAX_FIAT_CURRENCIES: usize = 512;
         let fetched_at = Utc::now();
         let mut cached = self.fiat_exchange_rates.lock().await;
         let mut timestamps = self.fiat_rate_timestamps.lock().await;
         for (currency, rate) in &fetched.rates {
+            if cached.rates.len() >= MAX_FIAT_CURRENCIES && !cached.rates.contains_key(currency) {
+                let oldest = timestamps
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "USD")
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                    .or_else(|| cached.rates.keys().find(|k| k.as_str() != "USD").cloned());
+                if let Some(evict_key) = oldest {
+                    cached.rates.remove(&evict_key);
+                    timestamps.remove(&evict_key);
+                }
+            }
             cached.rates.insert(currency.clone(), *rate);
             timestamps.insert(currency.clone(), fetched_at);
         }

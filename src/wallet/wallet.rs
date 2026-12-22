@@ -4,7 +4,7 @@
 //! that wires together the signer, storage, and ProtoWallet subsystems. Every method
 //! follows the validate-delegate-postprocess pattern from the TS reference.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 
@@ -14,7 +14,6 @@ use bsv::primitives::public_key::PublicKey;
 use bsv::primitives::signature::Signature;
 use bsv::primitives::symmetric_key::SymmetricKey;
 use bsv::services::overlay_tools::LookupResolver;
-use bsv::transaction::beef_party::BeefParty;
 use bsv::wallet::error::WalletError as SdkWalletError;
 use bsv::wallet::interfaces::{
     AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AcquisitionProtocol,
@@ -105,8 +104,8 @@ pub struct Wallet {
     /// Protocol wallet providing default WalletInterface implementations.
     pub proto: ProtoWallet,
 
-    // BeefParty state
-    beef: tokio::sync::Mutex<BeefParty>,
+    // Bounded BeefParty state (F-03)
+    beef: tokio::sync::Mutex<crate::wallet::beef_helpers::BoundedBeefParty>,
     /// Whether to include all source transactions in BEEF output.
     pub include_all_source_transactions: bool,
     /// Whether to automatically add known txids from storage.
@@ -115,11 +114,6 @@ pub struct Wallet {
     pub return_txid_only: bool,
     /// Self-trust configuration for signed operations.
     pub trust_self: Option<TrustSelf>,
-    // Stored for future BEEF-party operations; currently only referenced at
-    // construction time via `BeefParty::new(...)`. Kept to preserve the
-    // identity used to construct `beef` so later operations can rebind it.
-    #[allow(dead_code)]
-    user_party: String,
 
     // Overlay discovery cache
     overlay_cache: OverlayCache,
@@ -135,6 +129,27 @@ pub struct Wallet {
     /// and `signAction` reads. A delegated custody backend goes *inside* it (see
     /// [`WalletArgs::signing_provider`]) — never alongside it.
     signer: DefaultWalletSigner,
+}
+
+/// Share a single default `LookupResolver` per network so every `Wallet`
+/// construction does not allocate a fresh `reqwest::Client` / TLS root store (F-07).
+fn shared_default_lookup_resolver(
+    network: bsv::services::overlay_tools::Network,
+) -> Arc<LookupResolver> {
+    static MAINNET: OnceLock<Arc<LookupResolver>> = OnceLock::new();
+    static TESTNET: OnceLock<Arc<LookupResolver>> = OnceLock::new();
+    match network {
+        bsv::services::overlay_tools::Network::Mainnet => Arc::clone(MAINNET.get_or_init(|| {
+            Arc::new(LookupResolver::for_network(
+                bsv::services::overlay_tools::Network::Mainnet,
+            ))
+        })),
+        _ => Arc::clone(TESTNET.get_or_init(|| {
+            Arc::new(LookupResolver::for_network(
+                bsv::services::overlay_tools::Network::Testnet,
+            ))
+        })),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,8 +184,8 @@ impl Wallet {
         let root_pub_hex = args.key_deriver.root_key().to_public_key().to_der_hex();
         let user_party = format!("user {root_pub_hex}");
 
-        // Initialize BeefParty
-        let beef = BeefParty::new([user_party.clone()]);
+        // Initialize bounded BeefParty (F-03)
+        let beef = crate::wallet::beef_helpers::BoundedBeefParty::new(user_party);
 
         // Wire services into signer and verify chain alignment (F-11).
         let services_for_signer = args.services.clone().ok_or_else(|| {
@@ -233,7 +248,6 @@ impl Wallet {
             auto_known_txids: false,
             return_txid_only: false,
             trust_self: Some(TrustSelf::Known),
-            user_party,
             overlay_cache: OverlayCache::new(),
             // TS builds one from the chain when the caller supplies none
             // (Wallet.ts: `args.lookupResolver || new LookupResolver({...})`),
@@ -243,7 +257,7 @@ impl Wallet {
             // WalletBuilder, which had no way to set it.
             lookup_resolver: args
                 .lookup_resolver
-                .or_else(|| Some(Arc::new(LookupResolver::for_network(resolver_network)))),
+                .or_else(|| Some(shared_default_lookup_resolver(resolver_network))),
             random_vals: None,
             signer,
         })
@@ -353,14 +367,18 @@ impl Wallet {
         Ok(result.public_key.to_der_hex())
     }
 
-    /// Destroy the wallet: clears caches and pending sign actions, destroys
-    /// storage, and destroys the privileged key manager if present (F-21).
+    /// Destroy the wallet: stops and destroys the background monitor (if present),
+    /// clears caches and pending sign actions, destroys storage, and destroys the
+    /// privileged key manager if present (F-01, F-03, F-21).
     pub async fn destroy(&self) -> Result<(), WalletError> {
+        if let Some(ref monitor) = self.monitor {
+            monitor.destroy().await;
+        }
         self.overlay_cache.clear().await;
         self.signer.clear_pending_sign_actions().await;
         {
             let mut beef = self.beef.lock().await;
-            *beef = BeefParty::new([self.user_party.clone()]);
+            beef.reset();
         }
         self.storage.destroy().await?;
         if let Some(ref pkm) = self.privileged_key_manager {
@@ -1954,7 +1972,7 @@ impl WalletInterface for Wallet {
             let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_beef(
                 beef_bytes,
-                &beef_lock,
+                &beef_lock.party,
                 self.return_txid_only,
             )?;
             *beef_bytes = verified;
@@ -2187,9 +2205,10 @@ impl ContextualWallet for Wallet {
         if self.auto_known_txids {
             let mut beef_lock = self.beef.lock().await;
             let known = crate::wallet::beef_helpers::get_known_txids(
-                &mut beef_lock,
+                &mut beef_lock.party,
                 options.known_txids.as_deref(),
             );
+            beef_lock.sync_and_evict();
             options.known_txids = (!known.is_empty()).then_some(known);
         }
 
@@ -2303,27 +2322,23 @@ impl ContextualWallet for Wallet {
             },
         };
 
-        // Merge result beef into BeefParty
-        if let Some(ref tx_bytes) = result.tx {
+        // Merge result beef into bounded BeefParty, verify txid-only entries, then enforce cap (F-03)
+        if let Some(ref mut tx_bytes) = result.tx {
             let mut beef_lock = self.beef.lock().await;
             if let Ok(beef) =
-                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(tx_bytes))
+                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(&*tx_bytes))
             {
-                if let Err(e) = beef_lock.beef.merge_beef(&beef) {
+                if let Err(e) = beef_lock.merge_beef(&beef) {
                     tracing::warn!("BeefParty merge failed: {e}");
                 }
             }
-        }
-
-        // Verify returned txid-only if applicable (F-10: pass known_txids)
-        if let Some(ref mut tx_bytes) = result.tx {
-            let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_atomic_beef(
                 tx_bytes,
-                &beef_lock,
+                &beef_lock.party,
                 self.return_txid_only,
                 options.known_txids.as_deref(),
             )?;
+            beef_lock.evict_to_budget();
             *tx_bytes = verified;
         }
 
@@ -2429,27 +2444,23 @@ impl ContextualWallet for Wallet {
                 .then_some(signer_result.send_with_results),
         };
 
-        // F-10: Merge signed result BEEF into BeefParty before verifying txid-only entries.
-        if let Some(ref tx_bytes) = result.tx {
+        // F-03 / F-10: Merge signed result BEEF into bounded BeefParty, verify txid-only entries, then enforce cap.
+        if let Some(ref mut tx_bytes) = result.tx {
             let mut beef_lock = self.beef.lock().await;
             if let Ok(beef) =
-                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(tx_bytes))
+                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(&*tx_bytes))
             {
-                if let Err(e) = beef_lock.beef.merge_beef(&beef) {
+                if let Err(e) = beef_lock.merge_beef(&beef) {
                     tracing::warn!("BeefParty merge failed in signAction: {e}");
                 }
             }
-        }
-
-        // Verify returned txid-only if applicable
-        if let Some(ref mut tx_bytes) = result.tx {
-            let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_atomic_beef(
                 tx_bytes,
-                &beef_lock,
+                &beef_lock.party,
                 self.return_txid_only,
                 None,
             )?;
+            beef_lock.evict_to_budget();
             *tx_bytes = verified;
         }
 

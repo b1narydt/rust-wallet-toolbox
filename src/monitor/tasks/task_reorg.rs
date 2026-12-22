@@ -9,7 +9,6 @@
 //! are never missed), canonically validating replacement proofs, and persisting
 //! durable `"ReorgRecovery"` checkpoints in `monitor_events`.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -249,15 +248,11 @@ impl TaskReorg {
                     self.last_swept_tip = cp.last_swept_tip;
                     if !cp.pending_headers.is_empty() {
                         let mut queue = self.deactivated_headers.lock().await;
-                        let existing_keys: HashSet<(u32, String)> = queue
-                            .iter()
-                            .map(|h| (h.header.height, h.header.hash.clone()))
-                            .collect();
                         for persisted in cp.pending_headers {
-                            let key = (persisted.height, persisted.hash.clone());
-                            if !existing_keys.contains(&key) {
-                                queue.push(DeactivatedHeader::from(persisted));
-                            }
+                            crate::monitor::push_deactivated_header(
+                                &mut queue,
+                                DeactivatedHeader::from(persisted),
+                            );
                         }
                     }
                     break;
@@ -482,13 +477,11 @@ impl TaskReorg {
                             height, ptx.txid
                         ));
                         if !self.reprove_single(ptx, log).await {
-                            // Queue a synthetic deactivated header so durable checkpoint retries it.
+                            // Queue a synthetic deactivated header so durable checkpoint retries it (F-09: bounded).
                             let mut queue = self.deactivated_headers.lock().await;
-                            let already = queue.iter().any(|h| {
-                                h.header.height == height && h.header.hash == ptx.block_hash
-                            });
-                            if !already {
-                                queue.push(DeactivatedHeader {
+                            crate::monitor::push_deactivated_header(
+                                &mut queue,
+                                DeactivatedHeader {
                                     when_msecs: now_msecs(),
                                     tries: 0,
                                     header: BlockHeader {
@@ -501,8 +494,8 @@ impl TaskReorg {
                                         height,
                                         hash: ptx.block_hash.clone(),
                                     },
-                                });
-                            }
+                                },
+                            );
                         }
                     }
                 }
@@ -547,6 +540,7 @@ impl WalletMonitorTask for TaskReorg {
                 }
             }
             *queue = remaining;
+            crate::utility::maybe_shrink_vec(&mut queue);
         }
 
         let sweep_due = self.recent_depth > 0
@@ -581,10 +575,17 @@ impl WalletMonitorTask for TaskReorg {
                 }
             }
             *queue = remaining;
+            crate::utility::maybe_shrink_vec(&mut queue);
         }
 
         let chain_tracker = self.services.get_chain_tracker().await.ok();
         let mut checkpoint_dirty = false;
+        // Hard terminal retry ceiling to prevent infinite re-queue loops during
+        // permanent provider outages or unrecoverable orphan headers (F-09).
+        let hard_retry_limit = self
+            .max_retries
+            .saturating_mul(4)
+            .max(self.max_retries.max(1));
 
         while let Some(header) = self.process.pop() {
             checkpoint_dirty = true;
@@ -600,13 +601,40 @@ impl WalletMonitorTask for TaskReorg {
                 Ok(txs) => txs,
                 Err(e) => {
                     log.push_str(&format!("    error finding proven txs: {e}\n"));
-                    // Re-queue on storage error so work is not dropped.
-                    let mut queue = self.deactivated_headers.lock().await;
-                    queue.push(DeactivatedHeader {
-                        header: header.header,
-                        when_msecs: now_msecs(),
-                        tries: header.tries + 1,
-                    });
+                    let next_tries = header.tries.saturating_add(1);
+                    if next_tries < hard_retry_limit {
+                        let backoff_ms = ONE_SECOND
+                            .saturating_mul(1u64 << next_tries.min(10))
+                            .min(ONE_MINUTE * 15);
+                        let mut queue = self.deactivated_headers.lock().await;
+                        crate::monitor::push_deactivated_header(
+                            &mut queue,
+                            DeactivatedHeader {
+                                header: header.header,
+                                when_msecs: now_msecs().saturating_add(backoff_ms),
+                                tries: next_tries,
+                            },
+                        );
+                    } else {
+                        log.push_str(&format!(
+                            "    hard retry ceiling {} reached after storage error; moving header height={} hash={} to dead-letter event\n",
+                            hard_retry_limit, header.header.height, header.header.hash
+                        ));
+                        let dl_now = chrono::Utc::now().naive_utc();
+                        let _ = self
+                            .storage
+                            .insert_monitor_event(&MonitorEvent {
+                                created_at: dl_now,
+                                updated_at: dl_now,
+                                id: 0,
+                                event: "ReorgRecoveryDeadLetter".to_string(),
+                                details: Some(format!(
+                                    "height={} hash={} tries={} error={e}",
+                                    header.header.height, header.header.hash, next_tries
+                                )),
+                            })
+                            .await;
+                    }
                     continue;
                 }
             };
@@ -630,25 +658,58 @@ impl WalletMonitorTask for TaskReorg {
                 }
             }
 
-            // Retain unresolved headers in durable recovery rather than silently dropping them.
+            // Retain unresolved headers in durable recovery with backoff up to
+            // the hard terminal retry ceiling, then dead-letter rather than looping forever (F-09).
             if unavailable_count > 0 {
                 let next_tries = header.tries.saturating_add(1);
-                if next_tries >= self.max_retries {
+                if next_tries >= hard_retry_limit {
                     log.push_str(&format!(
-                        "    retry threshold {} reached (tries={}) — retaining in durable ReorgRecovery checkpoint with backoff\n",
-                        self.max_retries, next_tries
+                        "    hard retry ceiling {} reached (tries={}) — moving header height={} hash={} to dead-letter event\n",
+                        hard_retry_limit, next_tries, header.header.height, header.header.hash
                     ));
+                    let dl_now = chrono::Utc::now().naive_utc();
+                    let _ = self
+                        .storage
+                        .insert_monitor_event(&MonitorEvent {
+                            created_at: dl_now,
+                            updated_at: dl_now,
+                            id: 0,
+                            event: "ReorgRecoveryDeadLetter".to_string(),
+                            details: Some(format!(
+                                "height={} hash={} tries={} unavailable_txs={}",
+                                header.header.height,
+                                header.header.hash,
+                                next_tries,
+                                unavailable_count
+                            )),
+                        })
+                        .await;
                 } else {
-                    log.push_str("    retrying...\n");
+                    let backoff_ms = if next_tries >= self.max_retries {
+                        log.push_str(&format!(
+                            "    retry threshold {} reached (tries={}) — retaining in durable ReorgRecovery checkpoint with backoff\n",
+                            self.max_retries, next_tries
+                        ));
+                        ONE_SECOND
+                            .saturating_mul(1u64 << (next_tries - self.max_retries).min(10))
+                            .min(ONE_MINUTE * 15)
+                    } else {
+                        log.push_str("    retrying...\n");
+                        0
+                    };
+                    let mut queue = self.deactivated_headers.lock().await;
+                    crate::monitor::push_deactivated_header(
+                        &mut queue,
+                        DeactivatedHeader {
+                            header: header.header,
+                            when_msecs: now_msecs().saturating_add(backoff_ms),
+                            tries: next_tries,
+                        },
+                    );
                 }
-                let mut queue = self.deactivated_headers.lock().await;
-                queue.push(DeactivatedHeader {
-                    header: header.header,
-                    when_msecs: now_msecs(),
-                    tries: next_tries,
-                });
             }
         }
+        crate::utility::maybe_shrink_vec(&mut self.process);
 
         // Run periodic recent-height sweep when a ChainTracker is available.
         let sweep_due = self.recent_depth > 0
@@ -752,5 +813,37 @@ mod tests {
         assert_eq!(restored.header.height, 800_000);
         assert_eq!(restored.header.hash, "33".repeat(32));
         assert_eq!(restored.tries, 2);
+    }
+
+    #[test]
+    fn test_push_deactivated_header_dedups_and_enforces_cap() {
+        let mut queue = Vec::new();
+        for i in 0..(crate::monitor::MAX_DEACTIVATED_HEADERS + 128) {
+            let dh = DeactivatedHeader {
+                header: BlockHeader {
+                    version: 1,
+                    previous_hash: "00".repeat(32),
+                    merkle_root: "11".repeat(32),
+                    time: 1_700_000_000 + i as u32,
+                    bits: 0x1d00ffff,
+                    nonce: i as u32,
+                    height: i as u32,
+                    hash: format!("{i:064x}"),
+                },
+                when_msecs: 1_700_000_000_000 + i as u64,
+                tries: 0,
+            };
+            crate::monitor::push_deactivated_header(&mut queue, dh.clone());
+            // Pushing the same block hash again must deduplicate without growing queue.
+            crate::monitor::push_deactivated_header(&mut queue, dh);
+        }
+
+        assert_eq!(queue.len(), crate::monitor::MAX_DEACTIVATED_HEADERS);
+        // Oldest 128 headers were evicted; newest header is retained.
+        assert_eq!(queue.first().unwrap().header.height, 128);
+        assert_eq!(
+            queue.last().unwrap().header.height as usize,
+            crate::monitor::MAX_DEACTIVATED_HEADERS + 127
+        );
     }
 }
