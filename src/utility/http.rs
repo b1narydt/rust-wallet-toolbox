@@ -32,7 +32,7 @@ pub const MAX_RAW_TX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_BULK_HEADERS_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum idle keep-alive connections retained per host in pooled HTTP clients.
-pub const DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+pub const DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 32;
 
 /// Maximum duration an idle keep-alive connection is retained in the pool.
 pub const DEFAULT_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);

@@ -24,8 +24,9 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 /// Process-wide semaphore bounding concurrent Argon2id key derivations.
 ///
 /// Each Argon2id invocation allocates ~64 MiB of working memory (OWASP
-/// interactive parameters). Capping concurrency to `(cpus / 2).clamp(2, 4)`
-/// prevents unbounded RAM spikes under burst authentication load.
+/// interactive parameters). Capping concurrency to `(cpus / 2).clamp(2, 8)`
+/// prevents unbounded RAM spikes under burst authentication load while
+/// scaling throughput on multi-core pods.
 static ARGON2_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 /// Maximum time an auth request waits for an Argon2id derivation slot.
@@ -37,7 +38,7 @@ pub(crate) fn argon2_semaphore() -> &'static Arc<Semaphore> {
         let permits = std::thread::available_parallelism()
             .map(|n| n.get() / 2)
             .unwrap_or(2)
-            .clamp(2, 4);
+            .clamp(2, 8);
         Arc::new(Semaphore::new(permits))
     })
 }
@@ -1504,8 +1505,8 @@ mod tests {
 
         let max_permits = argon2_semaphore().available_permits();
         assert!(
-            (2..=4).contains(&max_permits),
-            "expected 2..=4 Argon2 permits, got {max_permits}"
+            (2..=8).contains(&max_permits),
+            "expected 2..=8 Argon2 permits, got {max_permits}"
         );
 
         let active = Arc::new(AtomicUsize::new(0));

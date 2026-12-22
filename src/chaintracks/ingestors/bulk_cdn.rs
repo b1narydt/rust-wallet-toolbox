@@ -389,7 +389,7 @@ impl BulkCdnIngestor {
     /// Synchronize missing height ranges from CDN files into attached storage,
     /// streaming one file at a time in bounded batches so peak RAM stays flat.
     async fn sync_missing_files(&self) -> WalletResult<BulkSyncResult> {
-        const BULK_BATCH_SIZE: usize = 2_000;
+        const BULK_BATCH_SIZE: usize = 10_000;
         const LIVE_TIP_WINDOW: u32 = 200;
 
         let listing = self.fetch_file_listing().await?;

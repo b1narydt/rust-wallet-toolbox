@@ -270,19 +270,68 @@ impl BoundedBeefParty {
         }
     }
 
-    /// Estimate the in-memory footprint of a single `BeefTx`.
+    /// Serialized Bitcoin VarInt byte length.
+    #[inline]
+    fn varint_len(n: usize) -> usize {
+        if n < 0xfd {
+            1
+        } else if n <= 0xffff {
+            3
+        } else if n <= 0xffff_ffff {
+            5
+        } else {
+            9
+        }
+    }
+
+    /// Zero-allocation serialized byte length of a parsed Bitcoin script.
+    #[inline]
+    fn script_serialized_len(script: &bsv::script::script::Script) -> usize {
+        script
+            .chunks()
+            .iter()
+            .fold(0usize, |acc, chunk| acc.saturating_add(chunk.len()))
+    }
+
+    /// Zero-allocation O(inputs + outputs) exact serialized byte length of a
+    /// [`bsv::transaction::transaction::Transaction`], avoiding heap allocation
+    /// and full wire serialization on every BEEF merge.
+    fn estimate_tx_serialized_bytes(tx: &bsv::transaction::transaction::Transaction) -> usize {
+        // version (4) + lock_time (4) + varint(inputs.len) + varint(outputs.len)
+        let mut total = 8usize
+            .saturating_add(Self::varint_len(tx.inputs.len()))
+            .saturating_add(Self::varint_len(tx.outputs.len()));
+
+        for input in &tx.inputs {
+            let script_len = input
+                .unlocking_script
+                .as_ref()
+                .map_or(0, |s| Self::script_serialized_len(s));
+            // prev_txid (32) + vout (4) + sequence (4) + varint(script_len) + script
+            total = total
+                .saturating_add(40)
+                .saturating_add(Self::varint_len(script_len))
+                .saturating_add(script_len);
+        }
+
+        for output in &tx.outputs {
+            let script_len = Self::script_serialized_len(&output.locking_script);
+            // satoshis (8) + varint(script_len) + script
+            total = total
+                .saturating_add(8)
+                .saturating_add(Self::varint_len(script_len))
+                .saturating_add(script_len);
+        }
+
+        total
+    }
+
+    /// Estimate the in-memory footprint of a single `BeefTx` without allocating.
     fn estimate_btx_bytes(btx: &bsv::transaction::beef_tx::BeefTx) -> usize {
-        let tx_bytes = match btx.tx {
-            Some(ref tx) => {
-                let mut raw = Vec::new();
-                if tx.to_binary(&mut raw).is_ok() {
-                    raw.len()
-                } else {
-                    256
-                }
-            }
-            None => 0,
-        };
+        let tx_bytes = btx
+            .tx
+            .as_ref()
+            .map_or(0, Self::estimate_tx_serialized_bytes);
         btx.txid.len().saturating_add(tx_bytes).saturating_add(64)
     }
 
@@ -300,6 +349,7 @@ impl BoundedBeefParty {
     }
 
     /// Approximate total in-memory bytes held by this bounded BEEF cache.
+    #[cfg(test)]
     pub(crate) fn approx_bytes(&self) -> usize {
         self.total_tx_bytes
             .saturating_add(self.estimate_bumps_bytes())
@@ -358,20 +408,62 @@ impl BoundedBeefParty {
     /// Evict oldest transactions until both `max_txs` and `max_bytes` budgets
     /// are satisfied, compact unreferenced BUMPs, and hysteretically shrink
     /// backing allocations (F-03, F-12).
+    ///
+    /// Batches all evicted txids and performs a single O(N) `retain()` pass
+    /// instead of scanning `beef.txs` on every popped entry.
     pub(crate) fn evict_to_budget(&mut self) {
-        let mut evicted_any = false;
-        while self.party.beef.txs.len() > self.max_txs || self.approx_bytes() > self.max_bytes {
+        let mut remaining_txs = self.party.beef.txs.len();
+        let bumps_bytes = self.estimate_bumps_bytes();
+        let mut evicted: Vec<String> = Vec::new();
+
+        while remaining_txs > self.max_txs
+            || self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes
+        {
             let Some(oldest) = self.tx_order.pop_front() else {
-                // Defensive fallback if `txs` ever drifted from `tx_order`.
-                if let Some(first_txid) = self.party.beef.txs.first().map(|t| t.txid.clone()) {
-                    self.remove_txid_inner(&first_txid);
-                    evicted_any = true;
-                    continue;
-                }
                 break;
             };
-            self.remove_txid_inner(&oldest);
-            evicted_any = true;
+            if let Some(sz) = self.tx_sizes.remove(&oldest) {
+                self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
+                remaining_txs = remaining_txs.saturating_sub(1);
+            }
+            evicted.push(oldest);
+        }
+
+        let mut evicted_any = !evicted.is_empty();
+        if evicted.len() == 1 {
+            let target = evicted[0].as_str();
+            self.party.beef.txs.retain(|btx| btx.txid != target);
+        } else if evicted.len() > 1 {
+            let evicted_set: std::collections::HashSet<&str> =
+                evicted.iter().map(String::as_str).collect();
+            self.party
+                .beef
+                .txs
+                .retain(|btx| !evicted_set.contains(btx.txid.as_str()));
+        }
+
+        // Defensive fallback if `beef.txs` ever drifted from `tx_order`.
+        if self.tx_order.is_empty()
+            && !self.party.beef.txs.is_empty()
+            && (self.party.beef.txs.len() > self.max_txs
+                || self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes)
+        {
+            let total = self.party.beef.txs.len();
+            let mut drop_count = 0usize;
+            while total - drop_count > self.max_txs
+                || (drop_count < total
+                    && self.total_tx_bytes.saturating_add(bumps_bytes) > self.max_bytes)
+            {
+                let txid = &self.party.beef.txs[drop_count].txid;
+                if let Some(sz) = self.tx_sizes.remove(txid) {
+                    self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
+                }
+                drop_count += 1;
+            }
+            if drop_count > 0 {
+                self.party.beef.txs.drain(..drop_count);
+                evicted_any = true;
+            }
         }
 
         if evicted_any {
@@ -381,13 +473,6 @@ impl BoundedBeefParty {
             crate::utility::maybe_shrink_deque(&mut self.tx_order);
             crate::utility::maybe_shrink_map(&mut self.tx_sizes);
         }
-    }
-
-    fn remove_txid_inner(&mut self, txid: &str) {
-        if let Some(sz) = self.tx_sizes.remove(txid) {
-            self.total_tx_bytes = self.total_tx_bytes.saturating_sub(sz);
-        }
-        self.party.beef.txs.retain(|btx| btx.txid != txid);
     }
 
     /// Drop any BUMP merkle paths no longer referenced by remaining `BeefTx`s
@@ -587,5 +672,81 @@ mod tests {
         assert_eq!(bounded.total_tx_bytes, 0);
         assert_eq!(bounded.tx_order.capacity(), 0);
         assert_eq!(bounded.tx_sizes.capacity(), 0);
+    }
+
+    #[test]
+    fn estimate_tx_serialized_bytes_matches_to_binary() {
+        use bsv::script::unlocking_script::UnlockingScript;
+        use bsv::transaction::transaction_input::TransactionInput;
+
+        let mut tx = Transaction::new();
+        tx.add_input(TransactionInput {
+            source_transaction: None,
+            source_txid: Some("aa".repeat(32)),
+            source_output_index: 0,
+            unlocking_script: Some(UnlockingScript::from_binary(&[0x51; 107])),
+            sequence: 0xffff_ffff,
+        })
+        .expect("input 1");
+        tx.add_input(TransactionInput {
+            source_transaction: None,
+            source_txid: Some("bb".repeat(32)),
+            source_output_index: 1,
+            unlocking_script: None,
+            sequence: 0xffff_fffe,
+        })
+        .expect("input 2");
+        tx.add_output(TransactionOutput {
+            satoshis: Some(5000),
+            locking_script: LockingScript::from_binary(&[0x76, 0xa9, 0x14, 0x00, 0x88, 0xac]),
+            change: false,
+        })
+        .expect("output 1");
+        // Large locking script (> 0xfd bytes) to exercise 3-byte varint length prefix.
+        let mut large_script = vec![0x6a, 0x4d, 0x2c, 0x01]; // OP_RETURN OP_PUSHDATA2 300
+        large_script.extend(std::iter::repeat_n(0x42u8, 300));
+        tx.add_output(TransactionOutput {
+            satoshis: Some(0),
+            locking_script: LockingScript::from_binary(&large_script),
+            change: false,
+        })
+        .expect("output 2");
+
+        let mut raw = Vec::new();
+        tx.to_binary(&mut raw).expect("serialize tx");
+        assert_eq!(
+            BoundedBeefParty::estimate_tx_serialized_bytes(&tx),
+            raw.len(),
+            "zero-alloc estimate must match serialized wire length"
+        );
+    }
+
+    #[test]
+    fn bounded_beef_party_bulk_eviction_batches_single_pass() {
+        let mut bounded = BoundedBeefParty::with_limits("user test".to_string(), 1000, 1024 * 1024);
+        let mut txids = Vec::with_capacity(100);
+        for i in 0..100u64 {
+            let tx = simple_tx(5000 + i);
+            let txid = tx.id().unwrap();
+            let mut raw = Vec::new();
+            tx.to_binary(&mut raw).unwrap();
+            let mut beef = Beef::new(BEEF_V2);
+            beef.merge_raw_tx(&raw, None).unwrap();
+            bounded.merge_beef(&beef).unwrap();
+            txids.push(txid);
+        }
+        assert_eq!(bounded.party.beef.txs.len(), 100);
+
+        // Shrink budget to 10 in one shot so 90 entries are evicted via the batched HashSet path.
+        bounded.set_limits(10, 1024 * 1024);
+        assert_eq!(bounded.party.beef.txs.len(), 10);
+        assert_eq!(bounded.tx_order.len(), 10);
+        assert_eq!(bounded.tx_sizes.len(), 10);
+        for old in &txids[..90] {
+            assert!(bounded.party.beef.find_txid(old).is_none());
+        }
+        for recent in &txids[90..] {
+            assert!(bounded.party.beef.find_txid(recent).is_some());
+        }
     }
 }

@@ -52,9 +52,9 @@ pub async fn create_sqlite_pools(config: &StorageConfig) -> WalletResult<(Sqlite
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(30))
         .create_if_missing(true)
-        .pragma("cache_size", "-1024")
+        .pragma("cache_size", "-4096")
         .pragma("journal_size_limit", "8388608")
-        .pragma("temp_store", "FILE")
+        .pragma("temp_store", "MEMORY")
         .statement_cache_capacity(config.statement_cache_capacity);
 
     // Writer pool: exactly 1 connection for serialized writes

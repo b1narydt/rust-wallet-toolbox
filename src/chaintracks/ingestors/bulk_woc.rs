@@ -455,7 +455,7 @@ impl BulkWocIngestor {
     /// Stream missing header files directly into attached storage in bounded bulk batches
     /// (keeping only a small tip window in live storage and in `BulkSyncResult.live_headers`).
     async fn sync_delta_files(&self) -> WalletResult<BulkSyncResult> {
-        const BULK_BATCH_SIZE: usize = 2_000;
+        const BULK_BATCH_SIZE: usize = 10_000;
         const LIVE_TIP_WINDOW: u32 = 200;
 
         let links = self.get_header_byte_file_links().await?;

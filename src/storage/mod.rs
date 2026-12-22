@@ -119,15 +119,15 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             url: String::from("sqlite::memory:"),
-            sqlite_read_connections: 2,
-            min_connections: 0,
-            max_connections: 16,
+            sqlite_read_connections: 4,
+            min_connections: 1,
+            max_connections: 25,
             idle_timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(5),
             write_acquire_timeout: Duration::from_secs(60),
             sqlite_synchronous: SqliteSyncMode::Full,
             max_lifetime: Some(Duration::from_secs(1800)),
-            statement_cache_capacity: 32,
+            statement_cache_capacity: 128,
         }
     }
 }

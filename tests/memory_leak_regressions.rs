@@ -392,12 +392,12 @@ async fn f04_memory_storage_packed_bulk_headers_roundtrip_and_islands() {
 #[test]
 fn f05_storage_config_defaults_are_memory_bounded() {
     let cfg = StorageConfig::default();
-    assert_eq!(cfg.sqlite_read_connections, 2);
-    assert_eq!(cfg.min_connections, 0);
-    assert_eq!(cfg.max_connections, 16);
+    assert_eq!(cfg.sqlite_read_connections, 4);
+    assert_eq!(cfg.min_connections, 1);
+    assert_eq!(cfg.max_connections, 25);
     assert_eq!(cfg.idle_timeout, Duration::from_secs(120));
     assert_eq!(cfg.max_lifetime, Some(Duration::from_secs(1800)));
-    assert_eq!(cfg.statement_cache_capacity, 32);
+    assert_eq!(cfg.statement_cache_capacity, 128);
 }
 
 // ============================================================================

@@ -78,10 +78,10 @@ impl SqliteStorage {
         let mut opts = SqliteConnectOptions::from_str(database_url)?
             .busy_timeout(std::time::Duration::from_secs(30))
             .create_if_missing(true)
-            .pragma("cache_size", "-512")
+            .pragma("cache_size", "-2048")
             .pragma("journal_size_limit", "8388608")
-            .pragma("temp_store", "FILE")
-            .statement_cache_capacity(16);
+            .pragma("temp_store", "MEMORY")
+            .statement_cache_capacity(64);
         if !is_memory {
             opts = opts.journal_mode(SqliteJournalMode::Wal);
         }
