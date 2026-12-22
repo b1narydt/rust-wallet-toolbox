@@ -38,6 +38,7 @@ pub struct Commission {
     /// Key offset used for deriving the commission output key.
     pub key_offset: String,
     /// Whether the commission has been redeemed (spent).
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub is_redeemed: bool,
     /// The locking script for the commission output.
     pub locking_script: Vec<u8>,

@@ -9,15 +9,162 @@
 //! Entities are processed in dependency order so that foreign key remapping
 //! has all needed mappings available when processing dependent entities.
 
+use std::io::Cursor;
+
+use bsv::primitives::hash::sha256d;
+use bsv::transaction::chain_tracker::ChainTracker;
+use bsv::transaction::merkle_path::MerklePath;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::error::{WalletError, WalletResult};
+use crate::status::ProvenTxReqStatus;
 use crate::storage::find_args::*;
 use crate::storage::sync::merge::MergeEntity;
 use crate::storage::sync::sync_map::{EntitySyncMap, SyncChunk, SyncMap};
 use crate::storage::traits::provider::StorageProvider;
 use crate::storage::TrxToken;
+use crate::tables::ProvenTx;
+
+/// Validate the cryptographic structure of an incoming synced `ProvenTx`:
+/// 1. `raw_tx` is non-empty and `reverse(sha256d(raw_tx))` matches `txid`.
+/// 2. `merkle_path` decodes as a valid BUMP `MerklePath`.
+/// 3. `txid` appears at level 0 of the `MerklePath`.
+/// 4. `merkle_path.block_height == ptx.height`.
+/// 5. `merkle_path.compute_root(Some(txid))` matches `ptx.merkle_root` (if set).
+pub fn validate_sync_proof_structure(ptx: &ProvenTx) -> WalletResult<(MerklePath, String)> {
+    if ptx.raw_tx.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx.rawTx".to_string(),
+            must_be: format!("non-empty raw transaction bytes for txid {}", ptx.txid),
+        });
+    }
+    let mut hash = sha256d(&ptx.raw_tx);
+    hash.reverse();
+    let computed_txid: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    if !computed_txid.eq_ignore_ascii_case(&ptx.txid) {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx.rawTx".to_string(),
+            must_be: format!(
+                "raw transaction hashing to txid {} (computed {computed_txid})",
+                ptx.txid
+            ),
+        });
+    }
+
+    if ptx.merkle_path.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx.merklePath".to_string(),
+            must_be: format!("non-empty merkle path bytes for txid {}", ptx.txid),
+        });
+    }
+    let mut cursor = Cursor::new(&ptx.merkle_path);
+    let mp = MerklePath::from_binary(&mut cursor).map_err(|e| WalletError::InvalidParameter {
+        parameter: "provenTx.merklePath".to_string(),
+        must_be: format!("valid BUMP binary for txid {}: {e}", ptx.txid),
+    })?;
+
+    if mp.block_height as i32 != ptx.height {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx.height".to_string(),
+            must_be: format!(
+                "matching merklePath block_height {} (got {})",
+                mp.block_height, ptx.height
+            ),
+        });
+    }
+
+    let has_txid_leaf = mp
+        .path
+        .first()
+        .map(|lvl0| {
+            lvl0.iter().any(|leaf| {
+                leaf.hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&ptx.txid))
+            })
+        })
+        .unwrap_or(false);
+    if !has_txid_leaf {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx.merklePath".to_string(),
+            must_be: format!("level-0 merkle path leaf containing txid {}", ptx.txid),
+        });
+    }
+
+    let computed_root =
+        mp.compute_root(Some(&ptx.txid))
+            .map_err(|e| WalletError::InvalidParameter {
+                parameter: "provenTx.merklePath".to_string(),
+                must_be: format!("computable merkle root for txid {}: {e}", ptx.txid),
+            })?;
+
+    if !ptx.merkle_root.is_empty() && !computed_root.eq_ignore_ascii_case(&ptx.merkle_root) {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx.merkleRoot".to_string(),
+            must_be: format!(
+                "computed merkle root {computed_root} (got {})",
+                ptx.merkle_root
+            ),
+        });
+    }
+
+    Ok((mp, computed_root))
+}
+
+/// Validate a synced `ProvenTx` structurally AND against a `ChainTracker`.
+pub async fn validate_sync_proof(
+    ptx: &ProvenTx,
+    chain_tracker: &dyn ChainTracker,
+) -> WalletResult<()> {
+    let (mp, computed_root) = validate_sync_proof_structure(ptx)?;
+    let valid = chain_tracker
+        .is_valid_root_for_height(&computed_root, mp.block_height)
+        .await
+        .map_err(|e| {
+            WalletError::Internal(format!(
+                "ChainTracker error validating synced proof for {}: {e}",
+                ptx.txid
+            ))
+        })?;
+    if !valid {
+        return Err(WalletError::InvalidParameter {
+            parameter: "provenTx".to_string(),
+            must_be: format!(
+                "valid SPV proof for txid {} at height {} (merkle root {computed_root} rejected by ChainTracker)",
+                ptx.txid, mp.block_height
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate every `ProvenTx` in an incoming `SyncChunk` against `chain_tracker`.
+pub async fn validate_sync_chunk_proofs(
+    chunk: &SyncChunk,
+    chain_tracker: &dyn ChainTracker,
+) -> WalletResult<()> {
+    if let Some(ref proven_txs) = chunk.proven_txs {
+        for ptx in proven_txs {
+            validate_sync_proof(ptx, chain_tracker).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate all incoming `ProvenTx` SPV proofs against `chain_tracker`, then
+/// apply the `SyncChunk` to local storage.
+pub async fn process_sync_chunk_validated(
+    storage: &dyn StorageProvider,
+    chunk: SyncChunk,
+    sync_map: &mut SyncMap,
+    chain_tracker: &dyn ChainTracker,
+    trx: Option<&TrxToken>,
+) -> WalletResult<ProcessSyncChunkResult> {
+    validate_sync_chunk_proofs(&chunk, chain_tracker).await?;
+    process_sync_chunk(storage, chunk, sync_map, trx).await
+}
 
 /// Remap a *required* foreign key through the sync id-map, failing loudly when
 /// the mapping is absent.
@@ -63,9 +210,21 @@ pub async fn process_sync_chunk(
 ) -> WalletResult<ProcessSyncChunkResult> {
     let mut result = ProcessSyncChunkResult::default();
 
-    // 1. User
+    // 1. User — reject cross-tenant hijack where chunk.user carries a
+    // different identity_key than chunk.user_identity_key.
     if let Some(ref user) = chunk.user {
-        let (local_user, _created) = storage.find_or_insert_user(&user.identity_key, trx).await?;
+        if user.identity_key != chunk.user_identity_key {
+            return Err(WalletError::InvalidParameter {
+                parameter: "syncChunk.user.identityKey".to_string(),
+                must_be: format!(
+                    "matching chunk.userIdentityKey '{}' (got '{}')",
+                    chunk.user_identity_key, user.identity_key
+                ),
+            });
+        }
+        let (local_user, _created) = storage
+            .find_or_insert_user(&chunk.user_identity_key, trx)
+            .await?;
 
         // Update if incoming is newer
         if user.updated_at > local_user.updated_at {
@@ -443,12 +602,10 @@ pub async fn process_sync_chunk(
 
             if let Some(local) = existing.into_iter().next() {
                 if local.should_update(incoming) {
-                    // Full TS merge field set (EntityOutput.mergeExisting).
-                    // lockingScript / customInstructions are what make a
-                    // replicated output spendable-in-practice after restore.
-                    // TS deliberately does NOT merge basketId (basket
-                    // membership stays local), and None fields are skipped,
-                    // never nulled — knex drops undefined values the same way.
+                    // Full TS merge field set (EntityOutput.mergeExisting / planOutputMerge):
+                    // merge lockingScript, customInstructions, basketId (including clearing
+                    // to NULL on remote relinquish), and spentBy (including clearing to NULL
+                    // on remote abort).
                     storage
                         .update_output(
                             local.output_id,
@@ -465,7 +622,10 @@ pub async fn process_sync_chunk(
                                 script_length: incoming.script_length,
                                 script_offset: incoming.script_offset,
                                 locking_script: incoming.locking_script.clone(),
+                                basket_id: local_basket_id,
+                                clear_basket_id: incoming.basket_id.is_none(),
                                 spent_by: local_spent_by,
+                                clear_spent_by: incoming.spent_by.is_none(),
                                 updated_at: Some(incoming.updated_at.max(local.updated_at)),
                                 ..Default::default()
                             },
@@ -818,6 +978,11 @@ pub async fn process_sync_chunk(
                 .proven_tx_id
                 .and_then(|fk| sync_map.proven_tx.get_local_id(fk));
 
+            // Remap incoming notify.transactionIds through sync_map.transaction,
+            // dropping any foreign transaction IDs that do not map locally so a
+            // remote peer cannot target unrelated local transactions (P0-3).
+            let remapped_notify = remap_notify_json(&incoming.notify, &sync_map.transaction);
+
             // Find by natural key: txid
             let existing = storage
                 .find_proven_tx_reqs(
@@ -833,14 +998,47 @@ pub async fn process_sync_chunk(
                 .await?;
 
             if let Some(local) = existing.into_iter().next() {
-                if local.should_update(incoming) {
+                let merged_notify = merge_notify_json(&local.notify, &remapped_notify);
+                let merged_history = merge_history_json(&local.history, &incoming.history);
+                let notify_changed = merged_notify != local.notify;
+                let history_changed = merged_history != local.history;
+                let incoming_newer = local.should_update(incoming);
+
+                if incoming_newer || notify_changed || history_changed {
+                    let local_terminal = is_terminal_req_status(&local.status);
+                    let incoming_terminal = is_terminal_req_status(&incoming.status);
+                    let allow_status_update =
+                        incoming_newer && (!local_terminal || incoming_terminal);
+
                     storage
                         .update_proven_tx_req(
                             local.proven_tx_req_id,
                             &ProvenTxReqPartial {
-                                proven_tx_id: local_proven_tx_id,
-                                status: Some(incoming.status.clone()),
-                                notified: Some(incoming.notified),
+                                proven_tx_id: if local.proven_tx_id.is_none() {
+                                    local_proven_tx_id
+                                } else {
+                                    None
+                                },
+                                status: if allow_status_update {
+                                    Some(incoming.status.clone())
+                                } else {
+                                    None
+                                },
+                                notified: if allow_status_update {
+                                    Some(incoming.notified || local.notified)
+                                } else {
+                                    None
+                                },
+                                notify: if notify_changed {
+                                    Some(merged_notify)
+                                } else {
+                                    None
+                                },
+                                history: if history_changed {
+                                    Some(merged_history)
+                                } else {
+                                    None
+                                },
                                 updated_at: Some(incoming.updated_at.max(local.updated_at)),
                                 ..Default::default()
                             },
@@ -857,6 +1055,8 @@ pub async fn process_sync_chunk(
                 let mut to_insert = incoming.clone();
                 to_insert.proven_tx_id = local_proven_tx_id;
                 to_insert.proven_tx_req_id = 0;
+                to_insert.notify = remapped_notify;
+                to_insert.history = merge_history_json("{\"notes\":[]}", &incoming.history);
                 let local_id = storage.insert_proven_tx_req(&to_insert, trx).await?;
                 sync_map
                     .proven_tx_req
@@ -868,6 +1068,97 @@ pub async fn process_sync_chunk(
     }
 
     Ok(result)
+}
+
+fn is_terminal_req_status(status: &ProvenTxReqStatus) -> bool {
+    matches!(
+        status,
+        ProvenTxReqStatus::Completed | ProvenTxReqStatus::DoubleSpend
+    )
+}
+
+/// Remap `notify.transactionIds` through `tx_map`, dropping any unmapped
+/// foreign IDs and deduplicating local IDs.
+fn remap_notify_json(notify: &str, tx_map: &EntitySyncMap) -> String {
+    let mut obj = match serde_json::from_str::<Value>(notify) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut local_ids: Vec<i64> = Vec::new();
+    if let Some(arr) = obj.get("transactionIds").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(fid) = item.as_i64() {
+                if let Some(lid) = tx_map.get_local_id(fid) {
+                    if !local_ids.contains(&lid) {
+                        local_ids.push(lid);
+                    }
+                }
+            }
+        }
+    }
+    obj.insert(
+        "transactionIds".to_string(),
+        Value::Array(local_ids.into_iter().map(Value::from).collect()),
+    );
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{\"transactionIds\":[]}".into())
+}
+
+/// Set-union `notify.transactionIds` from local and remapped incoming notify JSON.
+fn merge_notify_json(local_notify: &str, remapped_incoming_notify: &str) -> String {
+    let mut obj = match serde_json::from_str::<Value>(local_notify) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut merged: Vec<i64> = obj
+        .get("transactionIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+        .unwrap_or_default();
+
+    if let Ok(Value::Object(inc_map)) = serde_json::from_str::<Value>(remapped_incoming_notify) {
+        if let Some(arr) = inc_map.get("transactionIds").and_then(|v| v.as_array()) {
+            for id in arr.iter().filter_map(|v| v.as_i64()) {
+                if !merged.contains(&id) {
+                    merged.push(id);
+                }
+            }
+        }
+    }
+
+    obj.insert(
+        "transactionIds".to_string(),
+        Value::Array(merged.into_iter().map(Value::from).collect()),
+    );
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| local_notify.to_string())
+}
+
+/// Merge `history.notes` from local and incoming JSON strings, normalizing
+/// legacy array-shaped histories into `{"notes": [...]}`.
+fn merge_history_json(local_history: &str, incoming_history: &str) -> String {
+    fn extract_notes(raw: &str) -> (serde_json::Map<String, Value>, Vec<Value>) {
+        match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(mut map)) => {
+                let notes = map
+                    .remove("notes")
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                (map, notes)
+            }
+            Ok(Value::Array(arr)) => (serde_json::Map::new(), arr),
+            _ => (serde_json::Map::new(), Vec::new()),
+        }
+    }
+
+    let (mut base_map, mut notes) = extract_notes(local_history);
+    let (_inc_map, inc_notes) = extract_notes(incoming_history);
+    for note in inc_notes {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    base_map.insert("notes".to_string(), Value::Array(notes));
+    serde_json::to_string(&Value::Object(base_map))
+        .unwrap_or_else(|_| json!({ "notes": [] }).to_string())
 }
 
 /// Result of processing a sync chunk.

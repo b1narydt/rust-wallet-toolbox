@@ -10,5 +10,7 @@
 pub mod storage_client;
 pub mod wallet_arc;
 
-pub use storage_client::StorageClient;
+pub use storage_client::{
+    normalize_storage_endpoint_url, parse_rpc_response, StorageClient, StorageClientOptions,
+};
 pub use wallet_arc::WalletArc;

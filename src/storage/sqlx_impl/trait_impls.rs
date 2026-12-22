@@ -604,7 +604,7 @@ mod sqlite_impl {
         ) -> WalletResult<String> {
             use crate::storage::traits::reader::StorageReader;
 
-            // Find ProvenTxReqs with stale statuses older than aged_limit
+            // 1. Find ProvenTxReqs with stale statuses older than aged_limit
             let stale_statuses = vec![
                 crate::status::ProvenTxReqStatus::Unsent,
                 crate::status::ProvenTxReqStatus::Sending,
@@ -624,7 +624,6 @@ mod sqlite_impl {
             let mut corrected = 0u32;
             for req in &reqs {
                 if req.updated_at < aged_limit {
-                    // Reset stale req to unsent for retry
                     self.update_proven_tx_req_impl(
                         req.proven_tx_req_id,
                         &ProvenTxReqPartial {
@@ -638,10 +637,44 @@ mod sqlite_impl {
                 }
             }
 
+            // 2. Fail aged unsigned / unprocessed transactions (checked by created_at)
+            // and restore their consumed inputs.
+            let stale_txs = self
+                .find_transactions(
+                    &FindTransactionsArgs {
+                        status: Some(vec![
+                            crate::status::TransactionStatus::Unsigned,
+                            crate::status::TransactionStatus::Unprocessed,
+                        ]),
+                        no_raw_tx: true,
+                        ..Default::default()
+                    },
+                    trx,
+                )
+                .await?;
+
+            let mut failed_txs = 0u32;
+            for tx in &stale_txs {
+                if tx.created_at < aged_limit {
+                    self.update_transaction_impl(
+                        tx.transaction_id,
+                        &TransactionPartial {
+                            status: Some(crate::status::TransactionStatus::Failed),
+                            ..Default::default()
+                        },
+                        trx,
+                    )
+                    .await?;
+                    let _ = self.restore_consumed_inputs(tx.transaction_id, trx).await?;
+                    failed_txs += 1;
+                }
+            }
+
             Ok(format!(
-                "review_status: checked {} reqs, corrected {}",
+                "review_status: checked {} reqs, corrected {}, failed {} stale txs",
                 reqs.len(),
-                corrected
+                corrected,
+                failed_txs
             ))
         }
 
@@ -651,36 +684,113 @@ mod sqlite_impl {
             _trx: Option<&TrxToken>,
         ) -> WalletResult<String> {
             let mut summary = Vec::new();
+            let now = chrono::Utc::now().naive_utc();
+            let fmt_sqlite =
+                |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
 
             if params.purge_failed {
-                let age_ms = params.purge_failed_age;
-                let cutoff =
-                    chrono::Utc::now().naive_utc() - chrono::Duration::milliseconds(age_ms as i64);
-                let sql = "DELETE FROM proven_tx_reqs WHERE status = 'invalid' AND updated_at < ?";
-                let result = sqlx::query(sql)
-                    .bind(cutoff)
-                    .execute(&self.write_pool)
-                    .await?;
-                summary.push(format!("purged {} failed reqs", result.rows_affected()));
+                let cutoff = fmt_sqlite(
+                    now - chrono::Duration::milliseconds(params.purge_failed_age as i64),
+                );
+                let req_res = sqlx::query(
+                    "DELETE FROM proven_tx_reqs \
+                     WHERE status IN ('invalid', 'doubleSpend') AND updated_at < ?",
+                )
+                .bind(&cutoff)
+                .execute(&self.write_pool)
+                .await?;
+
+                let failed_tx_ids: Vec<(i64,)> = sqlx::query_as(
+                    "SELECT transactionId FROM transactions \
+                     WHERE status = 'failed' AND updated_at < ?",
+                )
+                .bind(&cutoff)
+                .fetch_all(&self.write_pool)
+                .await?;
+
+                let mut deleted_failed_txs = 0u64;
+                if !failed_tx_ids.is_empty() {
+                    let mut db_tx = self.write_pool.begin().await?;
+                    for (tx_id,) in failed_tx_ids {
+                        sqlx::query(
+                            "UPDATE outputs SET spendable = 1, spentBy = NULL \
+                             WHERE spentBy = ?",
+                        )
+                        .bind(tx_id)
+                        .execute(&mut *db_tx)
+                        .await?;
+                        sqlx::query(
+                            "DELETE FROM output_tags_map WHERE outputId IN (\
+                               SELECT outputId FROM outputs WHERE transactionId = ?\
+                             )",
+                        )
+                        .bind(tx_id)
+                        .execute(&mut *db_tx)
+                        .await?;
+                        sqlx::query("DELETE FROM outputs WHERE transactionId = ?")
+                            .bind(tx_id)
+                            .execute(&mut *db_tx)
+                            .await?;
+                        sqlx::query("DELETE FROM tx_labels_map WHERE transactionId = ?")
+                            .bind(tx_id)
+                            .execute(&mut *db_tx)
+                            .await?;
+                        sqlx::query("DELETE FROM commissions WHERE transactionId = ?")
+                            .bind(tx_id)
+                            .execute(&mut *db_tx)
+                            .await?;
+                        deleted_failed_txs +=
+                            sqlx::query("DELETE FROM transactions WHERE transactionId = ?")
+                                .bind(tx_id)
+                                .execute(&mut *db_tx)
+                                .await?
+                                .rows_affected();
+                    }
+                    db_tx.commit().await?;
+                }
+                summary.push(format!(
+                    "purged {} failed reqs, {} failed transactions",
+                    req_res.rows_affected(),
+                    deleted_failed_txs
+                ));
             }
 
             if params.purge_completed {
-                let age_ms = params.purge_completed_age;
-                let cutoff =
-                    chrono::Utc::now().naive_utc() - chrono::Duration::milliseconds(age_ms as i64);
-                let sql =
-                    "DELETE FROM proven_tx_reqs WHERE status = 'completed' AND updated_at < ?";
-                let result = sqlx::query(sql)
-                    .bind(cutoff)
-                    .execute(&self.write_pool)
-                    .await?;
-                summary.push(format!("purged {} completed reqs", result.rows_affected()));
+                // TS purgeData semantics: NEVER delete completed transactions or outputs.
+                // Only scrub transient rawTx/inputBEEF blobs on already-proven transactions
+                // and remove notified completed proven_tx_reqs whose proof is persisted.
+                let cutoff = fmt_sqlite(
+                    now - chrono::Duration::milliseconds(params.purge_completed_age as i64),
+                );
+                let scrubbed = sqlx::query(
+                    "UPDATE transactions SET rawTx = NULL, inputBEEF = NULL \
+                     WHERE status = 'completed' AND provenTxId IS NOT NULL \
+                       AND updated_at < ? AND (rawTx IS NOT NULL OR inputBEEF IS NOT NULL)",
+                )
+                .bind(&cutoff)
+                .execute(&self.write_pool)
+                .await?;
+
+                let req_res = sqlx::query(
+                    "DELETE FROM proven_tx_reqs \
+                     WHERE status = 'completed' AND notified = 1 \
+                       AND provenTxId IS NOT NULL AND updated_at < ?",
+                )
+                .bind(&cutoff)
+                .execute(&self.write_pool)
+                .await?;
+
+                summary.push(format!(
+                    "scrubbed {} completed transactions, purged {} completed reqs",
+                    scrubbed.rows_affected(),
+                    req_res.rows_affected()
+                ));
             }
 
             if params.purge_spent {
-                let age_ms = params.purge_spent_age;
-                let cutoff =
-                    chrono::Utc::now().naive_utc() - chrono::Duration::milliseconds(age_ms as i64);
+                let cutoff = fmt_sqlite(
+                    now - chrono::Duration::milliseconds(params.purge_spent_age as i64),
+                );
 
                 // Spendable outputs may depend on older wallet transactions for
                 // their BEEF proofs. Keep every transaction in those proof chains.
@@ -735,7 +845,7 @@ mod sqlite_impl {
                          WHERE o.transactionId = t.transactionId AND o.spendable = 1\
                        )",
                 )
-                .bind(cutoff)
+                .bind(&cutoff)
                 .fetch_all(&self.write_pool)
                 .await?;
                 let transaction_ids: Vec<i64> = candidates
@@ -749,8 +859,6 @@ mod sqlite_impl {
                 let mut deleted_transactions = 0u64;
                 let mut db_tx = self.write_pool.begin().await?;
                 for transaction_id in transaction_ids {
-                    // Clear incoming spentBy references, then remove dependent
-                    // mapping rows before their outputs and parent transaction.
                     sqlx::query(
                         "UPDATE outputs SET spentBy = NULL \
                          WHERE spendable = 0 AND spentBy = ?",
@@ -785,17 +893,38 @@ mod sqlite_impl {
                             .await?
                             .rows_affected();
                 }
+
+                // Clean orphan proven_txs no longer referenced by any transaction or req
+                // and not needed by any live SPV proof chain.
+                let orphan_ptxs: Vec<(i64, String)> = sqlx::query_as(
+                    "SELECT p.provenTxId, p.txid FROM proven_txs p \
+                     WHERE p.updated_at < ? \
+                       AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.provenTxId = p.provenTxId) \
+                       AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.provenTxId = p.provenTxId)",
+                )
+                .bind(&cutoff)
+                .fetch_all(&mut *db_tx)
+                .await?;
+                for (ptx_id, ptx_txid) in orphan_ptxs {
+                    if !proof_txids.contains(&ptx_txid) {
+                        sqlx::query("DELETE FROM proven_txs WHERE provenTxId = ?")
+                            .bind(ptx_id)
+                            .execute(&mut *db_tx)
+                            .await?;
+                    }
+                }
+
                 db_tx.commit().await?;
                 summary.push(format!("purged {deleted_transactions} spent transactions"));
             }
 
             if params.purge_monitor_events {
-                let age_ms = params.purge_monitor_events_age;
-                let cutoff =
-                    chrono::Utc::now().naive_utc() - chrono::Duration::milliseconds(age_ms as i64);
+                let cutoff = fmt_sqlite(
+                    now - chrono::Duration::milliseconds(params.purge_monitor_events_age as i64),
+                );
                 let sql = "DELETE FROM monitor_events WHERE created_at < ?";
                 let result = sqlx::query(sql)
-                    .bind(cutoff)
+                    .bind(&cutoff)
                     .execute(&self.write_pool)
                     .await?;
                 summary.push(format!(
@@ -805,6 +934,161 @@ mod sqlite_impl {
             }
 
             Ok(summary.join("; "))
+        }
+
+        async fn admin_stats(
+            &self,
+            auth_id: &str,
+        ) -> WalletResult<crate::wallet::types::AdminStatsResult> {
+            use sqlx::Row;
+
+            let now = chrono::Utc::now();
+            let now_naive = now.naive_utc();
+            let day = (now_naive - chrono::Duration::days(1))
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let week = (now_naive - chrono::Duration::days(7))
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let month = (now_naive - chrono::Duration::days(30))
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let pool = self.read_pool();
+
+            let count_table = |table: &str, since: Option<&str>| {
+                let sql = match since {
+                    Some(_) => format!("SELECT COUNT(*) FROM {table} WHERE created_at >= ?"),
+                    None => format!("SELECT COUNT(*) FROM {table}"),
+                };
+                let since_owned = since.map(str::to_string);
+                async move {
+                    let row = match since_owned {
+                        Some(s) => sqlx::query(&sql).bind(s).fetch_one(pool).await?,
+                        None => sqlx::query(&sql).fetch_one(pool).await?,
+                    };
+                    Ok::<u64, WalletError>(row.get::<i64, _>(0).max(0) as u64)
+                }
+            };
+
+            let count_tx_status = |status: &str, since: Option<&str>| {
+                let sql = match since {
+                    Some(_) => {
+                        "SELECT COUNT(*) FROM transactions WHERE status = ? AND created_at >= ?"
+                    }
+                    None => "SELECT COUNT(*) FROM transactions WHERE status = ?",
+                };
+                let st = status.to_string();
+                let since_owned = since.map(str::to_string);
+                async move {
+                    let row = match since_owned {
+                        Some(s) => sqlx::query(sql).bind(st).bind(s).fetch_one(pool).await?,
+                        None => sqlx::query(sql).bind(st).fetch_one(pool).await?,
+                    };
+                    Ok::<u64, WalletError>(row.get::<i64, _>(0).max(0) as u64)
+                }
+            };
+
+            let sum_satoshis = |is_default: bool, since: Option<&str>| {
+                let sql = match (is_default, since.is_some()) {
+                    (true, true) => {
+                        "SELECT CAST(COALESCE(SUM(o.satoshis), 0) AS BIGINT) \
+                         FROM outputs o JOIN output_baskets b ON b.basketId = o.basketId \
+                         WHERE o.spendable = 1 AND b.name = 'default' AND o.created_at >= ?"
+                    }
+                    (true, false) => {
+                        "SELECT CAST(COALESCE(SUM(o.satoshis), 0) AS BIGINT) \
+                         FROM outputs o JOIN output_baskets b ON b.basketId = o.basketId \
+                         WHERE o.spendable = 1 AND b.name = 'default'"
+                    }
+                    (false, true) => {
+                        "SELECT CAST(COALESCE(SUM(o.satoshis), 0) AS BIGINT) \
+                         FROM outputs o LEFT JOIN output_baskets b ON b.basketId = o.basketId \
+                         WHERE o.spendable = 1 AND (b.name IS NULL OR b.name != 'default') AND o.created_at >= ?"
+                    }
+                    (false, false) => {
+                        "SELECT CAST(COALESCE(SUM(o.satoshis), 0) AS BIGINT) \
+                         FROM outputs o LEFT JOIN output_baskets b ON b.basketId = o.basketId \
+                         WHERE o.spendable = 1 AND (b.name IS NULL OR b.name != 'default')"
+                    }
+                };
+                let since_owned = since.map(str::to_string);
+                async move {
+                    let row = match since_owned {
+                        Some(s) => sqlx::query(sql).bind(s).fetch_one(pool).await?,
+                        None => sqlx::query(sql).fetch_one(pool).await?,
+                    };
+                    Ok::<u64, WalletError>(row.get::<i64, _>(0).max(0) as u64)
+                }
+            };
+
+            Ok(crate::wallet::types::AdminStatsResult {
+                requested_by: auth_id.to_string(),
+                when: now.to_rfc3339(),
+                users_day: count_table("users", Some(&day)).await?,
+                users_week: count_table("users", Some(&week)).await?,
+                users_month: count_table("users", Some(&month)).await?,
+                users_total: count_table("users", None).await?,
+                transactions_day: count_table("transactions", Some(&day)).await?,
+                transactions_week: count_table("transactions", Some(&week)).await?,
+                transactions_month: count_table("transactions", Some(&month)).await?,
+                transactions_total: count_table("transactions", None).await?,
+                tx_completed_day: count_tx_status("completed", Some(&day)).await?,
+                tx_completed_week: count_tx_status("completed", Some(&week)).await?,
+                tx_completed_month: count_tx_status("completed", Some(&month)).await?,
+                tx_completed_total: count_tx_status("completed", None).await?,
+                tx_failed_day: count_tx_status("failed", Some(&day)).await?,
+                tx_failed_week: count_tx_status("failed", Some(&week)).await?,
+                tx_failed_month: count_tx_status("failed", Some(&month)).await?,
+                tx_failed_total: count_tx_status("failed", None).await?,
+                tx_unprocessed_day: count_tx_status("unprocessed", Some(&day)).await?,
+                tx_unprocessed_week: count_tx_status("unprocessed", Some(&week)).await?,
+                tx_unprocessed_month: count_tx_status("unprocessed", Some(&month)).await?,
+                tx_unprocessed_total: count_tx_status("unprocessed", None).await?,
+                tx_sending_day: count_tx_status("sending", Some(&day)).await?,
+                tx_sending_week: count_tx_status("sending", Some(&week)).await?,
+                tx_sending_month: count_tx_status("sending", Some(&month)).await?,
+                tx_sending_total: count_tx_status("sending", None).await?,
+                tx_unproven_day: count_tx_status("unproven", Some(&day)).await?,
+                tx_unproven_week: count_tx_status("unproven", Some(&week)).await?,
+                tx_unproven_month: count_tx_status("unproven", Some(&month)).await?,
+                tx_unproven_total: count_tx_status("unproven", None).await?,
+                tx_unsigned_day: count_tx_status("unsigned", Some(&day)).await?,
+                tx_unsigned_week: count_tx_status("unsigned", Some(&week)).await?,
+                tx_unsigned_month: count_tx_status("unsigned", Some(&month)).await?,
+                tx_unsigned_total: count_tx_status("unsigned", None).await?,
+                tx_nosend_day: count_tx_status("nosend", Some(&day)).await?,
+                tx_nosend_week: count_tx_status("nosend", Some(&week)).await?,
+                tx_nosend_month: count_tx_status("nosend", Some(&month)).await?,
+                tx_nosend_total: count_tx_status("nosend", None).await?,
+                tx_nonfinal_day: count_tx_status("nonfinal", Some(&day)).await?,
+                tx_nonfinal_week: count_tx_status("nonfinal", Some(&week)).await?,
+                tx_nonfinal_month: count_tx_status("nonfinal", Some(&month)).await?,
+                tx_nonfinal_total: count_tx_status("nonfinal", None).await?,
+                tx_unfail_day: count_tx_status("unfail", Some(&day)).await?,
+                tx_unfail_week: count_tx_status("unfail", Some(&week)).await?,
+                tx_unfail_month: count_tx_status("unfail", Some(&month)).await?,
+                tx_unfail_total: count_tx_status("unfail", None).await?,
+                satoshis_default_day: sum_satoshis(true, Some(&day)).await?,
+                satoshis_default_week: sum_satoshis(true, Some(&week)).await?,
+                satoshis_default_month: sum_satoshis(true, Some(&month)).await?,
+                satoshis_default_total: sum_satoshis(true, None).await?,
+                satoshis_other_day: sum_satoshis(false, Some(&day)).await?,
+                satoshis_other_week: sum_satoshis(false, Some(&week)).await?,
+                satoshis_other_month: sum_satoshis(false, Some(&month)).await?,
+                satoshis_other_total: sum_satoshis(false, None).await?,
+                baskets_day: count_table("output_baskets", Some(&day)).await?,
+                baskets_week: count_table("output_baskets", Some(&week)).await?,
+                baskets_month: count_table("output_baskets", Some(&month)).await?,
+                baskets_total: count_table("output_baskets", None).await?,
+                labels_day: count_table("tx_labels", Some(&day)).await?,
+                labels_week: count_table("tx_labels", Some(&week)).await?,
+                labels_month: count_table("tx_labels", Some(&month)).await?,
+                labels_total: count_table("tx_labels", None).await?,
+                tags_day: count_table("output_tags", Some(&day)).await?,
+                tags_week: count_table("output_tags", Some(&week)).await?,
+                tags_month: count_table("output_tags", Some(&month)).await?,
+                tags_total: count_table("output_tags", None).await?,
+            })
         }
     }
 
@@ -848,13 +1132,16 @@ mod sqlite_impl {
             let settings = if let Some(s) = results.into_iter().next() {
                 s
             } else {
-                // Generate a storage identity key if not set (e.g. in-memory SQLite instances).
-                // Uses a random 33-byte sequence encoded as hex to match compressed pubkey format.
+                // Generate a valid compressed secp256k1 pubkey if not configured.
                 let identity_key = if self.storage_identity_key.is_empty() {
-                    use rand::RngCore;
-                    let mut bytes = [0u8; 33];
-                    rand::thread_rng().fill_bytes(&mut bytes);
-                    bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    bsv::primitives::private_key::PrivateKey::from_random()
+                        .map_err(|e| {
+                            WalletError::Internal(format!(
+                                "failed to generate storage identity key: {e}"
+                            ))
+                        })?
+                        .to_public_key()
+                        .to_der_hex()
                 } else {
                     self.storage_identity_key.clone()
                 };
@@ -917,10 +1204,25 @@ mod sqlite_impl {
                 let sql = format!("DELETE FROM {table}");
                 sqlx::query(&sql).execute(&self.write_pool).await?;
             }
+            {
+                let mut guard = self.settings.write().await;
+                *guard = None;
+            }
+            self.active.store(false, Ordering::Relaxed);
             Ok(())
         }
 
         fn get_storage_identity_key(&self) -> WalletResult<String> {
+            if !self.storage_identity_key.is_empty() {
+                return Ok(self.storage_identity_key.clone());
+            }
+            if let Ok(guard) = self.settings.try_read() {
+                if let Some(ref s) = *guard {
+                    if !s.storage_identity_key.is_empty() {
+                        return Ok(s.storage_identity_key.clone());
+                    }
+                }
+            }
             Ok(self.storage_identity_key.clone())
         }
 
@@ -1315,6 +1617,727 @@ macro_rules! impl_storage_rw_and_provider {
                         .release_inputs_spent_by_impl(&output_ids, tx_id, trx)
                         .await? as u64)
                 }
+
+                async fn update_transaction_status(
+                    &self,
+                    txid: &str,
+                    new_status: crate::status::TransactionStatus,
+                    trx: Option<&TrxToken>,
+                ) -> WalletResult<()> {
+                    let txs = self
+                        .find_transactions(
+                            &FindTransactionsArgs {
+                                partial: TransactionPartial {
+                                    txid: Some(txid.to_string()),
+                                    ..Default::default()
+                                },
+                                no_raw_tx: true,
+                                ..Default::default()
+                            },
+                            trx,
+                        )
+                        .await?;
+                    let tx = txs.first().ok_or_else(|| WalletError::InvalidParameter {
+                        parameter: "txid".to_string(),
+                        must_be: format!("an existing transaction, '{txid}' not found"),
+                    })?;
+                    self.update_transaction_impl(
+                        tx.transaction_id,
+                        &TransactionPartial {
+                            status: Some(new_status),
+                            ..Default::default()
+                        },
+                        trx,
+                    )
+                    .await?;
+                    Ok(())
+                }
+
+                async fn update_transactions_status(
+                    &self,
+                    txids: &[String],
+                    new_status: crate::status::TransactionStatus,
+                    trx: Option<&TrxToken>,
+                ) -> WalletResult<()> {
+                    for txid in txids {
+                        self.update_transaction_status(txid, new_status.clone(), trx)
+                            .await?;
+                    }
+                    Ok(())
+                }
+
+                async fn update_proven_tx_req_with_new_proven_tx(
+                    &self,
+                    req_id: i64,
+                    proven_tx: &ProvenTx,
+                    trx: Option<&TrxToken>,
+                ) -> WalletResult<i64> {
+                    let owned_trx_token: Option<TrxToken> = if trx.is_none() {
+                        Some(self.$begin_trx().await?)
+                    } else {
+                        None
+                    };
+                    let trx_ref: Option<&TrxToken> = trx.or(owned_trx_token.as_ref());
+
+                    let result = async {
+                        let existing = self
+                            .find_proven_txs(
+                                &FindProvenTxsArgs {
+                                    partial: ProvenTxPartial {
+                                        txid: Some(proven_tx.txid.clone()),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                },
+                                trx_ref,
+                            )
+                            .await?;
+
+                        let (proven_tx_id, is_new) = if let Some(ep) = existing.into_iter().next() {
+                            (ep.proven_tx_id, false)
+                        } else {
+                            (self.insert_proven_tx_impl(proven_tx, trx_ref).await?, true)
+                        };
+
+                        self.update_proven_tx_req_impl(
+                            req_id,
+                            &ProvenTxReqPartial {
+                                proven_tx_id: Some(proven_tx_id),
+                                status: Some(crate::status::ProvenTxReqStatus::Completed),
+                                ..Default::default()
+                            },
+                            trx_ref,
+                        )
+                        .await?;
+
+                        if is_new {
+                            let matching_txs = self
+                                .find_transactions(
+                                    &FindTransactionsArgs {
+                                        partial: TransactionPartial {
+                                            txid: Some(proven_tx.txid.clone()),
+                                            ..Default::default()
+                                        },
+                                        no_raw_tx: true,
+                                        ..Default::default()
+                                    },
+                                    trx_ref,
+                                )
+                                .await?;
+                            for t in &matching_txs {
+                                self.update_transaction_impl(
+                                    t.transaction_id,
+                                    &TransactionPartial {
+                                        status: Some(crate::status::TransactionStatus::Completed),
+                                        proven_tx_id: Some(proven_tx_id),
+                                        ..Default::default()
+                                    },
+                                    trx_ref,
+                                )
+                                .await?;
+                            }
+                        }
+
+                        Ok::<i64, WalletError>(proven_tx_id)
+                    }
+                    .await;
+
+                    match (owned_trx_token, &result) {
+                        (Some(token), Ok(_)) => {
+                            StorageReaderWriter::commit_transaction(self, token).await?;
+                        }
+                        (Some(token), Err(_)) => {
+                            let _ = StorageReaderWriter::rollback_transaction(self, token).await;
+                        }
+                        (None, _) => {}
+                    }
+
+                    result
+                }
+
+                async fn review_status(
+                    &self,
+                    aged_limit: chrono::NaiveDateTime,
+                    trx: Option<&TrxToken>,
+                ) -> WalletResult<String> {
+                    let stale_statuses = vec![
+                        crate::status::ProvenTxReqStatus::Unsent,
+                        crate::status::ProvenTxReqStatus::Sending,
+                    ];
+                    let reqs = self
+                        .find_proven_tx_reqs(
+                            &FindProvenTxReqsArgs {
+                                statuses: Some(stale_statuses),
+                                since: None,
+                                ..Default::default()
+                            },
+                            trx,
+                        )
+                        .await?;
+
+                    let mut corrected = 0u32;
+                    for req in &reqs {
+                        if req.updated_at < aged_limit {
+                            self.update_proven_tx_req_impl(
+                                req.proven_tx_req_id,
+                                &ProvenTxReqPartial {
+                                    status: Some(crate::status::ProvenTxReqStatus::Unsent),
+                                    ..Default::default()
+                                },
+                                trx,
+                            )
+                            .await?;
+                            corrected += 1;
+                        }
+                    }
+
+                    let stale_txs = self
+                        .find_transactions(
+                            &FindTransactionsArgs {
+                                status: Some(vec![
+                                    crate::status::TransactionStatus::Unsigned,
+                                    crate::status::TransactionStatus::Unprocessed,
+                                ]),
+                                no_raw_tx: true,
+                                ..Default::default()
+                            },
+                            trx,
+                        )
+                        .await?;
+
+                    let mut failed_txs = 0u32;
+                    for tx in &stale_txs {
+                        if tx.created_at < aged_limit {
+                            self.update_transaction_impl(
+                                tx.transaction_id,
+                                &TransactionPartial {
+                                    status: Some(crate::status::TransactionStatus::Failed),
+                                    ..Default::default()
+                                },
+                                trx,
+                            )
+                            .await?;
+                            let _ = self.restore_consumed_inputs(tx.transaction_id, trx).await?;
+                            failed_txs += 1;
+                        }
+                    }
+
+                    Ok(format!(
+                        "review_status: checked {} reqs, corrected {}, failed {} stale txs",
+                        reqs.len(),
+                        corrected,
+                        failed_txs
+                    ))
+                }
+
+                async fn purge_data(
+                    &self,
+                    params: &crate::storage::find_args::PurgeParams,
+                    _trx: Option<&TrxToken>,
+                ) -> WalletResult<String> {
+                    use std::collections::HashSet;
+                    use std::io::Cursor;
+
+                    use bsv::transaction::beef::Beef;
+
+                    use crate::storage::sqlx_impl::dialect::placeholder;
+
+                    let d = $dialect;
+                    let qc = |c: &str| d.quote_column(c);
+                    let p1 = placeholder(d, 1);
+                    let p2 = placeholder(d, 2);
+                    let mut summary = Vec::new();
+                    let now = chrono::Utc::now().naive_utc();
+
+                    if params.purge_failed {
+                        let cutoff =
+                            now - chrono::Duration::milliseconds(params.purge_failed_age as i64);
+                        let req_sql = format!(
+                            "DELETE FROM proven_tx_reqs WHERE {} IN ('invalid', 'doubleSpend') AND {} < {p1}",
+                            qc("status"),
+                            qc("updated_at")
+                        );
+                        let req_res = sqlx::query(&req_sql)
+                            .bind(cutoff)
+                            .execute(&self.write_pool)
+                            .await?;
+
+                        let find_failed_sql = format!(
+                            "SELECT {} FROM transactions WHERE {} = 'failed' AND {} < {p1}",
+                            qc("transactionId"),
+                            qc("status"),
+                            qc("updated_at")
+                        );
+                        let failed_tx_ids: Vec<(i64,)> = sqlx::query_as(&find_failed_sql)
+                            .bind(cutoff)
+                            .fetch_all(&self.write_pool)
+                            .await?;
+
+                        let mut deleted_failed_txs = 0u64;
+                        if !failed_tx_ids.is_empty() {
+                            let mut db_tx = self.write_pool.begin().await?;
+                            let restore_sql = format!(
+                                "UPDATE outputs SET {} = {p1}, {} = NULL WHERE {} = {p2}",
+                                qc("spendable"),
+                                qc("spentBy"),
+                                qc("spentBy")
+                            );
+                            let del_tag_map_sql = format!(
+                                "DELETE FROM output_tags_map WHERE {} IN (SELECT {} FROM outputs WHERE {} = {p1})",
+                                qc("outputId"),
+                                qc("outputId"),
+                                qc("transactionId")
+                            );
+                            let del_out_sql = format!(
+                                "DELETE FROM outputs WHERE {} = {p1}",
+                                qc("transactionId")
+                            );
+                            let del_lbl_sql = format!(
+                                "DELETE FROM tx_labels_map WHERE {} = {p1}",
+                                qc("transactionId")
+                            );
+                            let del_comm_sql = format!(
+                                "DELETE FROM commissions WHERE {} = {p1}",
+                                qc("transactionId")
+                            );
+                            let del_tx_sql = format!(
+                                "DELETE FROM transactions WHERE {} = {p1}",
+                                qc("transactionId")
+                            );
+                            for (tx_id,) in failed_tx_ids {
+                                sqlx::query(&restore_sql)
+                                    .bind(true)
+                                    .bind(tx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?;
+                                sqlx::query(&del_tag_map_sql)
+                                    .bind(tx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?;
+                                sqlx::query(&del_out_sql)
+                                    .bind(tx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?;
+                                sqlx::query(&del_lbl_sql)
+                                    .bind(tx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?;
+                                sqlx::query(&del_comm_sql)
+                                    .bind(tx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?;
+                                deleted_failed_txs += sqlx::query(&del_tx_sql)
+                                    .bind(tx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?
+                                    .rows_affected();
+                            }
+                            db_tx.commit().await?;
+                        }
+                        summary.push(format!(
+                            "purged {} failed reqs, {} failed transactions",
+                            req_res.rows_affected(),
+                            deleted_failed_txs
+                        ));
+                    }
+
+                    if params.purge_completed {
+                        let cutoff =
+                            now - chrono::Duration::milliseconds(params.purge_completed_age as i64);
+                        let scrub_sql = format!(
+                            "UPDATE transactions SET {} = NULL, {} = NULL \
+                             WHERE {} = 'completed' AND {} IS NOT NULL AND {} < {p1} \
+                               AND ({} IS NOT NULL OR {} IS NOT NULL)",
+                            qc("rawTx"),
+                            qc("inputBEEF"),
+                            qc("status"),
+                            qc("provenTxId"),
+                            qc("updated_at"),
+                            qc("rawTx"),
+                            qc("inputBEEF"),
+                        );
+                        let scrubbed = sqlx::query(&scrub_sql)
+                            .bind(cutoff)
+                            .execute(&self.write_pool)
+                            .await?;
+
+                        let req_sql = format!(
+                            "DELETE FROM proven_tx_reqs \
+                             WHERE {} = 'completed' AND {} = {p1} AND {} IS NOT NULL AND {} < {p2}",
+                            qc("status"),
+                            qc("notified"),
+                            qc("provenTxId"),
+                            qc("updated_at"),
+                        );
+                        let req_res = sqlx::query(&req_sql)
+                            .bind(true)
+                            .bind(cutoff)
+                            .execute(&self.write_pool)
+                            .await?;
+                        summary.push(format!(
+                            "scrubbed {} completed transactions, purged {} completed reqs",
+                            scrubbed.rows_affected(),
+                            req_res.rows_affected()
+                        ));
+                    }
+
+                    if params.purge_spent {
+                        let cutoff =
+                            now - chrono::Duration::milliseconds(params.purge_spent_age as i64);
+
+                        let mut proof_txids = HashSet::new();
+                        let spendable_outputs = StorageReader::find_outputs(
+                            self,
+                            &FindOutputsArgs {
+                                partial: OutputPartial {
+                                    spendable: Some(true),
+                                    ..Default::default()
+                                },
+                                tx_status: Some(vec![
+                                    crate::status::TransactionStatus::Sending,
+                                    crate::status::TransactionStatus::Unproven,
+                                    crate::status::TransactionStatus::Completed,
+                                    crate::status::TransactionStatus::Nosend,
+                                ]),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .await?;
+                        for output in spendable_outputs {
+                            let Some(txid) = output.txid else { continue };
+                            let Some(bytes) = crate::storage::beef::get_valid_beef_for_storage_reader(
+                                self,
+                                &txid,
+                                crate::storage::beef::TrustSelf::No,
+                                &HashSet::new(),
+                            )
+                            .await?
+                            else {
+                                continue;
+                            };
+                            let beef = Beef::from_binary(&mut Cursor::new(bytes)).map_err(|e| {
+                                WalletError::Internal(format!(
+                                    "purge_data: failed to parse proof BEEF for {txid}: {e}"
+                                ))
+                            })?;
+                            proof_txids.extend(beef.txs.into_iter().map(|tx| tx.txid));
+                        }
+
+                        let cand_sql = format!(
+                            "SELECT t.{tx_id}, t.{txid} FROM transactions t \
+                             WHERE t.{upd} < {p1} AND t.{status} = 'completed' \
+                               AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.{tx_id} = t.{tx_id} AND o.{spendable} = {p2})",
+                            tx_id = qc("transactionId"),
+                            txid = qc("txid"),
+                            upd = qc("updated_at"),
+                            status = qc("status"),
+                            spendable = qc("spendable"),
+                        );
+                        let candidates: Vec<(i64, Option<String>)> = sqlx::query_as(&cand_sql)
+                            .bind(cutoff)
+                            .bind(true)
+                            .fetch_all(&self.write_pool)
+                            .await?;
+
+                        let transaction_ids: Vec<i64> = candidates
+                            .into_iter()
+                            .filter(|(_, txid)| {
+                                txid.as_ref().is_none_or(|txid| !proof_txids.contains(txid))
+                            })
+                            .map(|(transaction_id, _)| transaction_id)
+                            .collect();
+
+                        let mut deleted_transactions = 0u64;
+                        let mut db_tx = self.write_pool.begin().await?;
+                        let clear_spent_sql = format!(
+                            "UPDATE outputs SET {} = NULL WHERE {} = {p1} AND {} = {p2}",
+                            qc("spentBy"),
+                            qc("spendable"),
+                            qc("spentBy")
+                        );
+                        let del_tag_map_sql = format!(
+                            "DELETE FROM output_tags_map WHERE {} IN (SELECT {} FROM outputs WHERE {} = {p1})",
+                            qc("outputId"),
+                            qc("outputId"),
+                            qc("transactionId")
+                        );
+                        let del_out_sql = format!(
+                            "DELETE FROM outputs WHERE {} = {p1}",
+                            qc("transactionId")
+                        );
+                        let del_lbl_sql = format!(
+                            "DELETE FROM tx_labels_map WHERE {} = {p1}",
+                            qc("transactionId")
+                        );
+                        let del_comm_sql = format!(
+                            "DELETE FROM commissions WHERE {} = {p1}",
+                            qc("transactionId")
+                        );
+                        let del_tx_sql = format!(
+                            "DELETE FROM transactions WHERE {} = {p1}",
+                            qc("transactionId")
+                        );
+                        for transaction_id in transaction_ids {
+                            sqlx::query(&clear_spent_sql)
+                                .bind(false)
+                                .bind(transaction_id)
+                                .execute(&mut *db_tx)
+                                .await?;
+                            sqlx::query(&del_tag_map_sql)
+                                .bind(transaction_id)
+                                .execute(&mut *db_tx)
+                                .await?;
+                            sqlx::query(&del_out_sql)
+                                .bind(transaction_id)
+                                .execute(&mut *db_tx)
+                                .await?;
+                            sqlx::query(&del_lbl_sql)
+                                .bind(transaction_id)
+                                .execute(&mut *db_tx)
+                                .await?;
+                            sqlx::query(&del_comm_sql)
+                                .bind(transaction_id)
+                                .execute(&mut *db_tx)
+                                .await?;
+                            deleted_transactions += sqlx::query(&del_tx_sql)
+                                .bind(transaction_id)
+                                .execute(&mut *db_tx)
+                                .await?
+                                .rows_affected();
+                        }
+
+                        let orphan_sql = format!(
+                            "SELECT p.{ptx_id}, p.{txid} FROM proven_txs p \
+                             WHERE p.{upd} < {p1} \
+                               AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.{ptx_id} = p.{ptx_id}) \
+                               AND NOT EXISTS (SELECT 1 FROM proven_tx_reqs r WHERE r.{ptx_id} = p.{ptx_id})",
+                            ptx_id = qc("provenTxId"),
+                            txid = qc("txid"),
+                            upd = qc("updated_at"),
+                        );
+                        let orphan_ptxs: Vec<(i64, String)> = sqlx::query_as(&orphan_sql)
+                            .bind(cutoff)
+                            .fetch_all(&mut *db_tx)
+                            .await?;
+                        let del_ptx_sql = format!(
+                            "DELETE FROM proven_txs WHERE {} = {p1}",
+                            qc("provenTxId")
+                        );
+                        for (ptx_id, ptx_txid) in orphan_ptxs {
+                            if !proof_txids.contains(&ptx_txid) {
+                                sqlx::query(&del_ptx_sql)
+                                    .bind(ptx_id)
+                                    .execute(&mut *db_tx)
+                                    .await?;
+                            }
+                        }
+
+                        db_tx.commit().await?;
+                        summary.push(format!("purged {deleted_transactions} spent transactions"));
+                    }
+
+                    if params.purge_monitor_events {
+                        let cutoff = now
+                            - chrono::Duration::milliseconds(params.purge_monitor_events_age as i64);
+                        let sql = format!(
+                            "DELETE FROM monitor_events WHERE {} < {p1}",
+                            qc("created_at")
+                        );
+                        let result = sqlx::query(&sql)
+                            .bind(cutoff)
+                            .execute(&self.write_pool)
+                            .await?;
+                        summary.push(format!(
+                            "purged {} old monitor events",
+                            result.rows_affected()
+                        ));
+                    }
+
+                    Ok(summary.join("; "))
+                }
+
+                async fn admin_stats(
+                    &self,
+                    auth_id: &str,
+                ) -> WalletResult<crate::wallet::types::AdminStatsResult> {
+                    use sqlx::Row;
+
+                    use crate::storage::sqlx_impl::dialect::{placeholder, Dialect};
+
+                    let d = $dialect;
+                    let qc = |c: &str| d.quote_column(c);
+                    let p1 = placeholder(d, 1);
+                    let p2 = placeholder(d, 2);
+                    let cast_type = match d {
+                        Dialect::Mysql => "SIGNED",
+                        Dialect::Sqlite | Dialect::Postgres => "BIGINT",
+                    };
+                    let now = chrono::Utc::now();
+                    let now_naive = now.naive_utc();
+                    let day = now_naive - chrono::Duration::days(1);
+                    let week = now_naive - chrono::Duration::days(7);
+                    let month = now_naive - chrono::Duration::days(30);
+                    let pool = self.read_pool();
+
+                    let count_table = |table: &str, since: Option<chrono::NaiveDateTime>| {
+                        let sql = match since {
+                            Some(_) => format!(
+                                "SELECT COUNT(*) FROM {table} WHERE {} >= {p1}",
+                                qc("created_at")
+                            ),
+                            None => format!("SELECT COUNT(*) FROM {table}"),
+                        };
+                        async move {
+                            let row = match since {
+                                Some(s) => sqlx::query(&sql).bind(s).fetch_one(pool).await?,
+                                None => sqlx::query(&sql).fetch_one(pool).await?,
+                            };
+                            Ok::<u64, WalletError>(row.get::<i64, _>(0).max(0) as u64)
+                        }
+                    };
+
+                    let count_tx_status = |status: &str, since: Option<chrono::NaiveDateTime>| {
+                        let sql = match since {
+                            Some(_) => format!(
+                                "SELECT COUNT(*) FROM transactions WHERE {} = {p1} AND {} >= {p2}",
+                                qc("status"),
+                                qc("created_at")
+                            ),
+                            None => format!(
+                                "SELECT COUNT(*) FROM transactions WHERE {} = {p1}",
+                                qc("status")
+                            ),
+                        };
+                        let st = status.to_string();
+                        async move {
+                            let row = match since {
+                                Some(s) => sqlx::query(&sql).bind(st).bind(s).fetch_one(pool).await?,
+                                None => sqlx::query(&sql).bind(st).fetch_one(pool).await?,
+                            };
+                            Ok::<u64, WalletError>(row.get::<i64, _>(0).max(0) as u64)
+                        }
+                    };
+
+                    let sum_satoshis = |is_default: bool, since: Option<chrono::NaiveDateTime>| {
+                        let sql = match (is_default, since.is_some()) {
+                            (true, true) => format!(
+                                "SELECT CAST(COALESCE(SUM(o.{sat}), 0) AS {cast_type}) \
+                                 FROM outputs o JOIN output_baskets b ON b.{bid} = o.{bid} \
+                                 WHERE o.{sp} = {p1} AND b.{name} = 'default' AND o.{cat} >= {p2}",
+                                sat = qc("satoshis"),
+                                bid = qc("basketId"),
+                                sp = qc("spendable"),
+                                name = qc("name"),
+                                cat = qc("created_at"),
+                            ),
+                            (true, false) => format!(
+                                "SELECT CAST(COALESCE(SUM(o.{sat}), 0) AS {cast_type}) \
+                                 FROM outputs o JOIN output_baskets b ON b.{bid} = o.{bid} \
+                                 WHERE o.{sp} = {p1} AND b.{name} = 'default'",
+                                sat = qc("satoshis"),
+                                bid = qc("basketId"),
+                                sp = qc("spendable"),
+                                name = qc("name"),
+                            ),
+                            (false, true) => format!(
+                                "SELECT CAST(COALESCE(SUM(o.{sat}), 0) AS {cast_type}) \
+                                 FROM outputs o LEFT JOIN output_baskets b ON b.{bid} = o.{bid} \
+                                 WHERE o.{sp} = {p1} AND (b.{name} IS NULL OR b.{name} != 'default') AND o.{cat} >= {p2}",
+                                sat = qc("satoshis"),
+                                bid = qc("basketId"),
+                                sp = qc("spendable"),
+                                name = qc("name"),
+                                cat = qc("created_at"),
+                            ),
+                            (false, false) => format!(
+                                "SELECT CAST(COALESCE(SUM(o.{sat}), 0) AS {cast_type}) \
+                                 FROM outputs o LEFT JOIN output_baskets b ON b.{bid} = o.{bid} \
+                                 WHERE o.{sp} = {p1} AND (b.{name} IS NULL OR b.{name} != 'default')",
+                                sat = qc("satoshis"),
+                                bid = qc("basketId"),
+                                sp = qc("spendable"),
+                                name = qc("name"),
+                            ),
+                        };
+                        async move {
+                            let row = match since {
+                                Some(s) => sqlx::query(&sql).bind(true).bind(s).fetch_one(pool).await?,
+                                None => sqlx::query(&sql).bind(true).fetch_one(pool).await?,
+                            };
+                            Ok::<u64, WalletError>(row.get::<i64, _>(0).max(0) as u64)
+                        }
+                    };
+
+                    Ok(crate::wallet::types::AdminStatsResult {
+                        requested_by: auth_id.to_string(),
+                        when: now.to_rfc3339(),
+                        users_day: count_table("users", Some(day)).await?,
+                        users_week: count_table("users", Some(week)).await?,
+                        users_month: count_table("users", Some(month)).await?,
+                        users_total: count_table("users", None).await?,
+                        transactions_day: count_table("transactions", Some(day)).await?,
+                        transactions_week: count_table("transactions", Some(week)).await?,
+                        transactions_month: count_table("transactions", Some(month)).await?,
+                        transactions_total: count_table("transactions", None).await?,
+                        tx_completed_day: count_tx_status("completed", Some(day)).await?,
+                        tx_completed_week: count_tx_status("completed", Some(week)).await?,
+                        tx_completed_month: count_tx_status("completed", Some(month)).await?,
+                        tx_completed_total: count_tx_status("completed", None).await?,
+                        tx_failed_day: count_tx_status("failed", Some(day)).await?,
+                        tx_failed_week: count_tx_status("failed", Some(week)).await?,
+                        tx_failed_month: count_tx_status("failed", Some(month)).await?,
+                        tx_failed_total: count_tx_status("failed", None).await?,
+                        tx_unprocessed_day: count_tx_status("unprocessed", Some(day)).await?,
+                        tx_unprocessed_week: count_tx_status("unprocessed", Some(week)).await?,
+                        tx_unprocessed_month: count_tx_status("unprocessed", Some(month)).await?,
+                        tx_unprocessed_total: count_tx_status("unprocessed", None).await?,
+                        tx_sending_day: count_tx_status("sending", Some(day)).await?,
+                        tx_sending_week: count_tx_status("sending", Some(week)).await?,
+                        tx_sending_month: count_tx_status("sending", Some(month)).await?,
+                        tx_sending_total: count_tx_status("sending", None).await?,
+                        tx_unproven_day: count_tx_status("unproven", Some(day)).await?,
+                        tx_unproven_week: count_tx_status("unproven", Some(week)).await?,
+                        tx_unproven_month: count_tx_status("unproven", Some(month)).await?,
+                        tx_unproven_total: count_tx_status("unproven", None).await?,
+                        tx_unsigned_day: count_tx_status("unsigned", Some(day)).await?,
+                        tx_unsigned_week: count_tx_status("unsigned", Some(week)).await?,
+                        tx_unsigned_month: count_tx_status("unsigned", Some(month)).await?,
+                        tx_unsigned_total: count_tx_status("unsigned", None).await?,
+                        tx_nosend_day: count_tx_status("nosend", Some(day)).await?,
+                        tx_nosend_week: count_tx_status("nosend", Some(week)).await?,
+                        tx_nosend_month: count_tx_status("nosend", Some(month)).await?,
+                        tx_nosend_total: count_tx_status("nosend", None).await?,
+                        tx_nonfinal_day: count_tx_status("nonfinal", Some(day)).await?,
+                        tx_nonfinal_week: count_tx_status("nonfinal", Some(week)).await?,
+                        tx_nonfinal_month: count_tx_status("nonfinal", Some(month)).await?,
+                        tx_nonfinal_total: count_tx_status("nonfinal", None).await?,
+                        tx_unfail_day: count_tx_status("unfail", Some(day)).await?,
+                        tx_unfail_week: count_tx_status("unfail", Some(week)).await?,
+                        tx_unfail_month: count_tx_status("unfail", Some(month)).await?,
+                        tx_unfail_total: count_tx_status("unfail", None).await?,
+                        satoshis_default_day: sum_satoshis(true, Some(day)).await?,
+                        satoshis_default_week: sum_satoshis(true, Some(week)).await?,
+                        satoshis_default_month: sum_satoshis(true, Some(month)).await?,
+                        satoshis_default_total: sum_satoshis(true, None).await?,
+                        satoshis_other_day: sum_satoshis(false, Some(day)).await?,
+                        satoshis_other_week: sum_satoshis(false, Some(week)).await?,
+                        satoshis_other_month: sum_satoshis(false, Some(month)).await?,
+                        satoshis_other_total: sum_satoshis(false, None).await?,
+                        baskets_day: count_table("output_baskets", Some(day)).await?,
+                        baskets_week: count_table("output_baskets", Some(week)).await?,
+                        baskets_month: count_table("output_baskets", Some(month)).await?,
+                        baskets_total: count_table("output_baskets", None).await?,
+                        labels_day: count_table("tx_labels", Some(day)).await?,
+                        labels_week: count_table("tx_labels", Some(week)).await?,
+                        labels_month: count_table("tx_labels", Some(month)).await?,
+                        labels_total: count_table("tx_labels", None).await?,
+                        tags_day: count_table("output_tags", Some(day)).await?,
+                        tags_week: count_table("output_tags", Some(week)).await?,
+                        tags_month: count_table("output_tags", Some(month)).await?,
+                        tags_total: count_table("output_tags", None).await?,
+                    })
+                }
             }
 
             #[async_trait]
@@ -1349,13 +2372,14 @@ macro_rules! impl_storage_rw_and_provider {
                         s
                     } else {
                         let identity_key = if self.storage_identity_key.is_empty() {
-                            use rand::RngCore;
-                            let mut bytes = [0u8; 33];
-                            rand::thread_rng().fill_bytes(&mut bytes);
-                            bytes
-                                .iter()
-                                .map(|b| format!("{:02x}", b))
-                                .collect::<String>()
+                            bsv::primitives::private_key::PrivateKey::from_random()
+                                .map_err(|e| {
+                                    WalletError::Internal(format!(
+                                        "failed to generate storage identity key: {e}"
+                                    ))
+                                })?
+                                .to_public_key()
+                                .to_der_hex()
                         } else {
                             self.storage_identity_key.clone()
                         };
@@ -1413,10 +2437,25 @@ macro_rules! impl_storage_rw_and_provider {
                         let sql = format!("DELETE FROM {}", table);
                         sqlx::query(&sql).execute(&self.write_pool).await?;
                     }
+                    {
+                        let mut guard = self.settings.write().await;
+                        *guard = None;
+                    }
+                    self.active.store(false, Ordering::Relaxed);
                     Ok(())
                 }
 
                 fn get_storage_identity_key(&self) -> WalletResult<String> {
+                    if !self.storage_identity_key.is_empty() {
+                        return Ok(self.storage_identity_key.clone());
+                    }
+                    if let Ok(guard) = self.settings.try_read() {
+                        if let Some(ref s) = *guard {
+                            if !s.storage_identity_key.is_empty() {
+                                return Ok(s.storage_identity_key.clone());
+                            }
+                        }
+                    }
                     Ok(self.storage_identity_key.clone())
                 }
 
@@ -1462,6 +2501,6 @@ impl_storage_rw_and_provider! {
     extract_trx = StorageSqlx::<sqlx::Postgres>::extract_pg_trx,
     migrate_fn = crate::migrations::run_postgres_migrations,
     trx_name = "PostgreSQL",
-    dbtype_str = "PostgreSQL",
+    dbtype_str = "Postgres",
     dialect = crate::storage::sqlx_impl::dialect::Dialect::Postgres
 }

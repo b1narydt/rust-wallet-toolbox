@@ -49,5 +49,6 @@ pub struct Certificate {
     /// Digital signature of the certificate.
     pub signature: String,
     /// Soft-delete flag.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub is_deleted: bool,
 }

@@ -98,6 +98,12 @@ pub struct CertificatePartial {
 pub struct FindCertificatesArgs {
     /// Column equality filters.
     pub partial: CertificatePartial,
+    /// Optional filter matching `certifier IN (...)` (applied in SQL before pagination).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certifiers: Option<Vec<String>>,
+    /// Optional filter matching `type IN (...)` (applied in SQL before pagination).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub types: Option<Vec<String>>,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
@@ -362,6 +368,18 @@ pub struct OutputPartial {
     pub script_offset: Option<i64>,
     /// Update the raw locking script bytes (update target only).
     pub locking_script: Option<Vec<u8>>,
+    /// Update the BRC-29 derivation prefix (update target only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derivation_prefix: Option<String>,
+    /// Update the BRC-29 derivation suffix (update target only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derivation_suffix: Option<String>,
+    /// Explicitly clear `basketId` to `NULL` during an update (avoids `basketId = 0` FK issues).
+    #[serde(skip)]
+    pub clear_basket_id: bool,
+    /// Explicitly clear `spentBy` to `NULL` during an update.
+    #[serde(skip)]
+    pub clear_spent_by: bool,
     /// When used as an update target, the row's `updated_at` timestamp to
     /// write. `None` leaves the auto-touch behavior: the update stamps the
     /// current time. Sync merges pass the source row's timestamp through so
@@ -387,6 +405,14 @@ pub struct FindOutputsArgs {
     /// Filter by spending transactions using `spentBy IN (...)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spent_by_ids: Option<Vec<i64>>,
+    /// Filter outputs by associated non-deleted output tag IDs in SQL before pagination.
+    /// An empty vector matches nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<i64>>,
+    /// When `true` and `tag_ids` is set, outputs must have ALL specified tags;
+    /// when `false`, outputs must have ANY of the specified tags.
+    #[serde(skip)]
+    pub tag_query_mode_all: bool,
     /// Only return records updated after this timestamp.
     pub since: Option<NaiveDateTime>,
     /// Pagination (limit/offset).
@@ -421,6 +447,12 @@ pub struct ProvenTxPartial {
     pub height: Option<i32>,
     /// Filter by block hash hex.
     pub block_hash: Option<String>,
+    /// Update the serialized merkle path bytes (update target only).
+    pub merkle_path: Option<Vec<u8>>,
+    /// Update the merkle root hex string (update target only).
+    pub merkle_root: Option<String>,
+    /// Update the transaction index within the block (update target only).
+    pub index: Option<i64>,
     /// When used as an update target, the row's `updated_at` timestamp to
     /// write. `None` leaves the auto-touch behavior: the update stamps the
     /// current time. Sync merges pass the source row's timestamp through so
@@ -467,6 +499,9 @@ pub struct ProvenTxReqPartial {
     pub attempts: Option<i32>,
     /// JSON-encoded processing history (update target only).
     pub history: Option<String>,
+    /// JSON-encoded notification payload (update target only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
     /// When used as an update target, the row's `updated_at` timestamp to
     /// write. `None` leaves the auto-touch behavior: the update stamps the
     /// current time. Sync merges pass the source row's timestamp through so
