@@ -9,7 +9,8 @@ use crate::storage::action_types::{
     AllocatedChangeInputRef, ChangeOutput, GenerateChangeSdkArgs, GenerateChangeSdkResult,
     MaxPossibleSatoshisAdjustment,
 };
-use crate::utility::tx_size::transaction_size;
+use crate::utility::conformance_entropy;
+use crate::utility::tx_size::{transaction_input_size, transaction_output_size, var_uint_size};
 
 /// Sentinel value: an output with this satoshis amount will be adjusted
 /// to the largest fundable amount.
@@ -178,63 +179,115 @@ fn validate_params(args: &GenerateChangeSdkArgs) -> WalletResult<Option<usize>> 
     Ok(has_max_possible_output)
 }
 
-/// Compute transaction size given current state.
+/// Compute transaction size given current state without heap allocations.
 fn compute_size(
     args: &GenerateChangeSdkArgs,
     allocated_len: usize,
     change_len: usize,
     added_inputs: usize,
     added_outputs: usize,
-) -> usize {
-    let input_script_lengths: Vec<usize> = args
+) -> WalletResult<usize> {
+    let change_inputs = allocated_len
+        .checked_add(added_inputs)
+        .ok_or_else(|| WalletError::Internal("Input count overflow".to_string()))?;
+    let total_inputs = args
         .fixed_inputs
-        .iter()
-        .map(|x| x.unlocking_script_length)
-        .chain(std::iter::repeat_n(
-            args.change_unlocking_script_length,
-            allocated_len + added_inputs,
-        ))
-        .collect();
-    let output_script_lengths: Vec<usize> = args
+        .len()
+        .checked_add(change_inputs)
+        .ok_or_else(|| WalletError::Internal("Input count overflow".to_string()))?;
+    let change_outputs = change_len
+        .checked_add(added_outputs)
+        .ok_or_else(|| WalletError::Internal("Output count overflow".to_string()))?;
+    let total_outputs = args
         .fixed_outputs
-        .iter()
-        .map(|x| x.locking_script_length)
-        .chain(std::iter::repeat_n(
-            args.change_locking_script_length,
-            change_len + added_outputs,
-        ))
-        .collect();
-    transaction_size(&input_script_lengths, &output_script_lengths)
+        .len()
+        .checked_add(change_outputs)
+        .ok_or_else(|| WalletError::Internal("Output count overflow".to_string()))?;
+
+    let mut size = 4usize
+        .checked_add(var_uint_size(total_inputs))
+        .and_then(|s| s.checked_add(var_uint_size(total_outputs)))
+        .and_then(|s| s.checked_add(4))
+        .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))?;
+
+    for inp in &args.fixed_inputs {
+        size = size
+            .checked_add(transaction_input_size(inp.unlocking_script_length))
+            .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))?;
+    }
+    let change_in_bytes = transaction_input_size(args.change_unlocking_script_length)
+        .checked_mul(change_inputs)
+        .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))?;
+    size = size
+        .checked_add(change_in_bytes)
+        .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))?;
+
+    for out in &args.fixed_outputs {
+        size = size
+            .checked_add(transaction_output_size(out.locking_script_length))
+            .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))?;
+    }
+    let change_out_bytes = transaction_output_size(args.change_locking_script_length)
+        .checked_mul(change_outputs)
+        .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))?;
+    size.checked_add(change_out_bytes)
+        .ok_or_else(|| WalletError::Internal("Transaction size overflow".to_string()))
 }
 
-/// Compute the target fee for a given state.
+/// Compute the target fee for a given state using checked arithmetic.
 fn fee_target(
     args: &GenerateChangeSdkArgs,
     allocated_len: usize,
     change_len: usize,
     added_inputs: usize,
     added_outputs: usize,
-) -> u64 {
-    let sz = compute_size(args, allocated_len, change_len, added_inputs, added_outputs);
-    // ceil(size * sats_per_kb / 1000)
-    ((sz as u64) * args.fee_model.value).div_ceil(1000)
+) -> WalletResult<u64> {
+    let sz = compute_size(args, allocated_len, change_len, added_inputs, added_outputs)?;
+    let sz_u64 = u64::try_from(sz)
+        .map_err(|_| WalletError::Internal("Transaction size overflow".to_string()))?;
+    let scaled = sz_u64
+        .checked_mul(args.fee_model.value)
+        .ok_or_else(|| WalletError::Internal("Fee calculation overflow".to_string()))?;
+    Ok(scaled.div_ceil(1000))
 }
 
 /// Sum of fixed input satoshis plus allocated change input satoshis.
-fn funding(args: &GenerateChangeSdkArgs, allocated: &[AllocatedChangeInputRef]) -> u64 {
-    let fixed_sum: u64 = args.fixed_inputs.iter().map(|i| i.satoshis).sum();
-    let change_sum: u64 = allocated.iter().map(|i| i.satoshis).sum();
-    fixed_sum + change_sum
+fn funding(
+    args: &GenerateChangeSdkArgs,
+    allocated: &[AllocatedChangeInputRef],
+) -> WalletResult<u64> {
+    let fixed_sum = args.fixed_inputs.iter().try_fold(0u64, |acc, i| {
+        acc.checked_add(i.satoshis)
+            .ok_or_else(|| WalletError::Internal("Input satoshis overflow".to_string()))
+    })?;
+    let change_sum = allocated.iter().try_fold(0u64, |acc, i| {
+        acc.checked_add(i.satoshis)
+            .ok_or_else(|| WalletError::Internal("Change input satoshis overflow".to_string()))
+    })?;
+    fixed_sum
+        .checked_add(change_sum)
+        .ok_or_else(|| WalletError::Internal("Total funding satoshis overflow".to_string()))
 }
 
 /// Sum of fixed output satoshis.
-fn spending(fixed_output_satoshis: &[u64]) -> u64 {
-    fixed_output_satoshis.iter().sum()
+fn spending(fixed_output_satoshis: &[u64]) -> WalletResult<u64> {
+    fixed_output_satoshis.iter().try_fold(0u64, |acc, &s| {
+        acc.checked_add(s)
+            .ok_or_else(|| WalletError::Internal("Output satoshis overflow".to_string()))
+    })
 }
 
 /// Sum of change output satoshis.
-fn change_total(outputs: &[ChangeOutput]) -> u64 {
-    outputs.iter().map(|o| o.satoshis).sum()
+fn change_total(outputs: &[ChangeOutput]) -> WalletResult<u64> {
+    outputs.iter().try_fold(0u64, |acc, o| {
+        acc.checked_add(o.satoshis)
+            .ok_or_else(|| WalletError::Internal("Change output satoshis overflow".to_string()))
+    })
+}
+
+/// Convert a `u64` satoshi count to `i64` with overflow check.
+fn u64_to_i64(val: u64, label: &str) -> WalletResult<i64> {
+    i64::try_from(val).map_err(|_| WalletError::Internal(format!("{label} satoshis overflow")))
 }
 
 /// Compute the excess fee (positive = overfunded, negative = underfunded).
@@ -245,18 +298,31 @@ fn fee_excess(
     fixed_output_satoshis: &[u64],
     added_inputs: usize,
     added_outputs: usize,
-) -> i64 {
-    let f = funding(args, allocated) as i64;
-    let s = spending(fixed_output_satoshis) as i64;
-    let c = change_total(change_outputs) as i64;
-    let ft = fee_target(
-        args,
-        allocated.len(),
-        change_outputs.len(),
-        added_inputs,
-        added_outputs,
-    ) as i64;
-    f - s - c - ft
+) -> WalletResult<i64> {
+    let f = u64_to_i64(funding(args, allocated)?, "funding")?;
+    let s = u64_to_i64(spending(fixed_output_satoshis)?, "spending")?;
+    let c = u64_to_i64(change_total(change_outputs)?, "change")?;
+    let ft = u64_to_i64(
+        fee_target(
+            args,
+            allocated.len(),
+            change_outputs.len(),
+            added_inputs,
+            added_outputs,
+        )?,
+        "fee_target",
+    )?;
+    f.checked_sub(s)
+        .and_then(|v| v.checked_sub(c))
+        .and_then(|v| v.checked_sub(ft))
+        .ok_or_else(|| WalletError::Internal("Fee excess calculation overflow".to_string()))
+}
+
+/// Draw a uniform `u64` from the wallet entropy source.
+fn next_random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    conformance_entropy::fill_random(&mut bytes);
+    u64::from_le_bytes(bytes)
 }
 
 /// Release all allocated change inputs back to the storage pool.
@@ -301,7 +367,6 @@ pub fn generate_change_sdk_with_no_send(
         args.fixed_outputs.iter().map(|o| o.satoshis).collect();
 
     // fee_excess_now is computed fresh after the starvation loop completes
-    // (see line ~458); earlier iterations recompute `fee_excess(...)` inline.
     let mut fee_excess_now: i64;
 
     let has_target_net_count = args.target_net_count.is_some();
@@ -315,7 +380,7 @@ pub fn generate_change_sdk_with_no_send(
         if !has_tnc {
             return false;
         }
-        net_change_count(co_len, ai_len) - 1 < target_net_count
+        net_change_count(co_len, ai_len).saturating_sub(1) < target_net_count
     };
 
     // If we want more change outputs, create them now.
@@ -330,7 +395,7 @@ pub fn generate_change_sdk_with_no_send(
                 &fixed_output_satoshis,
                 0,
                 0,
-            ) > 0)
+            )? > 0)
     {
         let sats = if change_outputs.is_empty() {
             args.change_first_satoshis
@@ -347,9 +412,6 @@ pub fn generate_change_sdk_with_no_send(
     let mut removing_outputs = false;
     loop {
         release_all(&mut allocated_change_inputs, &mut storage);
-        // Note: fee_excess_now is not used within this loop; each branch
-        // recomputes `fee_excess(...)` inline. The post-loop block below
-        // (line ~452) assigns fee_excess_now based on the final state.
 
         // Inner funding loop: add one change input at a time
         while fee_excess(
@@ -359,19 +421,22 @@ pub fn generate_change_sdk_with_no_send(
             &fixed_output_satoshis,
             0,
             0,
-        ) < 0
+        )? < 0
         {
             // Attempt to fund: compute target satoshis needed
             let mut exact_satoshis: Option<u64> = None;
             if !has_target_net_count && change_outputs.is_empty() {
-                let deficit = -fee_excess(
+                let fe = fee_excess(
                     args,
                     &allocated_change_inputs,
                     &change_outputs,
                     &fixed_output_satoshis,
                     1,
                     0,
-                );
+                )?;
+                let deficit = fe
+                    .checked_neg()
+                    .ok_or_else(|| WalletError::Internal("Deficit overflow".to_string()))?;
                 if deficit > 0 {
                     exact_satoshis = Some(deficit as u64);
                 }
@@ -388,21 +453,24 @@ pub fn generate_change_sdk_with_no_send(
             };
 
             let target_satoshis = {
-                let deficit = -fee_excess(
+                let fe = fee_excess(
                     args,
                     &allocated_change_inputs,
                     &change_outputs,
                     &fixed_output_satoshis,
                     1,
                     ao,
-                );
+                )?;
+                let deficit = fe
+                    .checked_neg()
+                    .ok_or_else(|| WalletError::Internal("Deficit overflow".to_string()))?;
                 let extra = if ao == 1 {
-                    2 * args.change_initial_satoshis
+                    args.change_initial_satoshis.saturating_mul(2)
                 } else {
                     0
                 };
                 if deficit > 0 {
-                    deficit as u64 + extra
+                    (deficit as u64).saturating_add(extra)
                 } else {
                     extra
                 }
@@ -420,7 +488,7 @@ pub fn generate_change_sdk_with_no_send(
                         &fixed_output_satoshis,
                         0,
                         0,
-                    );
+                    )?;
 
                     if !removing_outputs
                         && current_excess > 0
@@ -448,7 +516,7 @@ pub fn generate_change_sdk_with_no_send(
             &fixed_output_satoshis,
             0,
             0,
-        );
+        )?;
         if current_fe >= 0 || change_outputs.is_empty() {
             break;
         }
@@ -464,7 +532,7 @@ pub fn generate_change_sdk_with_no_send(
                 &fixed_output_satoshis,
                 0,
                 0,
-            ) < 0
+            )? < 0
         {
             change_outputs.pop();
         }
@@ -476,7 +544,7 @@ pub fn generate_change_sdk_with_no_send(
             &fixed_output_satoshis,
             0,
             0,
-        ) < 0
+        )? < 0
         {
             // Not enough funding even without change outputs
             break;
@@ -486,7 +554,10 @@ pub fn generate_change_sdk_with_no_send(
         // to reduce pointless churn
         let mut temp_inputs: Vec<AllocatedChangeInputRef> = allocated_change_inputs.clone();
         while temp_inputs.len() > 1 && change_outputs.len() > 1 {
-            let last_output_sats = change_outputs.last().unwrap().satoshis;
+            let Some(last_output) = change_outputs.last() else {
+                break;
+            };
+            let last_output_sats = last_output.satoshis;
             match temp_inputs
                 .iter()
                 .position(|ci| ci.satoshis <= last_output_sats)
@@ -509,7 +580,7 @@ pub fn generate_change_sdk_with_no_send(
         &fixed_output_satoshis,
         0,
         0,
-    );
+    )?;
 
     // Handle maxPossibleSatoshis adjustment
     let mut max_possible_adjustment: Option<MaxPossibleSatoshisAdjustment> = None;
@@ -520,17 +591,25 @@ pub fn generate_change_sdk_with_no_send(
                     "maxPossibleSatoshis output changed unexpectedly".to_string(),
                 ));
             }
-            let adjusted_i64 = fixed_output_satoshis[idx] as i64 + fee_excess_now;
+            let adjusted_i64 = u64_to_i64(fixed_output_satoshis[idx], "maxPossibleSatoshis")?
+                .checked_add(fee_excess_now)
+                .ok_or_else(|| WalletError::Internal("maxPossibleSatoshis overflow".to_string()))?;
             if adjusted_i64 <= 0 {
-                let more_needed = 1 - adjusted_i64;
-                let total_needed = fee_target(
-                    args,
-                    allocated_change_inputs.len(),
-                    change_outputs.len(),
-                    0,
-                    0,
-                ) as i64
-                    + 1;
+                let more_needed = 1i64
+                    .checked_sub(adjusted_i64)
+                    .ok_or_else(|| WalletError::Internal("more_needed overflow".to_string()))?;
+                let total_needed = u64_to_i64(
+                    fee_target(
+                        args,
+                        allocated_change_inputs.len(),
+                        change_outputs.len(),
+                        0,
+                        0,
+                    )?,
+                    "fee_target",
+                )?
+                .checked_add(1)
+                .ok_or_else(|| WalletError::Internal("total_needed overflow".to_string()))?;
                 release_all(&mut allocated_change_inputs, &mut storage);
                 return Err(WalletError::InsufficientFunds {
                     message: format!(
@@ -553,21 +632,27 @@ pub fn generate_change_sdk_with_no_send(
                 &fixed_output_satoshis,
                 0,
                 0,
-            );
+            )?;
         }
     }
 
     // Insufficient funds check
     if fee_excess_now < 0 {
-        let total_needed = spending(&fixed_output_satoshis) as i64
-            + fee_target(
-                args,
-                allocated_change_inputs.len(),
-                change_outputs.len(),
-                0,
-                0,
-            ) as i64;
-        let more_needed = -fee_excess_now;
+        let total_needed = u64_to_i64(spending(&fixed_output_satoshis)?, "spending")?
+            .checked_add(u64_to_i64(
+                fee_target(
+                    args,
+                    allocated_change_inputs.len(),
+                    change_outputs.len(),
+                    0,
+                    0,
+                )?,
+                "fee_target",
+            )?)
+            .ok_or_else(|| WalletError::Internal("total_needed overflow".to_string()))?;
+        let more_needed = fee_excess_now
+            .checked_neg()
+            .ok_or_else(|| WalletError::Internal("more_needed overflow".to_string()))?;
         release_all(&mut allocated_change_inputs, &mut storage);
         return Err(WalletError::InsufficientFunds {
             message: format!("Insufficient funds: need {more_needed} more satoshis"),
@@ -578,41 +663,60 @@ pub fn generate_change_sdk_with_no_send(
 
     // If no change outputs but excess > 0, need a change output to recapture
     if change_outputs.is_empty() && fee_excess_now > 0 {
-        let total_needed = spending(&fixed_output_satoshis) as i64
-            + fee_target(
-                args,
-                allocated_change_inputs.len(),
-                change_outputs.len(),
-                0,
-                0,
-            ) as i64;
+        let total_needed = u64_to_i64(spending(&fixed_output_satoshis)?, "spending")?
+            .checked_add(u64_to_i64(
+                fee_target(
+                    args,
+                    allocated_change_inputs.len(),
+                    change_outputs.len(),
+                    0,
+                    0,
+                )?,
+                "fee_target",
+            )?)
+            .ok_or_else(|| WalletError::Internal("total_needed overflow".to_string()))?;
         release_all(&mut allocated_change_inputs, &mut storage);
         return Err(WalletError::InsufficientFunds {
             message: "Insufficient funds: need change output".to_string(),
             total_satoshis_needed: total_needed,
-            more_satoshis_needed: args.change_first_satoshis as i64,
+            more_satoshis_needed: u64_to_i64(args.change_first_satoshis, "change_first_satoshis")?,
         });
     }
 
     // === EXCESS DISTRIBUTION ===
-    // Distribute excess fees across change outputs (matching TS behavior)
+    // Distribute excess fees across change outputs (matching TS generateChange.ts:
+    // top up change_outputs[0] to change_initial_satoshis, then randomly distribute
+    // 25%..=50% of remaining excess to a random change output index each round).
     while !change_outputs.is_empty() && fee_excess_now > 0 {
+        let excess_u64 = fee_excess_now as u64;
         if change_outputs.len() == 1 {
-            change_outputs[0].satoshis += fee_excess_now as u64;
+            change_outputs[0].satoshis = change_outputs[0]
+                .satoshis
+                .checked_add(excess_u64)
+                .ok_or_else(|| WalletError::Internal("Change output overflow".to_string()))?;
             fee_excess_now = 0;
         } else if change_outputs[0].satoshis < args.change_initial_satoshis {
             let sats = std::cmp::min(
-                fee_excess_now as u64,
+                excess_u64,
                 args.change_initial_satoshis - change_outputs[0].satoshis,
             );
-            fee_excess_now -= sats as i64;
-            change_outputs[0].satoshis += sats;
+            fee_excess_now -= u64_to_i64(sats, "excess")?;
+            change_outputs[0].satoshis = change_outputs[0]
+                .satoshis
+                .checked_add(sats)
+                .ok_or_else(|| WalletError::Internal("Change output overflow".to_string()))?;
         } else {
-            // In TS this uses random distribution. For determinism in the
-            // pure function we distribute 50% to the first output at a time.
-            let sats = std::cmp::max(1, fee_excess_now as u64 / 2);
-            fee_excess_now -= sats as i64;
-            change_outputs[0].satoshis += sats;
+            // Randomly pick 25.00%..=50.00% of remaining excess (at least 1 sat)
+            // and a random change output index, matching TS generateChange.ts.
+            let pct_bps = 2500u128 + (next_random_u64() % 2501) as u128;
+            let raw_sats = ((excess_u64 as u128) * pct_bps) / 10_000u128;
+            let sats = (raw_sats as u64).max(1).min(excess_u64);
+            let idx = (next_random_u64() as usize) % change_outputs.len();
+            fee_excess_now -= u64_to_i64(sats, "excess")?;
+            change_outputs[idx].satoshis = change_outputs[idx]
+                .satoshis
+                .checked_add(sats)
+                .ok_or_else(|| WalletError::Internal("Change output overflow".to_string()))?;
         }
     }
 
@@ -623,12 +727,14 @@ pub fn generate_change_sdk_with_no_send(
         change_outputs.len(),
         0,
         0,
-    );
+    )?;
     let actual_fee = {
-        let f = funding(args, &allocated_change_inputs);
-        let s = spending(&fixed_output_satoshis);
-        let c = change_total(&change_outputs);
-        f - s - c
+        let f = funding(args, &allocated_change_inputs)?;
+        let s = spending(&fixed_output_satoshis)?;
+        let c = change_total(&change_outputs)?;
+        f.checked_sub(s)
+            .and_then(|v| v.checked_sub(c))
+            .ok_or_else(|| WalletError::Internal("Actual fee underflow".to_string()))?
     };
 
     // Validate result: fee must equal target fee
@@ -638,7 +744,7 @@ pub fn generate_change_sdk_with_no_send(
         change_outputs.len(),
         0,
         0,
-    );
+    )?;
     if actual_fee != expected_fee {
         return Err(WalletError::Internal(format!(
             "generateChangeSdk error: required fee error {expected_fee} !== {actual_fee}"

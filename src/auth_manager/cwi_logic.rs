@@ -239,8 +239,27 @@ pub fn derive_root_primary_key(
             presentation_key.len()
         )));
     }
-    let password_key =
-        derive_password_key(&token.password_salt, password, token.password_kdf.as_ref())?;
+    let password_key = zeroize::Zeroizing::new(derive_password_key(
+        &token.password_salt,
+        password,
+        token.password_kdf.as_ref(),
+    )?);
+    derive_root_primary_key_with_password_key(token, presentation_key, &password_key)
+}
+
+/// Derive the root primary key using an already-stretched `password_key`,
+/// avoiding redundant Argon2id invocations during `complete_auth`.
+pub(crate) fn derive_root_primary_key_with_password_key(
+    token: &UMPToken,
+    presentation_key: &[u8],
+    password_key: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    if presentation_key.len() != 32 {
+        return Err(WalletError::Internal(format!(
+            "Presentation key must be 32 bytes, got {}",
+            presentation_key.len()
+        )));
+    }
     if password_key.len() != presentation_key.len() {
         return Err(WalletError::Internal(format!(
             "Derived password key length {} does not match presentation key length {}",
@@ -248,7 +267,7 @@ pub fn derive_root_primary_key(
             presentation_key.len()
         )));
     }
-    let decryption_key = xor_keys(presentation_key, &password_key);
+    let decryption_key = zeroize::Zeroizing::new(xor_keys(presentation_key, password_key));
     let sym = SymmetricKey::from_bytes(&decryption_key)
         .map_err(|e| WalletError::Internal(format!("Failed to build decryption key: {e}")))?;
     let root_key = sym
@@ -282,8 +301,27 @@ pub fn derive_root_privileged_key(
             root_primary_key.len()
         )));
     }
-    let password_key =
-        derive_password_key(&token.password_salt, password, token.password_kdf.as_ref())?;
+    let password_key = zeroize::Zeroizing::new(derive_password_key(
+        &token.password_salt,
+        password,
+        token.password_kdf.as_ref(),
+    )?);
+    derive_root_privileged_key_with_password_key(token, root_primary_key, &password_key)
+}
+
+/// Derive the root privileged key using an already-stretched `password_key`,
+/// avoiding redundant Argon2id invocations during `complete_auth`.
+pub(crate) fn derive_root_privileged_key_with_password_key(
+    token: &UMPToken,
+    root_primary_key: &[u8],
+    password_key: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    if root_primary_key.len() != ROOT_KEY_SIZE {
+        return Err(WalletError::Internal(format!(
+            "Root primary key must be {ROOT_KEY_SIZE} bytes, got {}",
+            root_primary_key.len()
+        )));
+    }
     if password_key.len() != root_primary_key.len() {
         return Err(WalletError::Internal(format!(
             "Derived password key length {} does not match root primary key length {}",
@@ -291,7 +329,7 @@ pub fn derive_root_privileged_key(
             root_primary_key.len()
         )));
     }
-    let decryption_key = xor_keys(root_primary_key, &password_key);
+    let decryption_key = zeroize::Zeroizing::new(xor_keys(root_primary_key, password_key));
     let sym = SymmetricKey::from_bytes(&decryption_key).map_err(|e| {
         WalletError::Internal(format!("Failed to build privileged decryption key: {e}"))
     })?;

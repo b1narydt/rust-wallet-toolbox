@@ -42,8 +42,34 @@ pub enum SqliteSyncMode {
     Normal,
 }
 
+/// Redact password credentials from a database connection URL for safe logging.
+fn redact_url_password(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &url[authority_start..];
+    let path_start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..path_start];
+    let Some(at_pos) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let userinfo = &authority[..at_pos];
+    let redacted_userinfo = match userinfo.find(':') {
+        Some(colon) => format!("{}:[REDACTED]", &userinfo[..colon]),
+        None => "[REDACTED]".to_string(),
+    };
+    format!(
+        "{}{}{}",
+        &url[..authority_start],
+        redacted_userinfo,
+        &rest[at_pos..]
+    )
+}
+
 /// Configuration for storage pool connections.
-#[derive(Debug, Clone)]
+#[must_use]
+#[derive(Clone)]
 pub struct StorageConfig {
     /// Database connection URL (e.g., "sqlite::memory:" or "sqlite:wallet.db").
     pub url: String,
@@ -65,6 +91,28 @@ pub struct StorageConfig {
     pub write_acquire_timeout: Duration,
     /// Writer `PRAGMA synchronous` level (SQLite only).
     pub sqlite_synchronous: SqliteSyncMode,
+    /// Maximum lifetime of a pooled connection before it is recycled (reclaims
+    /// backend per-connection caches and buffers). `None` disables recycling.
+    pub max_lifetime: Option<Duration>,
+    /// Maximum number of prepared statements cached per connection.
+    pub statement_cache_capacity: usize,
+}
+
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("url", &redact_url_password(&self.url))
+            .field("sqlite_read_connections", &self.sqlite_read_connections)
+            .field("min_connections", &self.min_connections)
+            .field("max_connections", &self.max_connections)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("write_acquire_timeout", &self.write_acquire_timeout)
+            .field("sqlite_synchronous", &self.sqlite_synchronous)
+            .field("max_lifetime", &self.max_lifetime)
+            .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .finish()
+    }
 }
 
 impl Default for StorageConfig {
@@ -72,12 +120,14 @@ impl Default for StorageConfig {
         Self {
             url: String::from("sqlite::memory:"),
             sqlite_read_connections: 4,
-            min_connections: 2,
-            max_connections: 50,
-            idle_timeout: Duration::from_secs(600), // 10 minutes
+            min_connections: 1,
+            max_connections: 25,
+            idle_timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(5),
             write_acquire_timeout: Duration::from_secs(60),
             sqlite_synchronous: SqliteSyncMode::Full,
+            max_lifetime: Some(Duration::from_secs(1800)),
+            statement_cache_capacity: 128,
         }
     }
 }
@@ -104,5 +154,7 @@ pub fn verify_one<T>(mut results: Vec<T>) -> WalletResult<T> {
             results.len()
         )));
     }
-    Ok(results.pop().unwrap())
+    results
+        .pop()
+        .ok_or_else(|| WalletError::Internal("Expected exactly one result, got 0".to_string()))
 }

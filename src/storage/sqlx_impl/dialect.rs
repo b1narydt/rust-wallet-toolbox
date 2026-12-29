@@ -316,17 +316,30 @@ impl WhereBuilder {
     /// with a table alias ("pt.provenTxId"); each dot segment is quoted for
     /// the dialect.
     pub fn build_ordered_page(dialect: Dialect, order_cols: &[&str], paged: &Paged) -> String {
+        Self::build_ordered_page_dir(dialect, order_cols, paged, false)
+    }
+
+    /// Build `" ORDER BY <cols> [DESC] LIMIT n OFFSET m"` for a paged query.
+    pub fn build_ordered_page_dir(
+        dialect: Dialect,
+        order_cols: &[&str],
+        paged: &Paged,
+        descending: bool,
+    ) -> String {
         debug_assert!(
             !order_cols.is_empty(),
             "paged queries must order by a unique key"
         );
+        let dir = if descending { " DESC" } else { "" };
         let cols: Vec<String> = order_cols
             .iter()
             .map(|c| {
-                c.split('.')
+                let quoted = c
+                    .split('.')
                     .map(|seg| dialect.quote_column(seg))
                     .collect::<Vec<_>>()
-                    .join(".")
+                    .join(".");
+                format!("{quoted}{dir}")
             })
             .collect();
         format!(

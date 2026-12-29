@@ -165,6 +165,7 @@ pub fn normalize_originator(originator: &str) -> String {
 /// Returns an empty vector if the originator is invalid. For a valid originator,
 /// returns the canonical portless hostname first (and `hostname:port` if a port
 /// was present, for backwards compatibility with legacy port-tagged tokens).
+#[must_use]
 pub fn build_originator_lookup_values(originator: &str) -> Vec<String> {
     let Ok(prepared) = prepare_originator(originator) else {
         return Vec::new();
@@ -182,6 +183,7 @@ pub fn build_originator_lookup_values(originator: &str) -> Vec<String> {
 /// Compare two originator strings after strict BRC-73 validation and normalization.
 ///
 /// Always returns `false` if either input is empty or invalid (fail-closed).
+#[must_use]
 pub fn is_admin_originator(originator: &str, admin_originator: &str) -> bool {
     let (Ok(norm_orig), Ok(norm_admin)) = (
         prepare_originator(originator),

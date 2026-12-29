@@ -187,7 +187,10 @@ impl WalletMonitorTask for TaskNewHeader {
                 is_new = false;
             }
             Some(old) if old.height < current_header.height => {
-                let skip = current_header.height - old.height - 1;
+                let skip = current_header
+                    .height
+                    .saturating_sub(old.height)
+                    .saturating_sub(1);
                 let skipped = if skip > 0 {
                     format!(" SKIPPED {skip}")
                 } else {
@@ -204,19 +207,17 @@ impl WalletMonitorTask for TaskNewHeader {
                     "reorg header: {} {} (replaced {})",
                     current_header.height, current_header.hash, old.hash
                 );
-                // Queue the replaced header for TaskReorg processing.
+                // Queue the replaced header for TaskReorg processing (F-09: bounded & deduplicated).
                 if let Some(ref queue_arc) = self.deactivated_headers {
                     let mut queue = queue_arc.lock().await;
-                    let already = queue
-                        .iter()
-                        .any(|d| d.header.height == old.height && d.header.hash == old.hash);
-                    if !already {
-                        queue.push(DeactivatedHeader {
+                    crate::monitor::push_deactivated_header(
+                        &mut queue,
+                        DeactivatedHeader {
                             when_msecs: now_msecs(),
                             tries: 0,
                             header: old.clone(),
-                        });
-                    }
+                        },
+                    );
                 }
                 self.header = Some(current_header.clone());
             }
@@ -232,7 +233,7 @@ impl WalletMonitorTask for TaskNewHeader {
         } else if self.queued_header.is_some() {
             // Process new block header: header remained the tip for a full cycle.
             let delay = if let Some(when) = self.queued_header_when {
-                (now_msecs() - when) as f64 / 1000.0
+                now_msecs().saturating_sub(when) as f64 / 1000.0
             } else {
                 0.0
             };

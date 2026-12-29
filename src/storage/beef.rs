@@ -18,6 +18,14 @@ use bsv::transaction::chain_tracker::ChainTracker;
 use bsv::transaction::merkle_path::MerklePath;
 use bsv::transaction::transaction::Transaction as BsvTransaction;
 
+/// Maximum ancestor chain depth traversed during recursive BEEF hydration.
+///
+/// Prevents stack/heap exhaustion and DB query amplification on deep unmined chains.
+pub const MAX_BEEF_DEPTH: usize = 64;
+
+/// Maximum distinct transactions collected into a single hydrated BEEF.
+pub const MAX_BEEF_TXS: usize = 1024;
+
 /// How to handle self-signed (wallet-created) transactions in BEEF construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustSelf {
@@ -44,11 +52,36 @@ struct CollectedTx {
     input_beef: Option<Vec<u8>>,
 }
 
+/// Build a valid BEEF for `txid`, strictly scoping unmined `transactions` table
+/// lookups to `user_id` (`proven_txs` is chain-public and remains global).
+///
+/// Always prefer this entrypoint over [`get_valid_beef_for_txid`] on any
+/// authenticated multi-tenant wallet surface.
+pub async fn get_valid_beef_for_txid_for_user(
+    storage: &(dyn WalletStorageProvider + Send + Sync),
+    user_id: i64,
+    txid: &str,
+    trust_self: TrustSelf,
+    known_txids: &HashSet<String>,
+) -> WalletResult<Option<Vec<u8>>> {
+    let Some(beef) =
+        build_beef_for_provider_inner(storage, Some(user_id), txid, trust_self, known_txids)
+            .await?
+    else {
+        return Ok(None);
+    };
+    serialize_beef(&beef).map(Some)
+}
+
 /// Build a valid BEEF for the given txid by recursively walking input chains.
 ///
 /// Looks up the txid in ProvenTx table first. If found with merkle_path, it's
 /// a proven leaf. Otherwise looks up in Transaction table for raw_tx and
 /// recurses into input txids.
+///
+/// Note: For authenticated multi-tenant callers, prefer
+/// [`get_valid_beef_for_txid_for_user`] so unmined `transactions` rows are
+/// strictly scoped to the caller's `user_id`.
 ///
 /// Returns serialized BEEF bytes, or None if the transaction cannot be found.
 pub async fn get_valid_beef_for_txid(
@@ -57,7 +90,12 @@ pub async fn get_valid_beef_for_txid(
     trust_self: TrustSelf,
     known_txids: &HashSet<String>,
 ) -> WalletResult<Option<Vec<u8>>> {
-    get_valid_beef_for_txid_inner(storage, txid, trust_self, known_txids).await
+    let Some(beef) =
+        build_beef_for_provider_inner(storage, None, txid, trust_self, known_txids).await?
+    else {
+        return Ok(None);
+    };
+    serialize_beef(&beef).map(Some)
 }
 
 /// Build a valid BEEF for `txid` and verify every embedded merkle proof root
@@ -73,12 +111,13 @@ pub async fn get_valid_beef_for_txid_verified(
     known_txids: &HashSet<String>,
     chain_tracker: &dyn ChainTracker,
 ) -> WalletResult<Option<Vec<u8>>> {
-    let Some(bytes) = get_valid_beef_for_txid_inner(storage, txid, trust_self, known_txids).await?
+    let Some(beef) =
+        build_beef_for_provider_inner(storage, None, txid, trust_self, known_txids).await?
     else {
         return Ok(None);
     };
-    verify_beef_proofs(&bytes, chain_tracker).await?;
-    Ok(Some(bytes))
+    verify_beef_object_proofs(&beef, chain_tracker).await?;
+    serialize_beef(&beef).map(Some)
 }
 
 /// Verify that every BUMP merkle proof in a serialized BEEF computes a merkle
@@ -92,7 +131,13 @@ pub async fn verify_beef_proofs(
         parameter: "beef".to_string(),
         must_be: format!("valid binary BEEF: {e}"),
     })?;
+    verify_beef_object_proofs(&beef, chain_tracker).await
+}
 
+async fn verify_beef_object_proofs(
+    beef: &Beef,
+    chain_tracker: &dyn ChainTracker,
+) -> WalletResult<()> {
     for (idx, bump) in beef.bumps.iter().enumerate() {
         let computed_root = bump
             .compute_root(None)
@@ -125,16 +170,10 @@ pub async fn verify_beef_proofs(
 /// TS-parity hydration entry point — `getBeefForTransaction` (TS
 /// wallet-toolbox `storage/methods/getBeefForTransaction.ts`).
 ///
-/// Returns the COMPLETE, parsed BEEF for `txid`, hydrated from storage's own
-/// rows (ProvenTx proofs, Transaction raw_tx + stored inputBEEF) via the same
-/// recursive ancestor walk the monitor's broadcast rebuild trusts. Fails
-/// closed: a txid storage cannot hydrate is an error naming it, never a
-/// partial or absent BEEF.
-///
-/// This is the call one-shot / monitor-off processes (e.g. the enterprise
-/// box's spend-proof paths) want: a returned BEEF must be complete in itself,
-/// because a process that exits after signAction never benefits from the
-/// monitor's later rehydration (the live rust-mpc#352 failure mode).
+/// Returns the COMPLETE, parsed `Beef` directly (without redundant serialize +
+/// re-parse round-trip), hydrated from storage's own rows (`ProvenTx` proofs,
+/// `Transaction` `raw_tx` + stored `inputBEEF`). Fails closed if `txid` cannot
+/// be hydrated.
 ///
 /// `TrustSelf::No` — full raw txs + merkle proofs, no trust-elided txid-only
 /// entries (#326 posture). Pass known txids only when the consumer has
@@ -144,27 +183,64 @@ pub async fn get_beef_for_transaction(
     txid: &str,
     known_txids: &HashSet<String>,
 ) -> WalletResult<Beef> {
-    let bytes = get_valid_beef_for_txid(storage, txid, TrustSelf::No, known_txids)
+    build_beef_for_provider_inner(storage, None, txid, TrustSelf::No, known_txids)
         .await?
         .ok_or_else(|| {
             WalletError::Internal(format!(
                 "getBeefForTransaction: storage cannot hydrate a BEEF for {txid} \
                  (not proven and no stored transaction)"
             ))
-        })?;
-    let mut cursor = Cursor::new(&bytes);
-    Beef::from_binary(&mut cursor).map_err(|e| {
-        WalletError::Internal(format!(
-            "getBeefForTransaction: hydrated BEEF for {txid} failed to parse: {e}"
-        ))
-    })
+        })
+}
+
+/// Tenant-scoped `StorageReader` variant returning a parsed [`Beef`] directly
+/// (zero redundant binary round-trip).
+pub async fn get_beef_for_storage_reader_for_user<S: StorageReader + ?Sized>(
+    storage: &S,
+    user_id: i64,
+    txid: &str,
+    trust_self: TrustSelf,
+    known_txids: &HashSet<String>,
+) -> WalletResult<Option<Beef>> {
+    let mut collected: Vec<CollectedTx> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    collect_tx_bfs_reader(
+        storage,
+        Some(user_id),
+        txid,
+        trust_self,
+        known_txids,
+        &mut collected,
+        &mut visited,
+    )
+    .await?;
+    assemble_beef_from_collected(collected)
+}
+
+/// Tenant-scoped `StorageReader` variant returning serialized BEEF bytes.
+///
+/// Scopes all unmined `transactions` queries strictly to `user_id`.
+pub async fn get_valid_beef_for_storage_reader_for_user<S: StorageReader + ?Sized>(
+    storage: &S,
+    user_id: i64,
+    txid: &str,
+    trust_self: TrustSelf,
+    known_txids: &HashSet<String>,
+) -> WalletResult<Option<Vec<u8>>> {
+    let Some(beef) =
+        get_beef_for_storage_reader_for_user(storage, user_id, txid, trust_self, known_txids)
+            .await?
+    else {
+        return Ok(None);
+    };
+    serialize_beef(&beef).map(Some)
 }
 
 /// Variant accepting a `StorageReader` for use from within storage methods.
 ///
 /// Uses the low-level `StorageReader` trait (with explicit `None` trx args)
-/// instead of `WalletStorageProvider`. This allows it to be called from within
-/// `storage_create_action` where the storage is `&S: StorageReaderWriter`.
+/// instead of `WalletStorageProvider`. For authenticated paths, prefer
+/// [`get_valid_beef_for_storage_reader_for_user`].
 pub async fn get_valid_beef_for_storage_reader<S: StorageReader + ?Sized>(
     storage: &S,
     txid: &str,
@@ -173,8 +249,9 @@ pub async fn get_valid_beef_for_storage_reader<S: StorageReader + ?Sized>(
 ) -> WalletResult<Option<Vec<u8>>> {
     let mut collected: Vec<CollectedTx> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
-    collect_tx_recursive_reader(
+    collect_tx_bfs_reader(
         storage,
+        None,
         txid,
         trust_self,
         known_txids,
@@ -182,20 +259,25 @@ pub async fn get_valid_beef_for_storage_reader<S: StorageReader + ?Sized>(
         &mut visited,
     )
     .await?;
-    build_beef_from_collected(collected)
+    let Some(beef) = assemble_beef_from_collected(collected)? else {
+        return Ok(None);
+    };
+    serialize_beef(&beef).map(Some)
 }
 
-async fn get_valid_beef_for_txid_inner(
+async fn build_beef_for_provider_inner(
     storage: &dyn WalletStorageProvider,
+    user_id: Option<i64>,
     txid: &str,
     trust_self: TrustSelf,
     known_txids: &HashSet<String>,
-) -> WalletResult<Option<Vec<u8>>> {
+) -> WalletResult<Option<Beef>> {
     let mut collected: Vec<CollectedTx> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
 
-    collect_tx_recursive(
+    collect_tx_bfs_provider(
         storage,
+        user_id,
         txid,
         trust_self,
         known_txids,
@@ -204,136 +286,107 @@ async fn get_valid_beef_for_txid_inner(
     )
     .await?;
 
-    build_beef_from_collected(collected)
+    assemble_beef_from_collected(collected)
 }
 
-/// Recursively collect transaction data for BEEF construction.
-///
-/// Walks the input chain: for each unvisited input txid, checks if it's proven
-/// (has merkle_path), otherwise recurses into its inputs.
-async fn collect_tx_recursive(
-    storage: &dyn WalletStorageProvider,
-    txid: &str,
+/// Maximum number of txids queried per SQL `IN (...)` batch during BEEF frontier traversal.
+const BEEF_BATCH_CHUNK_SIZE: usize = 100;
+
+/// Process one chunk of unvisited frontier txids given batch-fetched `ProvenTx` and
+/// `Transaction` maps, appending resolved entries to `collected` and discovering the
+/// next BFS frontier level.
+#[allow(clippy::too_many_arguments)]
+fn process_beef_batch(
+    chunk: &[String],
+    mut proven_map: std::collections::HashMap<String, crate::tables::ProvenTx>,
+    mut tx_map: std::collections::HashMap<String, crate::tables::Transaction>,
     trust_self: TrustSelf,
     known_txids: &HashSet<String>,
     collected: &mut Vec<CollectedTx>,
     visited: &mut HashSet<String>,
+    next_frontier: &mut Vec<String>,
+    next_seen: &mut HashSet<String>,
 ) -> WalletResult<()> {
-    if visited.contains(txid) {
-        return Ok(());
-    }
-    visited.insert(txid.to_string());
+    for cur_txid in chunk {
+        if let Some(ptx) = proven_map.remove(cur_txid.as_str()) {
+            if trust_self == TrustSelf::Known {
+                collected.push(CollectedTx {
+                    raw_tx: Vec::new(),
+                    txid: cur_txid.clone(),
+                    merkle_path: None,
+                    txid_only: true,
+                    input_beef: None,
+                });
+            } else {
+                collected.push(CollectedTx {
+                    raw_tx: ptx.raw_tx,
+                    txid: cur_txid.clone(),
+                    merkle_path: Some(ptx.merkle_path),
+                    txid_only: false,
+                    input_beef: None,
+                });
+            }
+            continue;
+        }
 
-    // 1. Check if txid is in ProvenTx table (has merkle proof)
-    let proven = storage
-        .find_proven_txs(&FindProvenTxsArgs {
-            partial: ProvenTxPartial {
-                txid: Some(txid.to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await?;
+        let Some(tx_record) = tx_map.remove(cur_txid.as_str()) else {
+            if known_txids.contains(cur_txid.as_str()) {
+                collected.push(CollectedTx {
+                    raw_tx: Vec::new(),
+                    txid: cur_txid.clone(),
+                    merkle_path: None,
+                    txid_only: true,
+                    input_beef: None,
+                });
+            }
+            continue;
+        };
 
-    if let Some(ptx) = proven.into_iter().next() {
-        // Proven transaction -- it's a leaf with merkle proof
         if trust_self == TrustSelf::Known {
-            // In Known mode, proven txs are trusted as txid-only
             collected.push(CollectedTx {
                 raw_tx: Vec::new(),
-                txid: txid.to_string(),
+                txid: cur_txid.clone(),
                 merkle_path: None,
                 txid_only: true,
                 input_beef: None,
             });
-        } else {
-            collected.push(CollectedTx {
-                raw_tx: ptx.raw_tx,
-                txid: txid.to_string(),
-                merkle_path: Some(ptx.merkle_path),
-                txid_only: false,
-                input_beef: None,
-            });
+            continue;
         }
-        return Ok(());
-    }
 
-    // 2. Not proven -- check Transaction table.
-    // In TrustSelf::Known mode, skip fetching raw_tx/input_beef blobs (#70).
-    let txs = storage
-        .find_transactions(&FindTransactionsArgs {
-            partial: TransactionPartial {
-                txid: Some(txid.to_string()),
-                ..Default::default()
-            },
-            no_raw_tx: trust_self == TrustSelf::Known,
-            ..Default::default()
-        })
-        .await?;
-
-    let tx_record = match txs.into_iter().next() {
-        Some(t) => t,
-        None => {
-            // Transaction not found in storage -- check if it's a known txid
-            if known_txids.contains(txid) {
+        let Some(raw_tx) = tx_record.raw_tx else {
+            if known_txids.contains(cur_txid.as_str()) {
                 collected.push(CollectedTx {
                     raw_tx: Vec::new(),
-                    txid: txid.to_string(),
+                    txid: cur_txid.clone(),
                     merkle_path: None,
                     txid_only: true,
                     input_beef: None,
                 });
             }
-            return Ok(());
-        }
-    };
+            continue;
+        };
 
-    // If trust_self is Known, treat wallet-created transactions as txid-only
-    if trust_self == TrustSelf::Known {
-        collected.push(CollectedTx {
-            raw_tx: Vec::new(),
-            txid: txid.to_string(),
-            merkle_path: None,
-            txid_only: true,
-            input_beef: None,
-        });
-        return Ok(());
-    }
+        let stored_input_beef = tx_record.input_beef.filter(|ib| !ib.is_empty());
 
-    let raw_tx = match tx_record.raw_tx {
-        Some(ref raw) => raw.clone(),
-        None => {
-            // No raw_tx available -- can't build BEEF for this path.
-            // If it's in known_txids, include as txid-only.
-            if known_txids.contains(txid) {
-                collected.push(CollectedTx {
-                    raw_tx: Vec::new(),
-                    txid: txid.to_string(),
-                    merkle_path: None,
-                    txid_only: true,
-                    input_beef: None,
-                });
-            }
-            return Ok(());
-        }
-    };
+        let bsv_tx = {
+            let mut cursor = Cursor::new(&raw_tx);
+            BsvTransaction::from_binary(&mut cursor).map_err(|e| {
+                WalletError::Internal(format!("Failed to parse raw_tx for {cur_txid}: {e}"))
+            })?
+        };
 
-    // Extract stored inputBEEF, filtering out empty values
-    let stored_input_beef = tx_record.input_beef.filter(|ib| !ib.is_empty());
-
-    // Parse raw_tx to extract input txids for recursion
-    let bsv_tx = {
-        let mut cursor = Cursor::new(&raw_tx);
-        BsvTransaction::from_binary(&mut cursor)
-            .map_err(|e| WalletError::Internal(format!("Failed to parse raw_tx for {txid}: {e}")))?
-    };
-
-    // Recurse into each input's source txid
-    for input in &bsv_tx.inputs {
-        if let Some(ref source_txid) = input.source_txid {
-            if !visited.contains(source_txid.as_str()) {
-                // If in known_txids, skip recursion and just add txid-only
+        for input in &bsv_tx.inputs {
+            if let Some(ref source_txid) = input.source_txid {
+                if visited.contains(source_txid.as_str()) {
+                    continue;
+                }
                 if known_txids.contains(source_txid.as_str()) {
+                    if visited.len() >= MAX_BEEF_TXS {
+                        return Err(WalletError::InvalidParameter {
+                            parameter: "beef".to_string(),
+                            must_be: format!("at most {MAX_BEEF_TXS} transactions per BEEF"),
+                        });
+                    }
                     visited.insert(source_txid.clone());
                     collected.push(CollectedTx {
                         raw_tx: Vec::new(),
@@ -342,48 +395,151 @@ async fn collect_tx_recursive(
                         txid_only: true,
                         input_beef: None,
                     });
-                } else {
-                    Box::pin(collect_tx_recursive(
-                        storage,
-                        source_txid,
-                        trust_self,
-                        known_txids,
-                        collected,
-                        visited,
-                    ))
-                    .await?;
+                } else if next_seen.insert(source_txid.clone()) {
+                    next_frontier.push(source_txid.clone());
                 }
             }
         }
-    }
 
-    // Add this transaction (not proven, with raw_tx, no merkle proof)
-    // Include stored inputBEEF so ancestor proof chains are preserved
-    collected.push(CollectedTx {
-        raw_tx,
-        txid: txid.to_string(),
-        merkle_path: None,
-        txid_only: false,
-        input_beef: stored_input_beef,
-    });
+        collected.push(CollectedTx {
+            raw_tx,
+            txid: cur_txid.clone(),
+            merkle_path: None,
+            txid_only: false,
+            input_beef: stored_input_beef,
+        });
+    }
 
     Ok(())
 }
 
-/// Build a BEEF from collected transactions and return serialized bytes.
+/// Collect transaction data for BEEF construction via batched BFS frontier queries (#70).
+///
+/// Walks the input graph level-by-level, batch-fetching `proven_txs` and `transactions`
+/// with `txids: Some(chunk)` (omitting `raw_tx`/`input_beef` in `TrustSelf::Known` mode)
+/// and skipping any `ProvenTx` whose `merkle_path` was cleared by reorg invalidation (#66).
+async fn collect_tx_bfs_provider(
+    storage: &dyn WalletStorageProvider,
+    user_id: Option<i64>,
+    root_txid: &str,
+    trust_self: TrustSelf,
+    known_txids: &HashSet<String>,
+    collected: &mut Vec<CollectedTx>,
+    visited: &mut HashSet<String>,
+) -> WalletResult<()> {
+    let mut frontier = vec![root_txid.to_string()];
+    let mut depth = 0usize;
+
+    while !frontier.is_empty() {
+        if depth > MAX_BEEF_DEPTH {
+            return Err(WalletError::InvalidParameter {
+                parameter: "beef".to_string(),
+                must_be: format!(
+                    "ancestor depth <= {MAX_BEEF_DEPTH} (exceeded while resolving {})",
+                    frontier[0]
+                ),
+            });
+        }
+
+        let mut batch = Vec::with_capacity(frontier.len());
+        for txid in frontier.drain(..) {
+            if visited.contains(&txid) {
+                continue;
+            }
+            if visited.len() >= MAX_BEEF_TXS {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "beef".to_string(),
+                    must_be: format!("at most {MAX_BEEF_TXS} transactions per BEEF"),
+                });
+            }
+            visited.insert(txid.clone());
+            batch.push(txid);
+        }
+
+        let mut next_frontier = Vec::new();
+        let mut next_seen = HashSet::new();
+
+        for chunk in batch.chunks(BEEF_BATCH_CHUNK_SIZE) {
+            let proven_rows = storage
+                .find_proven_txs(&FindProvenTxsArgs {
+                    txids: Some(chunk.to_vec()),
+                    no_raw_tx: trust_self == TrustSelf::Known,
+                    ..Default::default()
+                })
+                .await?;
+            // Skip any ProvenTx whose merkle_path was cleared on reorg invalidation (#66).
+            let mut proven_map = std::collections::HashMap::with_capacity(proven_rows.len());
+            for ptx in proven_rows {
+                if !ptx.merkle_path.is_empty() {
+                    proven_map.entry(ptx.txid.clone()).or_insert(ptx);
+                }
+            }
+
+            let unproven: Vec<String> = chunk
+                .iter()
+                .filter(|t| !proven_map.contains_key(t.as_str()))
+                .cloned()
+                .collect();
+
+            let mut tx_map = std::collections::HashMap::new();
+            if !unproven.is_empty() {
+                let tx_rows = storage
+                    .find_transactions(&FindTransactionsArgs {
+                        partial: TransactionPartial {
+                            user_id,
+                            ..Default::default()
+                        },
+                        txids: Some(unproven),
+                        no_raw_tx: trust_self == TrustSelf::Known,
+                        ..Default::default()
+                    })
+                    .await?;
+                for row in tx_rows {
+                    let Some(ref row_txid) = row.txid else {
+                        continue;
+                    };
+                    let replace =
+                        tx_map
+                            .get(row_txid)
+                            .is_none_or(|prev: &crate::tables::Transaction| {
+                                prev.raw_tx.is_none() && row.raw_tx.is_some()
+                            });
+                    if replace {
+                        tx_map.insert(row_txid.clone(), row);
+                    }
+                }
+            }
+
+            process_beef_batch(
+                chunk,
+                proven_map,
+                tx_map,
+                trust_self,
+                known_txids,
+                collected,
+                visited,
+                &mut next_frontier,
+                &mut next_seen,
+            )?;
+        }
+
+        frontier = next_frontier;
+        depth += 1;
+    }
+
+    Ok(())
+}
+
+/// Assemble a sorted `Beef` struct from collected transactions.
 ///
 /// Assembles through the SDK's merge semantics (the shapes TS
 /// `getBeefForTransaction` produces by building on a `Beef`):
 ///   * bumps go through `merge_bump`, which dedups identical bumps by
-///     (block height, computed root) and combines their leaves — raw
-///     `bumps.push` emitted one bump per proven tx even when they proved
-///     the same block;
+///     (block height, computed root) and combines their leaves;
 ///   * transactions go through `merge_raw_tx` / txid-only presence checks,
 ///     so a tx also carried by a stored inputBEEF cannot appear twice;
-///   * `sort_txs()` runs before serializing (TS `Beef.toBinary` sorts
-///     implicitly; the Rust SDK's does not), so ancestors precede children
-///     on the wire.
-fn build_beef_from_collected(collected: Vec<CollectedTx>) -> WalletResult<Option<Vec<u8>>> {
+///   * `sort_txs()` runs so ancestors precede children on the wire.
+fn assemble_beef_from_collected(collected: Vec<CollectedTx>) -> WalletResult<Option<Beef>> {
     if collected.is_empty() {
         return Ok(None);
     }
@@ -435,168 +591,134 @@ fn build_beef_from_collected(collected: Vec<CollectedTx>) -> WalletResult<Option
     // not sort, unlike TS).
     beef.sort_txs();
 
+    Ok(Some(beef))
+}
+
+fn serialize_beef(beef: &Beef) -> WalletResult<Vec<u8>> {
     let mut buf = Vec::new();
     beef.to_binary(&mut buf)
         .map_err(|e| WalletError::Internal(format!("Failed to serialize BEEF: {e}")))?;
-
-    Ok(Some(buf))
+    Ok(buf)
 }
 
-/// Recursively collect transaction data using the low-level `StorageReader` trait.
+/// Collect transaction data via batched BFS frontier queries using `StorageReader` (#70, #66).
 ///
-/// Used by `get_valid_beef_for_storage_reader` which is called from within
+/// Used by `get_valid_beef_for_storage_reader*` which is called from within
 /// storage method implementations where `WalletStorageProvider` isn't available.
-async fn collect_tx_recursive_reader<S: StorageReader + ?Sized>(
+async fn collect_tx_bfs_reader<S: StorageReader + ?Sized>(
     storage: &S,
-    txid: &str,
+    user_id: Option<i64>,
+    root_txid: &str,
     trust_self: TrustSelf,
     known_txids: &HashSet<String>,
     collected: &mut Vec<CollectedTx>,
     visited: &mut HashSet<String>,
 ) -> WalletResult<()> {
-    if visited.contains(txid) {
-        return Ok(());
-    }
-    visited.insert(txid.to_string());
+    let mut frontier = vec![root_txid.to_string()];
+    let mut depth = 0usize;
 
-    // 1. Check ProvenTx table
-    let proven = storage
-        .find_proven_txs(
-            &FindProvenTxsArgs {
-                partial: ProvenTxPartial {
-                    txid: Some(txid.to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-
-    if let Some(ptx) = proven.into_iter().next() {
-        if trust_self == TrustSelf::Known {
-            collected.push(CollectedTx {
-                raw_tx: Vec::new(),
-                txid: txid.to_string(),
-                merkle_path: None,
-                txid_only: true,
-                input_beef: None,
-            });
-        } else {
-            collected.push(CollectedTx {
-                raw_tx: ptx.raw_tx,
-                txid: txid.to_string(),
-                merkle_path: Some(ptx.merkle_path),
-                txid_only: false,
-                input_beef: None,
+    while !frontier.is_empty() {
+        if depth > MAX_BEEF_DEPTH {
+            return Err(WalletError::InvalidParameter {
+                parameter: "beef".to_string(),
+                must_be: format!(
+                    "ancestor depth <= {MAX_BEEF_DEPTH} (exceeded while resolving {})",
+                    frontier[0]
+                ),
             });
         }
-        return Ok(());
-    }
 
-    // 2. Check Transaction table.
-    // In TrustSelf::Known mode, skip fetching raw_tx/input_beef blobs (#70).
-    let txs = storage
-        .find_transactions(
-            &FindTransactionsArgs {
-                partial: TransactionPartial {
-                    txid: Some(txid.to_string()),
-                    ..Default::default()
-                },
-                no_raw_tx: trust_self == TrustSelf::Known,
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-
-    let tx_record = match txs.into_iter().next() {
-        Some(t) => t,
-        None => {
-            if known_txids.contains(txid) {
-                collected.push(CollectedTx {
-                    raw_tx: Vec::new(),
-                    txid: txid.to_string(),
-                    merkle_path: None,
-                    txid_only: true,
-                    input_beef: None,
+        let mut batch = Vec::with_capacity(frontier.len());
+        for txid in frontier.drain(..) {
+            if visited.contains(&txid) {
+                continue;
+            }
+            if visited.len() >= MAX_BEEF_TXS {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "beef".to_string(),
+                    must_be: format!("at most {MAX_BEEF_TXS} transactions per BEEF"),
                 });
             }
-            return Ok(());
+            visited.insert(txid.clone());
+            batch.push(txid);
         }
-    };
 
-    if trust_self == TrustSelf::Known {
-        collected.push(CollectedTx {
-            raw_tx: Vec::new(),
-            txid: txid.to_string(),
-            merkle_path: None,
-            txid_only: true,
-            input_beef: None,
-        });
-        return Ok(());
-    }
+        let mut next_frontier = Vec::new();
+        let mut next_seen = HashSet::new();
 
-    let raw_tx = match tx_record.raw_tx {
-        Some(ref raw) => raw.clone(),
-        None => {
-            if known_txids.contains(txid) {
-                collected.push(CollectedTx {
-                    raw_tx: Vec::new(),
-                    txid: txid.to_string(),
-                    merkle_path: None,
-                    txid_only: true,
-                    input_beef: None,
-                });
-            }
-            return Ok(());
-        }
-    };
-
-    // Extract stored inputBEEF, filtering out empty values
-    let stored_input_beef = tx_record.input_beef.filter(|ib| !ib.is_empty());
-
-    let bsv_tx = {
-        let mut cursor = Cursor::new(&raw_tx);
-        BsvTransaction::from_binary(&mut cursor)
-            .map_err(|e| WalletError::Internal(format!("Failed to parse raw_tx for {txid}: {e}")))?
-    };
-
-    for input in &bsv_tx.inputs {
-        if let Some(ref source_txid) = input.source_txid {
-            if !visited.contains(source_txid.as_str()) {
-                if known_txids.contains(source_txid.as_str()) {
-                    visited.insert(source_txid.clone());
-                    collected.push(CollectedTx {
-                        raw_tx: Vec::new(),
-                        txid: source_txid.clone(),
-                        merkle_path: None,
-                        txid_only: true,
-                        input_beef: None,
-                    });
-                } else {
-                    Box::pin(collect_tx_recursive_reader(
-                        storage,
-                        source_txid,
-                        trust_self,
-                        known_txids,
-                        collected,
-                        visited,
-                    ))
-                    .await?;
+        for chunk in batch.chunks(BEEF_BATCH_CHUNK_SIZE) {
+            let proven_rows = storage
+                .find_proven_txs(
+                    &FindProvenTxsArgs {
+                        txids: Some(chunk.to_vec()),
+                        no_raw_tx: trust_self == TrustSelf::Known,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await?;
+            // Skip any ProvenTx whose merkle_path was cleared on reorg invalidation (#66).
+            let mut proven_map = std::collections::HashMap::with_capacity(proven_rows.len());
+            for ptx in proven_rows {
+                if !ptx.merkle_path.is_empty() {
+                    proven_map.entry(ptx.txid.clone()).or_insert(ptx);
                 }
             }
-        }
-    }
 
-    // Include stored inputBEEF so ancestor proof chains are preserved
-    collected.push(CollectedTx {
-        raw_tx,
-        txid: txid.to_string(),
-        merkle_path: None,
-        txid_only: false,
-        input_beef: stored_input_beef,
-    });
+            let unproven: Vec<String> = chunk
+                .iter()
+                .filter(|t| !proven_map.contains_key(t.as_str()))
+                .cloned()
+                .collect();
+
+            let mut tx_map = std::collections::HashMap::new();
+            if !unproven.is_empty() {
+                let tx_rows = storage
+                    .find_transactions(
+                        &FindTransactionsArgs {
+                            partial: TransactionPartial {
+                                user_id,
+                                ..Default::default()
+                            },
+                            txids: Some(unproven),
+                            no_raw_tx: trust_self == TrustSelf::Known,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await?;
+                for row in tx_rows {
+                    let Some(ref row_txid) = row.txid else {
+                        continue;
+                    };
+                    let replace =
+                        tx_map
+                            .get(row_txid)
+                            .is_none_or(|prev: &crate::tables::Transaction| {
+                                prev.raw_tx.is_none() && row.raw_tx.is_some()
+                            });
+                    if replace {
+                        tx_map.insert(row_txid.clone(), row);
+                    }
+                }
+            }
+
+            process_beef_batch(
+                chunk,
+                proven_map,
+                tx_map,
+                trust_self,
+                known_txids,
+                collected,
+                visited,
+                &mut next_frontier,
+                &mut next_seen,
+            )?;
+        }
+
+        frontier = next_frontier;
+        depth += 1;
+    }
 
     Ok(())
 }

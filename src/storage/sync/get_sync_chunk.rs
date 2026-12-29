@@ -22,6 +22,147 @@ use crate::storage::sync::sync_map::{SyncChunk, SyncMap};
 use crate::storage::traits::provider::StorageProvider;
 use crate::storage::TrxToken;
 
+use crate::tables::{
+    Certificate, CertificateField, Commission, Output, OutputBasket, OutputTag, OutputTagMap,
+    ProvenTx, ProvenTxReq, Transaction, TxLabel, TxLabelMap,
+};
+
+/// Zero-allocation rough JSON byte-length estimator for sync chunk budgeting.
+///
+/// Mirrors the TS `maxRoughSize` heuristic without serializing every row to a
+/// temporary JSON `String` just to measure its length.
+trait RoughJsonSize {
+    fn rough_json_size(&self) -> i64;
+}
+
+#[inline]
+fn opt_str_size(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, |v| v.len() + 24)
+}
+
+#[inline]
+fn bytes_json_size(b: &[u8]) -> usize {
+    // JSON byte arrays serialize each u8 as 1-3 digits + comma (~3 bytes/elem avg).
+    b.len().saturating_mul(3).saturating_add(4)
+}
+
+#[inline]
+fn opt_bytes_size(b: &Option<Vec<u8>>) -> usize {
+    b.as_ref().map_or(0, |v| bytes_json_size(v) + 20)
+}
+
+impl RoughJsonSize for ProvenTx {
+    fn rough_json_size(&self) -> i64 {
+        let size = 220
+            + self.txid.len()
+            + bytes_json_size(&self.merkle_path)
+            + bytes_json_size(&self.raw_tx)
+            + self.block_hash.len()
+            + self.merkle_root.len();
+        size as i64
+    }
+}
+
+impl RoughJsonSize for OutputBasket {
+    fn rough_json_size(&self) -> i64 {
+        (200 + self.name.len()) as i64
+    }
+}
+
+impl RoughJsonSize for OutputTag {
+    fn rough_json_size(&self) -> i64 {
+        (160 + self.tag.len()) as i64
+    }
+}
+
+impl RoughJsonSize for TxLabel {
+    fn rough_json_size(&self) -> i64 {
+        (160 + self.label.len()) as i64
+    }
+}
+
+impl RoughJsonSize for Transaction {
+    fn rough_json_size(&self) -> i64 {
+        let size = 260
+            + self.reference.len()
+            + self.description.len()
+            + opt_str_size(&self.txid)
+            + opt_bytes_size(&self.input_beef)
+            + opt_bytes_size(&self.raw_tx);
+        size as i64
+    }
+}
+
+impl RoughJsonSize for Output {
+    fn rough_json_size(&self) -> i64 {
+        let size = 320
+            + opt_str_size(&self.output_description)
+            + self.purpose.len()
+            + self.output_type.len()
+            + opt_str_size(&self.txid)
+            + opt_str_size(&self.sender_identity_key)
+            + opt_str_size(&self.derivation_prefix)
+            + opt_str_size(&self.derivation_suffix)
+            + opt_str_size(&self.custom_instructions)
+            + opt_str_size(&self.spending_description)
+            + opt_bytes_size(&self.locking_script);
+        size as i64
+    }
+}
+
+impl RoughJsonSize for TxLabelMap {
+    fn rough_json_size(&self) -> i64 {
+        160
+    }
+}
+
+impl RoughJsonSize for OutputTagMap {
+    fn rough_json_size(&self) -> i64 {
+        160
+    }
+}
+
+impl RoughJsonSize for Certificate {
+    fn rough_json_size(&self) -> i64 {
+        let size = 260
+            + self.cert_type.len()
+            + self.serial_number.len()
+            + self.certifier.len()
+            + self.subject.len()
+            + opt_str_size(&self.verifier)
+            + self.revocation_outpoint.len()
+            + self.signature.len();
+        size as i64
+    }
+}
+
+impl RoughJsonSize for CertificateField {
+    fn rough_json_size(&self) -> i64 {
+        let size = 200 + self.field_name.len() + self.field_value.len() + self.master_key.len();
+        size as i64
+    }
+}
+
+impl RoughJsonSize for Commission {
+    fn rough_json_size(&self) -> i64 {
+        let size = 220 + self.key_offset.len() + bytes_json_size(&self.locking_script);
+        size as i64
+    }
+}
+
+impl RoughJsonSize for ProvenTxReq {
+    fn rough_json_size(&self) -> i64 {
+        let size = 260
+            + self.txid.len()
+            + opt_str_size(&self.batch)
+            + self.history.len()
+            + self.notify.len()
+            + bytes_json_size(&self.raw_tx)
+            + opt_bytes_size(&self.input_beef);
+        size as i64
+    }
+}
+
 /// Per-entity row offsets for sync chunk pagination.
 ///
 /// When a sync chunk can't return all changed entities in one call,
@@ -77,7 +218,7 @@ pub struct GetSyncChunkArgs<'a> {
     /// per-entity: the chunker spends it across all 12 entity types in
     /// dependency order.
     pub max_items: i64,
-    /// Rough byte budget for the whole chunk, measured as summed JSON length
+    /// Rough byte budget for the whole chunk, measured as estimated JSON length
     /// of the items (TS `maxRoughSize`).
     pub max_rough_size: i64,
     /// Per-entity row offsets for pagination within a sync window.
@@ -170,13 +311,7 @@ pub async fn get_sync_chunk(
                     let dest = $target.as_mut().expect("initialized above");
                     for item in items {
                         offset += 1;
-                        rough_size -= serde_json::to_string(&item)
-                            .map_err(|e| {
-                                WalletError::Internal(format!(
-                                    "getSyncChunk: failed to size entity row: {e}"
-                                ))
-                            })?
-                            .len() as i64;
+                        rough_size -= item.rough_json_size();
                         dest.push(item);
                         item_count -= 1;
                         if item_count <= 0 || rough_size < 0 {
@@ -245,6 +380,7 @@ pub async fn get_sync_chunk(
                         },
                         since: args.sync_map.output_tag.max_updated_at,
                         paged: Some(Paged { limit, offset }),
+                        ..Default::default()
                     },
                     trx,
                 )

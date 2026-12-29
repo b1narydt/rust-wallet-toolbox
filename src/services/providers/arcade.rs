@@ -109,7 +109,12 @@ impl ArcadeProvider {
             ));
         }
 
-        match resp.json::<ArcadeResponse>().await {
+        match crate::utility::http::read_json_capped::<ArcadeResponse>(
+            resp,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        {
             Ok(body) => ArcadeLookupResult::Found(body),
             Err(e) => ArcadeLookupResult::Error(format!("Failed to parse Arcade tx status: {e}")),
         }
@@ -135,7 +140,12 @@ impl ArcadeProvider {
             }
         };
         let status = response.status();
-        let body = match response.json::<ArcadeResponse>().await {
+        let body = match crate::utility::http::read_json_capped::<ArcadeResponse>(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        {
             Ok(body) => body,
             Err(e) => {
                 // On non-JSON auth/server error responses (e.g. plain-text 401/403/502),

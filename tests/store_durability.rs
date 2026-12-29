@@ -1023,7 +1023,7 @@ mod spend_lock_scope {
                 satoshis: satoshis * count as i64,
                 description: "seed funding".to_string(),
                 version: Some(funding.version as i32),
-                lock_time: Some(funding.lock_time as i32),
+                lock_time: Some(i64::from(funding.lock_time)),
                 txid: Some(funding_txid.clone()),
                 input_beef: None,
                 raw_tx: Some(funding_raw),

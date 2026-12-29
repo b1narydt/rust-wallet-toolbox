@@ -4,7 +4,7 @@
 //! that wires together the signer, storage, and ProtoWallet subsystems. Every method
 //! follows the validate-delegate-postprocess pattern from the TS reference.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 
@@ -14,7 +14,6 @@ use bsv::primitives::public_key::PublicKey;
 use bsv::primitives::signature::Signature;
 use bsv::primitives::symmetric_key::SymmetricKey;
 use bsv::services::overlay_tools::LookupResolver;
-use bsv::transaction::beef_party::BeefParty;
 use bsv::wallet::error::WalletError as SdkWalletError;
 use bsv::wallet::interfaces::{
     AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AcquisitionProtocol,
@@ -105,8 +104,8 @@ pub struct Wallet {
     /// Protocol wallet providing default WalletInterface implementations.
     pub proto: ProtoWallet,
 
-    // BeefParty state
-    beef: tokio::sync::Mutex<BeefParty>,
+    // Bounded BeefParty state (F-03)
+    beef: tokio::sync::Mutex<crate::wallet::beef_helpers::BoundedBeefParty>,
     /// Whether to include all source transactions in BEEF output.
     pub include_all_source_transactions: bool,
     /// Whether to automatically add known txids from storage.
@@ -115,11 +114,6 @@ pub struct Wallet {
     pub return_txid_only: bool,
     /// Self-trust configuration for signed operations.
     pub trust_self: Option<TrustSelf>,
-    // Stored for future BEEF-party operations; currently only referenced at
-    // construction time via `BeefParty::new(...)`. Kept to preserve the
-    // identity used to construct `beef` so later operations can rebind it.
-    #[allow(dead_code)]
-    user_party: String,
 
     // Overlay discovery cache
     overlay_cache: OverlayCache,
@@ -135,6 +129,27 @@ pub struct Wallet {
     /// and `signAction` reads. A delegated custody backend goes *inside* it (see
     /// [`WalletArgs::signing_provider`]) — never alongside it.
     signer: DefaultWalletSigner,
+}
+
+/// Share a single default `LookupResolver` per network so every `Wallet`
+/// construction does not allocate a fresh `reqwest::Client` / TLS root store (F-07).
+fn shared_default_lookup_resolver(
+    network: bsv::services::overlay_tools::Network,
+) -> Arc<LookupResolver> {
+    static MAINNET: OnceLock<Arc<LookupResolver>> = OnceLock::new();
+    static TESTNET: OnceLock<Arc<LookupResolver>> = OnceLock::new();
+    match network {
+        bsv::services::overlay_tools::Network::Mainnet => Arc::clone(MAINNET.get_or_init(|| {
+            Arc::new(LookupResolver::for_network(
+                bsv::services::overlay_tools::Network::Mainnet,
+            ))
+        })),
+        _ => Arc::clone(TESTNET.get_or_init(|| {
+            Arc::new(LookupResolver::for_network(
+                bsv::services::overlay_tools::Network::Testnet,
+            ))
+        })),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,8 +184,8 @@ impl Wallet {
         let root_pub_hex = args.key_deriver.root_key().to_public_key().to_der_hex();
         let user_party = format!("user {root_pub_hex}");
 
-        // Initialize BeefParty
-        let beef = BeefParty::new([user_party.clone()]);
+        // Initialize bounded BeefParty (F-03)
+        let beef = crate::wallet::beef_helpers::BoundedBeefParty::new(user_party);
 
         // Wire services into signer and verify chain alignment (F-11).
         let services_for_signer = args.services.clone().ok_or_else(|| {
@@ -233,7 +248,6 @@ impl Wallet {
             auto_known_txids: false,
             return_txid_only: false,
             trust_self: Some(TrustSelf::Known),
-            user_party,
             overlay_cache: OverlayCache::new(),
             // TS builds one from the chain when the caller supplies none
             // (Wallet.ts: `args.lookupResolver || new LookupResolver({...})`),
@@ -243,7 +257,7 @@ impl Wallet {
             // WalletBuilder, which had no way to set it.
             lookup_resolver: args
                 .lookup_resolver
-                .or_else(|| Some(Arc::new(LookupResolver::for_network(resolver_network)))),
+                .or_else(|| Some(shared_default_lookup_resolver(resolver_network))),
             random_vals: None,
             signer,
         })
@@ -353,22 +367,46 @@ impl Wallet {
         Ok(result.public_key.to_der_hex())
     }
 
-    /// Destroy the wallet: clears caches and pending sign actions, destroys
-    /// storage, and destroys the privileged key manager if present (F-21).
+    /// Destroy the wallet: stops and destroys the background monitor (if present),
+    /// clears caches and pending sign actions, destroys storage, and destroys the
+    /// privileged key manager if present (F-01, F-03, F-21).
     pub async fn destroy(&self) -> Result<(), WalletError> {
+        if let Some(ref monitor) = self.monitor {
+            monitor.destroy().await;
+        }
         self.overlay_cache.clear().await;
         self.signer.clear_pending_sign_actions().await;
         {
             let mut beef = self.beef.lock().await;
-            *beef = BeefParty::new([self.user_party.clone()]);
+            beef.reset();
         }
-        self.storage.destroy().await?;
-        if let Some(ref pkm) = self.privileged_key_manager {
+        let storage_res = self.storage.destroy().await;
+        let pkm_res = if let Some(ref pkm) = self.privileged_key_manager {
             pkm.destroy_key().await.map_err(|e| {
                 WalletError::Internal(format!("Failed to destroy privileged key: {e}"))
-            })?;
+            })
+        } else {
+            Ok(())
+        };
+        if let (Err(_), Err(ref pkm_err)) = (&storage_res, &pkm_res) {
+            tracing::error!(
+                error = %pkm_err,
+                "Wallet::destroy: privileged key manager teardown also failed alongside storage destroy error"
+            );
         }
+        storage_res?;
+        pkm_res?;
         Ok(())
+    }
+
+    /// Return all known transaction IDs currently cached in this wallet's
+    /// in-memory `BeefParty`, optionally merging `new_known_txids` first
+    /// (TS `Wallet.getKnownTxids` parity).
+    pub async fn get_known_txids(&self, new_known_txids: Option<&[String]>) -> Vec<String> {
+        let mut beef = self.beef.lock().await;
+        let known = crate::wallet::beef_helpers::get_known_txids(&mut beef.party, new_known_txids);
+        beef.sync_and_evict();
+        known
     }
 
     // -----------------------------------------------------------------------
@@ -463,6 +501,12 @@ impl Wallet {
         let base = args.expect("checked is_some above");
         let explicit_limit = base.limit;
         let mut offset = base.offset.unwrap_or(0);
+        if offset == i64::MIN {
+            return Err(WalletError::InvalidParameter {
+                parameter: "offset".to_string(),
+                must_be: "greater than i64::MIN".to_string(),
+            });
+        }
         let mut utxos: Vec<UtxoInfo> = Vec::new();
         let mut total: u64 = 0;
 
@@ -496,12 +540,21 @@ impl Wallet {
                 });
             }
 
-            if page_len < page_limit as usize
-                || (offset as usize + page_len) >= page.total_outputs as usize
-            {
+            let consumed = if offset < 0 {
+                // Negative offset starts at index (-offset - 1) from the end.
+                (offset.unsigned_abs().saturating_sub(1) as usize).saturating_add(page_len)
+            } else {
+                (offset as usize).saturating_add(page_len)
+            };
+
+            if page_len < page_limit as usize || consumed >= page.total_outputs as usize {
                 break;
             }
-            offset = offset.saturating_add(page_len as i64);
+            offset = if offset < 0 {
+                offset.saturating_sub(page_len as i64)
+            } else {
+                offset.saturating_add(page_len as i64)
+            };
         }
 
         Ok(WalletBalance { total, utxos })
@@ -840,24 +893,19 @@ async fn provider_symmetric_key(
     key_id: &str,
     counterparty: &Counterparty,
 ) -> Result<SymmetricKey, SdkWalletError> {
-    let key_bytes = provider
-        .derive_symmetric_key(protocol, key_id, counterparty)
-        .await
-        .map_err(to_sdk_error)?;
-    SymmetricKey::from_bytes(&key_bytes)
+    let key_bytes = zeroize::Zeroizing::new(
+        provider
+            .derive_symmetric_key(protocol, key_id, counterparty)
+            .await
+            .map_err(to_sdk_error)?,
+    );
+    SymmetricKey::from_bytes(&*key_bytes)
         .map_err(|e| SdkWalletError::Internal(format!("invalid provider symmetric key: {e}")))
 }
 
 /// Constant-time byte comparison for HMAC verification.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    subtle::ConstantTimeEq::ct_eq(a, b).into()
 }
 
 /// The NotImplemented error for key-linkage revelation under delegation: the
@@ -880,12 +928,12 @@ fn to_sdk_error(e: WalletError) -> SdkWalletError {
                 .unwrap_or_else(|_| e.to_string());
             SdkWalletError::InsufficientFunds(payload)
         }
-        WalletError::ReviewActions { .. } => {
+        WalletError::ReviewActions(_) => {
             let payload = serde_json::to_string(&e.to_wallet_error_object())
                 .unwrap_or_else(|_| e.to_string());
             SdkWalletError::ReviewActions(payload)
         }
-        WalletError::InvalidMerkleRoot { .. } => SdkWalletError::Protocol {
+        WalletError::InvalidMerkleRoot(_) => SdkWalletError::Protocol {
             code: 8,
             message: e.to_string(),
         },
@@ -1603,9 +1651,28 @@ impl WalletInterface for Wallet {
                 "revealSpecificKeyLinkage",
             ));
         }
-        self.proto
+        let mut result = self
+            .proto
             .reveal_specific_key_linkage(args, originator)
-            .await
+            .await?;
+        result.counterparty = match result.counterparty.counterparty_type {
+            bsv::wallet::types::CounterpartyType::Self_ => bsv::wallet::types::Counterparty {
+                counterparty_type: bsv::wallet::types::CounterpartyType::Other,
+                public_key: Some(result.prover.clone()),
+            },
+            bsv::wallet::types::CounterpartyType::Anyone => {
+                let anyone_key = bsv::primitives::private_key::PrivateKey::from_hex(
+                    "0000000000000000000000000000000000000000000000000000000000000001",
+                )
+                .map_err(|e| SdkWalletError::Internal(format!("invalid anyone key: {e}")))?;
+                bsv::wallet::types::Counterparty {
+                    counterparty_type: bsv::wallet::types::CounterpartyType::Other,
+                    public_key: Some(anyone_key.to_public_key()),
+                }
+            }
+            _ => result.counterparty,
+        };
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
@@ -1727,14 +1794,14 @@ impl WalletInterface for Wallet {
         // Check specOp throw review actions label
         for label in args.labels.as_deref().unwrap_or(&[]) {
             if crate::wallet::types::is_spec_op_throw_label(label) {
-                let err = WalletError::ReviewActions {
+                let err = WalletError::ReviewActions(Box::new(crate::error::ReviewActionsError {
                     message: "internalizeAction specOp throw review actions".to_string(),
                     review_action_results: vec![],
                     send_with_results: vec![],
                     txid: None,
                     tx: None,
                     no_send_change: vec![],
-                };
+                }));
                 return Err(to_sdk_error(err));
             }
         }
@@ -1870,32 +1937,38 @@ impl WalletInterface for Wallet {
                 let beef_trust_self = crate::storage::beef::TrustSelf::No;
                 let known_txids: HashSet<String> = HashSet::new();
                 let storage_provider = self.storage.get_active().await.map_err(to_sdk_error)?;
-
-                // Build a single merged BEEF from all txids through the SDK's
-                // merge semantics (TS listOutputs merges per-txid BEEFs with
-                // Beef.mergeBeef): merge_beef dedups bumps by (height, root)
-                // and re-derives bump indices — the previous hand-rolled
-                // bump-offset concat kept duplicate bumps, and its linear
-                // txid dedup could keep a tx pointing at the wrong copy.
-                let mut merged_beef = Beef::new(BEEF_V2);
-                for txid in &unique_txids {
-                    let beef_bytes_opt = crate::storage::beef::get_valid_beef_for_txid(
-                        storage_provider.as_ref(),
-                        txid,
-                        beef_trust_self,
-                        &known_txids,
-                    )
+                let identity_hex = self.identity_key.to_der_hex();
+                let user = storage_provider
+                    .find_user_by_identity_key(&identity_hex)
                     .await
                     .map_err(to_sdk_error)?;
 
-                    if let Some(beef_bytes) = beef_bytes_opt {
-                        merged_beef
-                            .merge_beef_from_binary(&beef_bytes)
-                            .map_err(|e| {
-                                to_sdk_error(crate::error::WalletError::Internal(format!(
-                                    "Failed to merge BEEF for {txid}: {e}"
-                                )))
-                            })?;
+                // Build a single merged BEEF from all txids through the SDK's
+                // merge semantics (TS listOutputs merges per-txid BEEFs with
+                // Beef.mergeBeef), strictly scoped to this wallet's user_id.
+                let mut merged_beef = Beef::new(BEEF_V2);
+                if let Some(user) = user {
+                    for txid in &unique_txids {
+                        let beef_bytes_opt =
+                            crate::storage::beef::get_valid_beef_for_txid_for_user(
+                                storage_provider.as_ref(),
+                                user.user_id,
+                                txid,
+                                beef_trust_self,
+                                &known_txids,
+                            )
+                            .await
+                            .map_err(to_sdk_error)?;
+
+                        if let Some(beef_bytes) = beef_bytes_opt {
+                            merged_beef
+                                .merge_beef_from_binary(&beef_bytes)
+                                .map_err(|e| {
+                                    to_sdk_error(crate::error::WalletError::Internal(format!(
+                                        "Failed to merge BEEF for {txid}: {e}"
+                                    )))
+                                })?;
+                        }
                     }
                 }
 
@@ -1919,7 +1992,7 @@ impl WalletInterface for Wallet {
             let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_beef(
                 beef_bytes,
-                &beef_lock,
+                &beef_lock.party,
                 self.return_txid_only,
             )?;
             *beef_bytes = verified;
@@ -2152,9 +2225,10 @@ impl ContextualWallet for Wallet {
         if self.auto_known_txids {
             let mut beef_lock = self.beef.lock().await;
             let known = crate::wallet::beef_helpers::get_known_txids(
-                &mut beef_lock,
+                &mut beef_lock.party,
                 options.known_txids.as_deref(),
             );
+            beef_lock.sync_and_evict();
             options.known_txids = (!known.is_empty()).then_some(known);
         }
 
@@ -2268,28 +2342,24 @@ impl ContextualWallet for Wallet {
             },
         };
 
-        // Merge result beef into BeefParty
-        if let Some(ref tx_bytes) = result.tx {
+        // Merge result beef into bounded BeefParty, verify txid-only entries, then enforce cap (F-03)
+        if let Some(ref mut tx_bytes) = result.tx {
             let mut beef_lock = self.beef.lock().await;
             if let Ok(beef) =
-                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(tx_bytes))
+                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(&*tx_bytes))
             {
-                if let Err(e) = beef_lock.beef.merge_beef(&beef) {
+                if let Err(e) = beef_lock.merge_beef(&beef) {
                     tracing::warn!("BeefParty merge failed: {e}");
                 }
             }
-        }
-
-        // Verify returned txid-only if applicable (F-10: pass known_txids)
-        if let Some(ref mut tx_bytes) = result.tx {
-            let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_atomic_beef(
                 tx_bytes,
-                &beef_lock,
+                &beef_lock.party,
                 self.return_txid_only,
                 options.known_txids.as_deref(),
-            )?;
-            *tx_bytes = verified;
+            );
+            beef_lock.evict_to_budget();
+            *tx_bytes = verified?;
         }
 
         // Check for unsuccessful results
@@ -2387,6 +2457,7 @@ impl ContextualWallet for Wallet {
             .await
             .map_err(to_sdk_error)?;
 
+        let effective_known_txids = signer_result.effective_known_txids;
         let mut result = SignActionResult {
             txid: signer_result.txid,
             tx: signer_result.tx,
@@ -2394,28 +2465,25 @@ impl ContextualWallet for Wallet {
                 .then_some(signer_result.send_with_results),
         };
 
-        // F-10: Merge signed result BEEF into BeefParty before verifying txid-only entries.
-        if let Some(ref tx_bytes) = result.tx {
+        // F-03 / F-10: Merge signed result BEEF into bounded BeefParty, verify txid-only entries
+        // using the effective known_txids from createAction, then always enforce cap.
+        if let Some(ref mut tx_bytes) = result.tx {
             let mut beef_lock = self.beef.lock().await;
             if let Ok(beef) =
-                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(tx_bytes))
+                bsv::transaction::beef::Beef::from_binary(&mut std::io::Cursor::new(&*tx_bytes))
             {
-                if let Err(e) = beef_lock.beef.merge_beef(&beef) {
+                if let Err(e) = beef_lock.merge_beef(&beef) {
                     tracing::warn!("BeefParty merge failed in signAction: {e}");
                 }
             }
-        }
-
-        // Verify returned txid-only if applicable
-        if let Some(ref mut tx_bytes) = result.tx {
-            let beef_lock = self.beef.lock().await;
             let verified = crate::wallet::beef_helpers::verify_returned_txid_only_atomic_beef(
                 tx_bytes,
-                &beef_lock,
+                &beef_lock.party,
                 self.return_txid_only,
-                None,
-            )?;
-            *tx_bytes = verified;
+                (!effective_known_txids.is_empty()).then_some(effective_known_txids.as_slice()),
+            );
+            beef_lock.evict_to_budget();
+            *tx_bytes = verified?;
         }
 
         // Check for unsuccessful results

@@ -78,7 +78,7 @@ impl BulkCdnOptions {
 /// Files are organised by height ranges and contain 80 bytes per header.
 pub struct BulkCdnIngestor {
     options: BulkCdnOptions,
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
     storage: RwLock<Option<Arc<dyn ChaintracksStorageIngest>>>,
     /// Cached file listing from the CDN JSON index.
     available_files: RwLock<Option<BulkHeaderFilesInfo>>,
@@ -87,12 +87,7 @@ pub struct BulkCdnIngestor {
 impl BulkCdnIngestor {
     /// Create a new CDN bulk ingestor from `options`.
     pub fn new(options: BulkCdnOptions) -> WalletResult<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(options.timeout_secs))
-            .user_agent(&options.user_agent)
-            .build()
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let client = crate::utility::http::shared_streaming_http_client()?;
 
         Ok(BulkCdnIngestor {
             options,
@@ -110,6 +105,13 @@ impl BulkCdnIngestor {
     /// Create a default testnet ingestor.
     pub fn testnet() -> WalletResult<Self> {
         Self::new(BulkCdnOptions::testnet())
+    }
+
+    fn get_request(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(self.options.timeout_secs))
+            .header(reqwest::header::USER_AGENT, &self.options.user_agent)
     }
 
     /// Build the full URL for a given resource path.
@@ -136,8 +138,7 @@ impl BulkCdnIngestor {
         debug!("Fetching CDN file listing from: {}", url);
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .header("Accept", "application/json")
             .send()
             .await
@@ -151,18 +152,122 @@ impl BulkCdnIngestor {
             )));
         }
 
-        let info: BulkHeaderFilesInfo = response
-            .json()
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        let info: BulkHeaderFilesInfo = crate::utility::http::read_json_capped(
+            response,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await?;
 
         info!("CDN has {} files available", info.files.len());
         Ok(info)
     }
 
+    /// Validate a manifest-supplied `source_url` against SSRF and insecure schemes.
+    ///
+    /// URLs matching the caller-configured `cdn_url` origin are always permitted
+    /// (allowing local test servers). Any other origin MUST use `https://` and
+    /// target a public host (rejecting loopback, private, link-local, unspecified,
+    /// and multicast addresses).
+    fn validate_source_url(&self, source: &str) -> WalletResult<()> {
+        let parsed = reqwest::Url::parse(source).map_err(|e| {
+            WalletError::Internal(format!("Invalid CDN source_url '{source}': {e}"))
+        })?;
+        if let Ok(cdn_base) = reqwest::Url::parse(&self.options.cdn_url) {
+            if parsed.origin() == cdn_base.origin() {
+                return Ok(());
+            }
+        }
+        if parsed.scheme() != "https" {
+            return Err(WalletError::Internal(format!(
+                "Refusing non-HTTPS manifest source_url: {source}"
+            )));
+        }
+        let host_raw = parsed.host_str().ok_or_else(|| {
+            WalletError::Internal(format!("Manifest source_url missing host: {source}"))
+        })?;
+        let host = host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw);
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let is_disallowed_v4 = |v4: std::net::Ipv4Addr| -> bool {
+                let octets = v4.octets();
+                let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+                let is_benchmark = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+                let is_this_net = octets[0] == 0;
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || is_cgnat
+                    || is_benchmark
+                    || is_this_net
+            };
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    if is_disallowed_v4(v4) {
+                        return Err(WalletError::Internal(format!(
+                            "Refusing private/local/reserved IP in manifest source_url: {source}"
+                        )));
+                    }
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    let mapped_private = v6.to_ipv4_mapped().is_some_and(is_disallowed_v4);
+                    if v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                        || is_ula
+                        || is_link_local
+                        || mapped_private
+                    {
+                        return Err(WalletError::Internal(format!(
+                            "Refusing private/local IPv6 in manifest source_url: {source}"
+                        )));
+                    }
+                }
+            }
+        } else {
+            let lower = host.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err(WalletError::Internal(format!(
+                    "Refusing local domain in manifest source_url: {source}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Download a binary header file from the CDN, verifying expected size and SHA-256 `file_hash`.
     async fn download_file(&self, file: &BulkHeaderFileInfo) -> WalletResult<Vec<u8>> {
-        let source = file.source_url.as_deref().unwrap_or(&self.options.cdn_url);
+        let valid_file_name = !file.file_name.is_empty()
+            && !file.file_name.starts_with('/')
+            && !file.file_name.contains("..")
+            && file
+                .file_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+        if !valid_file_name {
+            return Err(WalletError::Internal(format!(
+                "Invalid CDN manifest file_name: {}",
+                file.file_name
+            )));
+        }
+        let source = match file.source_url.as_deref() {
+            Some(src) if !src.is_empty() => {
+                self.validate_source_url(src)?;
+                src
+            }
+            _ => &self.options.cdn_url,
+        };
         let url = format!("{}/{}", source.trim_end_matches('/'), file.file_name);
 
         debug!(
@@ -173,8 +278,7 @@ impl BulkCdnIngestor {
         );
 
         let response = self
-            .client
-            .get(&url)
+            .get_request(&url)
             .send()
             .await
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -187,15 +291,28 @@ impl BulkCdnIngestor {
             )));
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| WalletError::Internal(e.to_string()))?;
-        let data = bytes.to_vec();
+        let data = crate::utility::http::read_body_capped(
+            response,
+            crate::utility::http::MAX_BULK_HEADERS_BODY_BYTES,
+        )
+        .await?;
+
+        if data.len() % 80 != 0 {
+            return Err(WalletError::Internal(format!(
+                "File {} has truncated header data: {} bytes (not a multiple of 80)",
+                file.file_name,
+                data.len()
+            )));
+        }
 
         // Validate expected size when `count` is declared.
         if file.count > 0 {
-            let expected_size = (file.count as usize) * 80;
+            let expected_size = (file.count as usize).checked_mul(80).ok_or_else(|| {
+                WalletError::Internal(format!(
+                    "File {} declared count {} overflows byte size",
+                    file.file_name, file.count
+                ))
+            })?;
             if data.len() != expected_size {
                 return Err(WalletError::Internal(format!(
                     "File {} size mismatch: expected {} bytes, got {}",
@@ -236,7 +353,16 @@ impl BulkCdnIngestor {
                 break;
             }
 
-            let header = self.deserialize_header(chunk, start_height + i as u32);
+            let Some(offset) = u32::try_from(i).ok() else {
+                warn!("Header index {} overflows u32", i);
+                break;
+            };
+            let Some(height) = start_height.checked_add(offset) else {
+                warn!("Header height overflows u32 at index {}", i);
+                break;
+            };
+
+            let header = self.deserialize_header(chunk, height);
             headers.push(header);
         }
 
@@ -385,9 +511,14 @@ impl BulkCdnIngestor {
         Ok(None)
     }
 
-    /// Synchronize missing height ranges from CDN files into attached storage.
+    /// Synchronize missing height ranges from CDN files into attached storage,
+    /// streaming one file at a time in bounded batches so peak RAM stays flat.
     async fn sync_missing_files(&self) -> WalletResult<BulkSyncResult> {
+        const BULK_BATCH_SIZE: usize = 10_000;
+        const LIVE_TIP_WINDOW: u32 = 200;
+
         let listing = self.fetch_file_listing().await?;
+        let files = listing.files.clone();
         *self.available_files.write().await = Some(listing);
 
         let avail = match self.get_available_range_from_cache().await? {
@@ -417,40 +548,159 @@ impl BulkCdnIngestor {
             }
         }
 
-        let mut ingested_headers = Vec::new();
+        missing_ranges.sort_by_key(|r| r.low);
+
+        let bulk_cutoff = avail.high.saturating_sub(LIVE_TIP_WINDOW);
+        let mut bulk_batch: Vec<BlockHeader> = Vec::with_capacity(BULK_BATCH_SIZE);
+        let mut recent_live: Vec<BlockHeader> = Vec::new();
+        let mut prev_height_hash: Option<(u32, String)> = None;
+
         for range in missing_ranges {
-            let headers = self.fetch_headers_for_range(&range).await?;
-            for header in headers {
-                if !validate_block_header_pow(&header) {
+            let mut selected = self.select_files_for_range(&files, &range);
+            selected.sort_by_key(|f| f.from_height);
+
+            for file in selected {
+                let data = self.download_file(&file).await?;
+                let (chunks, remainder) = data.as_chunks::<80>();
+                if !remainder.is_empty() {
                     return Err(WalletError::Internal(format!(
-                        "CDN header at height {} ({}) failed Proof-of-Work validation",
-                        header.height, header.hash
+                        "CDN header file {} has truncated data: {} bytes ({} trailing bytes)",
+                        file.file_name,
+                        data.len(),
+                        remainder.len()
                     )));
                 }
-                if let Some(ref stor) = storage {
-                    let live = LiveBlockHeader {
-                        version: header.version,
-                        previous_hash: header.previous_hash.clone(),
-                        merkle_root: header.merkle_root.clone(),
-                        time: header.time,
-                        bits: header.bits,
-                        nonce: header.nonce,
-                        height: header.height,
-                        hash: header.hash.clone(),
-                        chain_work: String::new(),
-                        is_chain_tip: false,
-                        is_active: false,
-                        header_id: None,
-                        previous_header_id: None,
-                    };
-                    stor.insert_header(live).await?;
+                if !chunks.is_empty() {
+                    if let Some(ref expected_prev) = file.prev_hash {
+                        if !expected_prev.is_empty() {
+                            let first_hdr = self.deserialize_header(&chunks[0], file.from_height);
+                            if !first_hdr.previous_hash.eq_ignore_ascii_case(expected_prev) {
+                                return Err(WalletError::Internal(format!(
+                                    "CDN file {} first header previous_hash mismatch: expected {}, got {}",
+                                    file.file_name, expected_prev, first_hdr.previous_hash
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(ref expected_last) = file.last_hash {
+                        if !expected_last.is_empty() {
+                            let last_idx = u32::try_from(chunks.len() - 1).map_err(|_| {
+                                WalletError::Internal("CDN header index overflow".to_string())
+                            })?;
+                            let last_height =
+                                file.from_height.checked_add(last_idx).ok_or_else(|| {
+                                    WalletError::Internal("CDN header height overflow".to_string())
+                                })?;
+                            let last_hdr =
+                                self.deserialize_header(&chunks[chunks.len() - 1], last_height);
+                            if !last_hdr.hash.eq_ignore_ascii_case(expected_last) {
+                                return Err(WalletError::Internal(format!(
+                                    "CDN file {} last header hash mismatch: expected {}, got {}",
+                                    file.file_name, expected_last, last_hdr.hash
+                                )));
+                            }
+                        }
+                    }
                 }
-                ingested_headers.push(header);
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let offset = u32::try_from(i).map_err(|_| {
+                        WalletError::Internal("CDN header index overflow".to_string())
+                    })?;
+                    let height = file.from_height.checked_add(offset).ok_or_else(|| {
+                        WalletError::Internal("CDN header height overflow".to_string())
+                    })?;
+                    if !range.contains(height) {
+                        continue;
+                    }
+                    let header = self.deserialize_header(chunk, height);
+                    if !validate_block_header_pow(&header) {
+                        return Err(WalletError::Internal(format!(
+                            "CDN header at height {} ({}) failed Proof-of-Work validation",
+                            header.height, header.hash
+                        )));
+                    }
+
+                    // Verify continuous previous_hash chain linkage.
+                    if height > 0 {
+                        let expected_prev = match &prev_height_hash {
+                            Some((ph, hash)) if *ph == height - 1 => Some(hash.clone()),
+                            _ => match &storage {
+                                Some(stor) => stor
+                                    .find_header_for_height(height - 1)
+                                    .await?
+                                    .map(|p| p.hash),
+                                None => None,
+                            },
+                        };
+                        if let Some(expected) = expected_prev {
+                            if header.previous_hash != expected {
+                                return Err(WalletError::Internal(format!(
+                                    "CDN header at height {} ({}) has broken previous_hash: expected {}, got {}",
+                                    header.height, header.hash, expected, header.previous_hash
+                                )));
+                            }
+                        }
+                    }
+                    prev_height_hash = Some((height, header.hash.clone()));
+
+                    if let Some(ref stor) = storage {
+                        if header.height < bulk_cutoff {
+                            bulk_batch.push(header);
+                            if bulk_batch.len() >= BULK_BATCH_SIZE {
+                                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+                                bulk_batch.clear();
+                            }
+                        } else {
+                            if !bulk_batch.is_empty() {
+                                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+                                bulk_batch.clear();
+                            }
+                            let live = LiveBlockHeader {
+                                version: header.version,
+                                previous_hash: header.previous_hash.clone(),
+                                merkle_root: header.merkle_root.clone(),
+                                time: header.time,
+                                bits: header.bits,
+                                nonce: header.nonce,
+                                height: header.height,
+                                hash: header.hash.clone(),
+                                chain_work: String::new(),
+                                is_chain_tip: false,
+                                is_active: false,
+                                header_id: None,
+                                previous_header_id: None,
+                            };
+                            stor.insert_header(live).await?;
+                            recent_live.push(header);
+                            if recent_live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                                let excess =
+                                    recent_live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                                recent_live.drain(..excess);
+                            }
+                        }
+                    } else {
+                        recent_live.push(header);
+                        if recent_live.len() > crate::chaintracks::MAX_LIVE_HEADER_CACHE {
+                            let excess =
+                                recent_live.len() - crate::chaintracks::MAX_LIVE_HEADER_CACHE;
+                            recent_live.drain(..excess);
+                        }
+                    }
+                }
             }
         }
 
+        if !bulk_batch.is_empty() {
+            if let Some(ref stor) = storage {
+                stor.insert_bulk_headers_batch(&bulk_batch).await?;
+            }
+            bulk_batch.clear();
+        }
+
+        recent_live.sort_by_key(|h| h.height);
+
         Ok(BulkSyncResult {
-            live_headers: ingested_headers,
+            live_headers: recent_live,
             done: true,
         })
     }
@@ -488,6 +738,8 @@ impl BulkIngestor for BulkCdnIngestor {
 
     async fn shutdown(&self) -> WalletResult<()> {
         info!("CDN bulk ingestor shutting down");
+        *self.storage.write().await = None;
+        *self.available_files.write().await = None;
         Ok(())
     }
 }
@@ -564,6 +816,7 @@ mod tests {
             file_hash: Some("abc123".to_string()),
             chain: "main".to_string(),
             source_url: None,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&info).unwrap();
@@ -582,6 +835,7 @@ mod tests {
             files: vec![],
             headers_per_file: 100000,
             last_updated: Some("2024-01-01".to_string()),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&info).unwrap();
@@ -602,6 +856,7 @@ mod tests {
                 file_hash: None,
                 chain: "main".to_string(),
                 source_url: None,
+                ..Default::default()
             },
             BulkHeaderFileInfo {
                 file_name: "100000_199999.bin".to_string(),
@@ -611,6 +866,7 @@ mod tests {
                 file_hash: None,
                 chain: "main".to_string(),
                 source_url: None,
+                ..Default::default()
             },
             BulkHeaderFileInfo {
                 file_name: "0_99999_test.bin".to_string(),
@@ -620,6 +876,7 @@ mod tests {
                 file_hash: None,
                 chain: "test".to_string(),
                 source_url: None,
+                ..Default::default()
             },
         ];
 
@@ -703,5 +960,84 @@ mod tests {
         let height = ingestor.get_present_height().await;
         assert!(height.is_ok());
         assert_eq!(height.unwrap(), 0);
+    }
+
+    #[test]
+    fn test_validate_source_url_ssrf_guards() {
+        let ingestor = BulkCdnIngestor::new(BulkCdnOptions::mainnet()).unwrap();
+
+        // Public HTTPS URLs and the configured CDN origin are allowed.
+        assert!(ingestor
+            .validate_source_url("https://cdn.example.com/headers/0_99999.bin")
+            .is_ok());
+        assert!(ingestor
+            .validate_source_url(&format!("{DEFAULT_CDN_URL}/0_99999.bin"))
+            .is_ok());
+
+        // Plain HTTP, loopback, RFC1918, CGNAT, benchmark, 0.0.0.0/8, cloud metadata, IPv6 local, and .local domains are rejected.
+        for blocked in [
+            "http://cdn.example.com/headers.bin",
+            "https://127.0.0.1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://192.168.1.1/router",
+            "https://100.64.0.1/cgnat",
+            "https://198.18.0.1/benchmark",
+            "https://0.0.0.0/this-net",
+            "https://0.1.2.3/this-net",
+            "https://[::1]/loopback",
+            "https://[fc00::1]/ula",
+            "https://[::ffff:127.0.0.1]/mapped",
+            "https://[::ffff:100.64.0.1]/mapped-cgnat",
+            "https://localhost/admin",
+            "https://sub.localhost/admin",
+            "https://metadata.google.internal/computeMetadata",
+        ] {
+            assert!(
+                ingestor.validate_source_url(blocked).is_err(),
+                "expected validate_source_url to reject {blocked}"
+            );
+        }
+
+        // Same-origin local test servers explicitly configured via cdn_url remain allowed.
+        let mut local_opts = BulkCdnOptions::mainnet();
+        local_opts.cdn_url = "http://127.0.0.1:18080".to_string();
+        let local_ingestor = BulkCdnIngestor::new(local_opts).unwrap();
+        assert!(local_ingestor
+            .validate_source_url("http://127.0.0.1:18080/0_99.bin")
+            .is_ok());
+        // Different local port/origin is still rejected.
+        assert!(local_ingestor
+            .validate_source_url("http://127.0.0.1:19999/other.bin")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_download_file_rejects_invalid_file_name() {
+        let ingestor = BulkCdnIngestor::new(BulkCdnOptions::mainnet()).unwrap();
+        for bad_name in [
+            "",
+            "/etc/passwd",
+            "../secret.bin",
+            "dir/../../secret.bin",
+            "headers.bin?token=1",
+            "headers.bin#frag",
+            "headers.bin\\evil",
+            "headers with spaces.bin",
+        ] {
+            let info = BulkHeaderFileInfo {
+                file_name: bad_name.to_string(),
+                count: 1,
+                ..Default::default()
+            };
+            let err = ingestor
+                .download_file(&info)
+                .await
+                .expect_err(&format!("expected invalid file_name '{bad_name}' to fail"));
+            assert!(
+                err.to_string().contains("Invalid CDN manifest file_name"),
+                "unexpected error for '{bad_name}': {err}"
+            );
+        }
     }
 }

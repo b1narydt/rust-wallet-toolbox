@@ -189,7 +189,7 @@ pub struct WocWsBlockHeader {
 ///
 /// Accepts both the legacy schema (`fromHeight`/`toHeight`) and the production
 /// Babbage CDN manifest schema (`firstHeight`, optional `toHeight`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkHeaderFileInfo {
     /// File name.
@@ -203,14 +203,26 @@ pub struct BulkHeaderFileInfo {
     /// Number of headers in file.
     pub count: u32,
     /// SHA256 hash of file contents (hex or base64).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_hash: Option<String>,
     /// Chain this file is for.
     #[serde(default)]
     pub chain: String,
     /// Source URL override.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// Cumulative chain work preceding `from_height`, when supplied by CDN manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_chain_work: Option<String>,
+    /// Cumulative chain work at the last header in this file, when supplied by CDN manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_chain_work: Option<String>,
+    /// Expected `previous_hash` of the first header in this file, when supplied by CDN manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    /// Expected `hash` of the last header in this file, when supplied by CDN manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hash: Option<String>,
 }
 
 impl BulkHeaderFileInfo {
@@ -230,16 +242,22 @@ impl BulkHeaderFileInfo {
 ///
 /// Accepts both legacy and production Babbage CDN manifest fields
 /// (`rootFolder`, `jsonFilename`, `headersPerFile`, `files`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkHeaderFilesInfo {
+    /// Optional root folder URL or path in CDN manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_folder: Option<String>,
+    /// Optional JSON manifest filename in CDN manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_filename: Option<String>,
     /// List of available files.
     pub files: Vec<BulkHeaderFileInfo>,
     /// Default headers per file.
     #[serde(default)]
     pub headers_per_file: u32,
     /// Last updated timestamp.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated: Option<String>,
 }
 

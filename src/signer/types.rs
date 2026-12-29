@@ -205,6 +205,10 @@ pub struct SignerSignActionResult {
     pub send_with_results: Vec<SendWithResult>,
     /// Results from non-delayed broadcast review.
     pub not_delayed_results: Option<Vec<ReviewActionResult>>,
+    /// Effective `known_txids` used when serializing the returned AtomicBEEF so
+    /// callers verifying txid-only entries do not reject ancestors the client
+    /// declared or auto-populated on `createAction`.
+    pub effective_known_txids: Vec<String>,
 }
 
 /// Result from signer internalizeAction.

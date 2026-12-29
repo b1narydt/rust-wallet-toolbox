@@ -23,6 +23,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use bsv::primitives::aes_gcm::{aes_gcm_decrypt_ts_compat, aes_gcm_encrypt_ts_compat};
 use rand::RngCore;
 use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
 
 use crate::error::{WalletError, WalletResult};
 use crate::storage::traits::provider::StorageProvider;
@@ -99,11 +100,12 @@ pub async fn export_brc39(
     password: &str,
     options: Option<&Brc39Options>,
 ) -> WalletResult<Vec<u8>> {
-    encrypt_brc39(
-        &export_brc38(storage, identity_key).await?,
-        password,
-        options,
-    )
+    let data = export_brc38(storage, identity_key).await?;
+    let password = Zeroizing::new(password.to_string());
+    let options = options.cloned();
+    tokio::task::spawn_blocking(move || encrypt_brc39(&data, &password, options.as_ref()))
+        .await
+        .map_err(|e| WalletError::Internal(format!("BRC-39 encryption task panicked: {e}")))?
 }
 
 /// Import an encrypted BRC-39 file into storage.
@@ -113,7 +115,12 @@ pub async fn import_brc39<S: PortableStorage>(
     password: &str,
     options: &Brc38ImportOptions,
 ) -> WalletResult<Brc38ImportResult> {
-    import_brc38(storage, &decrypt_brc39(bytes, password)?, options).await
+    let bytes = bytes.to_vec();
+    let password = Zeroizing::new(password.to_string());
+    let decrypted = tokio::task::spawn_blocking(move || decrypt_brc39(&bytes, &password))
+        .await
+        .map_err(|e| WalletError::Internal(format!("BRC-39 decryption task panicked: {e}")))??;
+    import_brc38(storage, &decrypted, options).await
 }
 
 /// Encrypt a validated BRC-38 document into a BRC-39 file (TS `encryptBRC39`).
@@ -169,9 +176,9 @@ pub(super) fn encrypt_with_params(
     parallelism: u8,
 ) -> WalletResult<Vec<u8>> {
     validate_kdf_params(iterations, memory_kib, parallelism, BRC39_HASH_LENGTH as u8)?;
-    let plaintext = canonicalize(data.as_value())?.into_bytes();
+    let plaintext = Zeroizing::new(canonicalize(data.as_value())?.into_bytes());
     let key = derive_brc39_key(password, salt, iterations, memory_kib, parallelism)?;
-    let ciphertext_and_tag = aes_gcm_encrypt_ts_compat(&key, nonce, &plaintext)
+    let ciphertext_and_tag = aes_gcm_encrypt_ts_compat(&*key, nonce, &plaintext)
         .map_err(|e| WalletError::Internal(format!("BRC-39 encryption failed: {e}")))?;
 
     let mut file = Vec::with_capacity(
@@ -273,10 +280,15 @@ pub fn decrypt_brc39(bytes: &[u8], password: &str) -> WalletResult<Brc38WalletDa
         header.memory_kib,
         header.parallelism,
     )?;
-    let plaintext = aes_gcm_decrypt_ts_compat(&key, nonce, ciphertext_and_tag)
-        .map_err(|_| WalletError::BadRequest("BRC-39 authentication failed".to_string()))?;
-    let json = String::from_utf8(plaintext)
-        .map_err(|_| WalletError::BadRequest("BRC-39 plaintext is not UTF-8".to_string()))?;
+    let plaintext = Zeroizing::new(
+        aes_gcm_decrypt_ts_compat(&*key, nonce, ciphertext_and_tag)
+            .map_err(|_| WalletError::BadRequest("BRC-39 authentication failed".to_string()))?,
+    );
+    let json = Zeroizing::new(
+        std::str::from_utf8(&plaintext)
+            .map_err(|_| WalletError::BadRequest("BRC-39 plaintext is not UTF-8".to_string()))?
+            .to_string(),
+    );
     parse_brc38_json(&json)
 }
 
@@ -288,8 +300,8 @@ fn derive_brc39_key(
     iterations: u32,
     memory_kib: u32,
     parallelism: u8,
-) -> WalletResult<[u8; BRC39_HASH_LENGTH]> {
-    let normalized: String = password.nfc().collect();
+) -> WalletResult<Zeroizing<[u8; BRC39_HASH_LENGTH]>> {
+    let normalized = Zeroizing::new(password.nfc().collect::<String>());
     let params = Params::new(
         memory_kib,
         iterations,
@@ -298,9 +310,9 @@ fn derive_brc39_key(
     )
     .map_err(|e| WalletError::BadRequest(format!("Invalid BRC-39 Argon2id parameters: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; BRC39_HASH_LENGTH];
+    let mut key = Zeroizing::new([0u8; BRC39_HASH_LENGTH]);
     argon2
-        .hash_password_into(normalized.as_bytes(), salt, &mut key)
+        .hash_password_into(normalized.as_bytes(), salt, &mut *key)
         .map_err(|e| WalletError::Internal(format!("BRC-39 key derivation failed: {e}")))?;
     Ok(key)
 }

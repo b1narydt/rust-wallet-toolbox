@@ -196,15 +196,17 @@ pub fn validate_wab_server_url(raw: &str) -> Result<String, WalletError> {
     Ok(format!("{scheme}://{normalized_authority}{trimmed_path}"))
 }
 
-/// Construct a hardened `reqwest::Client` with explicit connect/request timeouts
-/// and redirects disabled (preventing HTTPS->HTTP downgrade or SSRF redirects).
+/// Return a clone of the process-wide hardened `reqwest::Client` (10s connect,
+/// 30s request timeout, bounded idle pooling, redirects disabled).
 pub(crate) fn build_wab_http_client() -> Result<reqwest::Client, WalletError> {
-    reqwest::Client::builder()
-        .connect_timeout(WAB_CONNECT_TIMEOUT)
-        .timeout(WAB_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| WalletError::Internal(format!("Failed to construct WAB HTTP client: {e}")))
+    crate::utility::http::shared_http_client()
+        .cloned()
+        .or_else(|_| {
+            crate::utility::http::build_hardened_http_client(
+                WAB_CONNECT_TIMEOUT,
+                Some(WAB_REQUEST_TIMEOUT),
+            )
+        })
 }
 
 /// Read an HTTP response with status check, 1 MiB body limit, JSON parsing,

@@ -203,13 +203,19 @@ fn validate_status_for_txids_result(
     Ok(())
 }
 
-/// Build the default HTTP client with bounded connect and request timeouts (P1-4).
+/// Build the default hardened HTTP client with bounded connect/request timeouts
+/// and redirects disabled (P1-11).
 fn build_default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    crate::utility::http::shared_http_client()
+        .cloned()
+        .unwrap_or_else(|e| {
+            tracing::error!("failed to build shared hardened HTTP client: {e}");
+            crate::utility::http::build_hardened_http_client(
+                Duration::from_secs(10),
+                Some(Duration::from_secs(30)),
+            )
+            .expect("default hardened TLS/HTTP client")
+        })
 }
 
 /// The main services orchestrator struct.
@@ -500,9 +506,14 @@ impl Services {
 
     /// Compute the BIP113 11-block Median Time Past from the current chain tip.
     pub async fn get_median_time_past(&self) -> WalletResult<u32> {
-        let tip_height = self.get_height().await?;
+        let mut current = match self.chain_tracker.get_chain_tip().await {
+            Ok(Some(tip)) => tip,
+            _ => {
+                let tip_height = self.get_height().await?;
+                self.chain_tracker.get_header_for_height(tip_height).await?
+            }
+        };
         let mut times = Vec::with_capacity(11);
-        let mut current = self.chain_tracker.get_header_for_height(tip_height).await?;
         times.push(current.time);
 
         for _ in 1..11 {
@@ -1131,7 +1142,7 @@ impl WalletServices for Services {
         match classify_utxo_status(&result) {
             OutputUtxoVerdict::Unspent => Ok(true),
             OutputUtxoVerdict::Spent => Ok(false),
-            OutputUtxoVerdict::Unknown => Err(WalletError::Internal(format!(
+            OutputUtxoVerdict::Unknown => Err(WalletError::UtxoReviewInconclusive(format!(
                 "Inconclusive UTXO status for {outpoint}: {}",
                 result.error.unwrap_or_else(|| format!(
                     "provider '{}' returned status '{}'",
@@ -1439,11 +1450,24 @@ impl Services {
         )
         .await?;
 
-        // Merge into cache and refresh per-currency timestamps
+        // Merge into cache and refresh per-currency timestamps (F-13: bounded cap).
+        const MAX_FIAT_CURRENCIES: usize = 512;
         let fetched_at = Utc::now();
         let mut cached = self.fiat_exchange_rates.lock().await;
         let mut timestamps = self.fiat_rate_timestamps.lock().await;
         for (currency, rate) in &fetched.rates {
+            if cached.rates.len() >= MAX_FIAT_CURRENCIES && !cached.rates.contains_key(currency) {
+                let oldest = timestamps
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "USD")
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                    .or_else(|| cached.rates.keys().find(|k| k.as_str() != "USD").cloned());
+                if let Some(evict_key) = oldest {
+                    cached.rates.remove(&evict_key);
+                    timestamps.remove(&evict_key);
+                }
+            }
             cached.rates.insert(currency.clone(), *rate);
             timestamps.insert(currency.clone(), fetched_at);
         }

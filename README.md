@@ -96,11 +96,14 @@ async fn main() -> Result<(), WalletError> {
     // WalletBuilder provides a fluent API for configuring all subsystems.
     // build() also creates AND starts the background monitor (since services
     // are configured), so transactions broadcast out of the box.
+    let root_key = PrivateKey::from_hex(
+        "0000000000000000000000000000000000000000000000000000000000000001",
+    )
+    .map_err(|e| WalletError::Internal(e.to_string()))?;
+
     let setup = WalletBuilder::new()
         .chain(Chain::Test)
-        .root_key(PrivateKey::from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000001",
-        ).unwrap())
+        .root_key(root_key)
         .with_sqlite("wallet.db")
         .with_default_services()
         .build()
@@ -114,6 +117,12 @@ async fn main() -> Result<(), WalletError> {
     ).await.map_err(|e| WalletError::Internal(e.to_string()))?;
 
     println!("Authenticated: {}", auth.authenticated);
+
+    // Gracefully stop background monitor tasks and close storage pools.
+    if let Some(monitor) = &setup.monitor {
+        monitor.stop_tasks().await;
+    }
+    setup.wallet.destroy().await?;
 
     Ok(())
 }

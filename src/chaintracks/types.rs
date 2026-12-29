@@ -139,6 +139,35 @@ impl BaseBlockHeader {
         buf
     }
 
+    /// Deserialize from the canonical 80-byte Bitcoin header format (all fields LE).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; 80]) -> Self {
+        let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+
+        let mut prev_bytes = [0u8; 32];
+        prev_bytes.copy_from_slice(&bytes[4..36]);
+        prev_bytes.reverse();
+        let previous_hash = hex::encode(prev_bytes);
+
+        let mut merkle_bytes = [0u8; 32];
+        merkle_bytes.copy_from_slice(&bytes[36..68]);
+        merkle_bytes.reverse();
+        let merkle_root = hex::encode(merkle_bytes);
+
+        let time = u32::from_le_bytes([bytes[68], bytes[69], bytes[70], bytes[71]]);
+        let bits = u32::from_le_bytes([bytes[72], bytes[73], bytes[74], bytes[75]]);
+        let nonce = u32::from_le_bytes([bytes[76], bytes[77], bytes[78], bytes[79]]);
+
+        Self {
+            version,
+            previous_hash,
+            merkle_root,
+            time,
+            bits,
+            nonce,
+        }
+    }
+
     /// Compute the block hash and wrap into a `BlockHeader` at the given height.
     pub fn to_block_header_at_height(&self, height: u32) -> BlockHeader {
         let bytes = self.to_bytes();

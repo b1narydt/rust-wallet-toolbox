@@ -73,6 +73,10 @@ pub trait WalletMonitorTask: Send + Sync {
 
     /// Execute the task's work. Returns a log string describing what was done.
     async fn run_task(&mut self) -> Result<String, WalletError>;
+
+    /// Override to release background tasks/handles when the monitor stops or
+    /// is destroyed. Default implementation is a no-op.
+    async fn async_teardown(&mut self) {}
 }
 
 /// Default `async_setup` body, exposed as a free function so that

@@ -7,11 +7,9 @@ pub mod dev_console;
 pub mod persona;
 pub mod twilio;
 
-use std::sync::OnceLock;
-
 use crate::error::WalletError;
 use crate::wab_client::types::{CompleteAuthResponse, StartAuthResponse, WabResponse};
-use crate::wab_client::{build_wab_http_client, read_validated_json, validate_wab_server_url};
+use crate::wab_client::{read_validated_json, validate_wab_server_url};
 use async_trait::async_trait;
 
 pub use dev_console::DevConsoleInteractor;
@@ -19,11 +17,7 @@ pub use persona::PersonaIDInteractor;
 pub use twilio::TwilioPhoneInteractor;
 
 fn shared_interactor_client() -> Result<&'static reqwest::Client, WalletError> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| build_wab_http_client().map_err(|e| e.to_string())) {
-        Ok(c) => Ok(c),
-        Err(msg) => Err(WalletError::Internal(msg.clone())),
-    }
+    crate::utility::http::shared_http_client()
 }
 
 /// Trait for client-side authentication method interactors.

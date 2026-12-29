@@ -9,11 +9,12 @@
 //! are never missed), canonically validating replacement proofs, and persisting
 //! durable `"ReorgRecovery"` checkpoints in `monitor_events`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::error::WalletError;
 use crate::monitor::helpers::{now_msecs, validate_proof_against_services};
@@ -21,8 +22,10 @@ use crate::monitor::{DeactivatedHeader, ONE_MINUTE, ONE_SECOND};
 use crate::services::services::VerifiedMerkleProof;
 use crate::services::traits::WalletServices;
 use crate::services::types::BlockHeader;
+use crate::status::{ProvenTxReqStatus, TransactionStatus};
 use crate::storage::find_args::{
-    FindMonitorEventsArgs, FindProvenTxsArgs, MonitorEventPartial, Paged, ProvenTxPartial,
+    FindMonitorEventsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs, FindTransactionsArgs,
+    MonitorEventPartial, Paged, ProvenTxPartial, ProvenTxReqPartial, TransactionPartial,
 };
 use crate::storage::manager::WalletStorageManager;
 use crate::tables::{MonitorEvent, ProvenTx};
@@ -35,6 +38,9 @@ pub const REORG_RECOVERY_EVENT: &str = "ReorgRecovery";
 /// Default recent-height sweep depth behind the chain tip (matches TS `recentDepth = 12`).
 pub const DEFAULT_RECENT_DEPTH: u32 = 12;
 
+/// Maximum number of dead-lettered `(height, block_hash)` pairs tracked in memory/checkpoint.
+const MAX_DEAD_LETTERED_HEADERS: usize = 1024;
+
 /// Durable checkpoint persisted to `monitor_events` under `"ReorgRecovery"`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +49,10 @@ pub struct ReorgRecoveryCheckpoint {
     pub pending_headers: Vec<PersistedDeactivatedHeader>,
     /// Last chain tip height swept for recent-height orphaned proofs.
     pub last_swept_tip: Option<u32>,
+    /// Bounded FIFO list of dead-lettered `(height, block_hash)` pairs that
+    /// exhausted retries so `sweep_recent_heights` does not re-queue them endlessly.
+    #[serde(default)]
+    pub dead_lettered: Vec<(u32, String)>,
 }
 
 /// Serializable representation of a `DeactivatedHeader` for durable checkpoints.
@@ -152,6 +162,9 @@ pub struct TaskReorg {
     last_sweep_msecs: u64,
     /// Whether the durable `"ReorgRecovery"` checkpoint has been loaded.
     checkpoint_loaded: bool,
+    /// Bounded FIFO queue + O(1) lookup map of dead-lettered `(height, block_hash)` pairs.
+    dead_lettered_order: VecDeque<(u32, String)>,
+    dead_lettered_set: HashMap<u32, HashSet<String>>,
 }
 
 impl TaskReorg {
@@ -175,6 +188,8 @@ impl TaskReorg {
             recent_sweep_msecs: ONE_MINUTE * 2,
             last_sweep_msecs: 0,
             checkpoint_loaded: false,
+            dead_lettered_order: VecDeque::new(),
+            dead_lettered_set: HashMap::new(),
         }
     }
 
@@ -201,6 +216,8 @@ impl TaskReorg {
             recent_sweep_msecs: ONE_MINUTE * 2,
             last_sweep_msecs: 0,
             checkpoint_loaded: false,
+            dead_lettered_order: VecDeque::new(),
+            dead_lettered_set: HashMap::new(),
         }
     }
 
@@ -214,6 +231,33 @@ impl TaskReorg {
     pub fn with_recent_sweep_msecs(mut self, recent_sweep_msecs: u64) -> Self {
         self.recent_sweep_msecs = recent_sweep_msecs;
         self
+    }
+
+    fn record_dead_letter(&mut self, height: u32, hash: String) {
+        let inserted = self
+            .dead_lettered_set
+            .entry(height)
+            .or_default()
+            .insert(hash.clone());
+        if inserted {
+            self.dead_lettered_order.push_back((height, hash));
+            while self.dead_lettered_order.len() > MAX_DEAD_LETTERED_HEADERS {
+                if let Some((ev_height, ev_hash)) = self.dead_lettered_order.pop_front() {
+                    if let Some(set) = self.dead_lettered_set.get_mut(&ev_height) {
+                        set.remove(&ev_hash);
+                        if set.is_empty() {
+                            self.dead_lettered_set.remove(&ev_height);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_dead_lettered(&self, height: u32, hash: &str) -> bool {
+        self.dead_lettered_set
+            .get(&height)
+            .is_some_and(|hashes| hashes.contains(hash))
     }
 
     /// Load the latest durable `"ReorgRecovery"` checkpoint from `monitor_events`.
@@ -247,17 +291,16 @@ impl TaskReorg {
             if let Some(ref details) = ev.details {
                 if let Ok(cp) = serde_json::from_str::<ReorgRecoveryCheckpoint>(details) {
                     self.last_swept_tip = cp.last_swept_tip;
+                    for (h, hash) in cp.dead_lettered {
+                        self.record_dead_letter(h, hash);
+                    }
                     if !cp.pending_headers.is_empty() {
                         let mut queue = self.deactivated_headers.lock().await;
-                        let existing_keys: HashSet<(u32, String)> = queue
-                            .iter()
-                            .map(|h| (h.header.height, h.header.hash.clone()))
-                            .collect();
                         for persisted in cp.pending_headers {
-                            let key = (persisted.height, persisted.hash.clone());
-                            if !existing_keys.contains(&key) {
-                                queue.push(DeactivatedHeader::from(persisted));
-                            }
+                            crate::monitor::push_deactivated_header(
+                                &mut queue,
+                                DeactivatedHeader::from(persisted),
+                            );
                         }
                     }
                     break;
@@ -281,6 +324,7 @@ impl TaskReorg {
         let cp = ReorgRecoveryCheckpoint {
             pending_headers,
             last_swept_tip: self.last_swept_tip,
+            dead_lettered: self.dead_lettered_order.iter().cloned().collect(),
         };
         let now = chrono::Utc::now().naive_utc();
         let event = MonitorEvent {
@@ -291,10 +335,16 @@ impl TaskReorg {
             details: serde_json::to_string(&cp).ok(),
         };
         let inserted_id = self.storage.insert_monitor_event(&event).await?;
-        let _ = self
+        if let Err(e) = self
             .storage
             .delete_monitor_events_before_id(REORG_RECOVERY_EVENT, inserted_id)
-            .await;
+            .await
+        {
+            warn!(
+                "TaskReorg failed to prune old {} checkpoints before id {}: {}",
+                REORG_RECOVERY_EVENT, inserted_id, e
+            );
+        }
         Ok(())
     }
 
@@ -319,6 +369,8 @@ impl TaskReorg {
                     },
                     since: None,
                     paged: None,
+                    no_raw_tx: true,
+                    ..Default::default()
                 })
                 .await?;
             for ptx in by_hash {
@@ -335,6 +387,8 @@ impl TaskReorg {
                 },
                 since: None,
                 paged: None,
+                no_raw_tx: true,
+                ..Default::default()
             })
             .await?;
 
@@ -364,9 +418,181 @@ impl TaskReorg {
         Ok(rows)
     }
 
+    /// Immediately clear orphaned Merkle proof fields on `proven_txs` and revert linked
+    /// `transactions` (`Completed` -> `Unproven`) and `proven_tx_reqs` (`Completed` -> `Unmined`)
+    /// so orphaned proofs are never emitted in BEEF or presented as confirmed.
+    async fn invalidate_orphaned_proof(&self, ptx: &ProvenTx, log: &mut String) {
+        if !ptx.merkle_path.is_empty() || !ptx.merkle_root.is_empty() || !ptx.block_hash.is_empty()
+        {
+            let clear = ProvenTxPartial {
+                merkle_path: Some(Vec::new()),
+                merkle_root: Some(String::new()),
+                block_hash: Some(String::new()),
+                ..Default::default()
+            };
+            match self
+                .storage
+                .update_proven_tx(ptx.proven_tx_id, &clear)
+                .await
+            {
+                Ok(_) => {
+                    log.push_str(&format!(
+                        "    cleared orphaned proof fields on proven_tx_id={} txid={}\n",
+                        ptx.proven_tx_id, ptx.txid
+                    ));
+                }
+                Err(e) => {
+                    log.push_str(&format!(
+                        "    error clearing orphaned proof for txid {}: {}\n",
+                        ptx.txid, e
+                    ));
+                }
+            }
+        }
+
+        // Revert linked completed transactions to Unproven so callers/BEEF do not treat them as mined.
+        let mut seen_tx_ids = HashSet::new();
+        for tx_query in [
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    proven_tx_id: Some(ptx.proven_tx_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            if let Ok(txs) = self.storage.find_transactions(&tx_query).await {
+                for tx in txs {
+                    if !seen_tx_ids.insert(tx.transaction_id) {
+                        continue;
+                    }
+                    if tx.status == TransactionStatus::Completed {
+                        let _ = self
+                            .storage
+                            .update_transaction(
+                                tx.transaction_id,
+                                &TransactionPartial {
+                                    status: Some(TransactionStatus::Unproven),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        // Revert linked completed proven_tx_reqs to Unmined so TaskCheckForProofs re-acquires a proof.
+        if let Ok(reqs) = self
+            .storage
+            .find_proven_tx_reqs(&FindProvenTxReqsArgs {
+                partial: ProvenTxReqPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+        {
+            for req in reqs {
+                if req.status == ProvenTxReqStatus::Completed {
+                    let _ = self
+                        .storage
+                        .update_proven_tx_req(
+                            req.proven_tx_req_id,
+                            &ProvenTxReqPartial {
+                                status: Some(ProvenTxReqStatus::Unmined),
+                                notified: Some(false),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Restore any `Unproven` transactions / `Unmined` proven_tx_reqs back to `Completed`
+    /// after a replacement canonical proof has been persisted on `proven_txs`.
+    async fn restore_reproved_links(&self, ptx: &ProvenTx) {
+        let mut seen_tx_ids = HashSet::new();
+        for tx_query in [
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    proven_tx_id: Some(ptx.proven_tx_id),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            FindTransactionsArgs {
+                partial: TransactionPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            if let Ok(txs) = self.storage.find_transactions(&tx_query).await {
+                for tx in txs {
+                    if !seen_tx_ids.insert(tx.transaction_id) {
+                        continue;
+                    }
+                    if tx.status == TransactionStatus::Unproven {
+                        let _ = self
+                            .storage
+                            .update_transaction(
+                                tx.transaction_id,
+                                &TransactionPartial {
+                                    status: Some(TransactionStatus::Completed),
+                                    proven_tx_id: Some(ptx.proven_tx_id),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
+        if let Ok(reqs) = self
+            .storage
+            .find_proven_tx_reqs(&FindProvenTxReqsArgs {
+                partial: ProvenTxReqPartial {
+                    txid: Some(ptx.txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+        {
+            for req in reqs {
+                if req.status == ProvenTxReqStatus::Unmined {
+                    let _ = self
+                        .storage
+                        .update_proven_tx_req(
+                            req.proven_tx_req_id,
+                            &ProvenTxReqPartial {
+                                status: Some(ProvenTxReqStatus::Completed),
+                                proven_tx_id: Some(ptx.proven_tx_id),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Reprove a single affected `ProvenTx` with strict canonical Merkle path validation.
-    /// Returns `Ok(true)` if updated with a valid canonical proof, `Ok(false)` if unavailable
-    /// or non-canonical.
+    /// Returns `true` if updated with a valid canonical proof, `false` if unavailable
+    /// or non-canonical (in which case the orphaned proof is immediately invalidated).
     async fn reprove_single(&self, ptx: &ProvenTx, log: &mut String) -> bool {
         let mut verified_proof: Option<(Vec<u8>, BlockHeader, VerifiedMerkleProof)> = None;
         for attempt_idx in 0..2 {
@@ -404,6 +630,7 @@ impl TaskReorg {
                 "    no canonical updated proof available for txid {}\n",
                 ptx.txid
             ));
+            self.invalidate_orphaned_proof(ptx, log).await;
             return false;
         };
 
@@ -415,6 +642,7 @@ impl TaskReorg {
             .await
         {
             Ok(_) => {
+                self.restore_reproved_links(ptx).await;
                 log.push_str(&format!(
                     "    updated proof for txid {} to height {} index {} block {}\n",
                     ptx.txid, verified.block_height, verified.index, new_header.hash
@@ -460,10 +688,19 @@ impl TaskReorg {
                     },
                     since: None,
                     paged: None,
+                    ..Default::default()
                 })
                 .await?;
 
             for ptx in &ptxs {
+                if ptx.merkle_path.is_empty() && ptx.merkle_root.is_empty() {
+                    // Already invalidated on an earlier pass; TaskCheckForProofs /
+                    // deactivated-header retries will re-prove once re-mined.
+                    continue;
+                }
+                if self.is_dead_lettered(height, &ptx.block_hash) {
+                    continue;
+                }
                 match chain_tracker
                     .is_valid_root_for_height(&ptx.merkle_root, height)
                     .await
@@ -482,13 +719,11 @@ impl TaskReorg {
                             height, ptx.txid
                         ));
                         if !self.reprove_single(ptx, log).await {
-                            // Queue a synthetic deactivated header so durable checkpoint retries it.
+                            // Queue a synthetic deactivated header so durable checkpoint retries it (F-09: bounded).
                             let mut queue = self.deactivated_headers.lock().await;
-                            let already = queue.iter().any(|h| {
-                                h.header.height == height && h.header.hash == ptx.block_hash
-                            });
-                            if !already {
-                                queue.push(DeactivatedHeader {
+                            crate::monitor::push_deactivated_header(
+                                &mut queue,
+                                DeactivatedHeader {
                                     when_msecs: now_msecs(),
                                     tries: 0,
                                     header: BlockHeader {
@@ -501,8 +736,8 @@ impl TaskReorg {
                                         height,
                                         hash: ptx.block_hash.clone(),
                                     },
-                                });
-                            }
+                                },
+                            );
                         }
                     }
                 }
@@ -547,6 +782,7 @@ impl WalletMonitorTask for TaskReorg {
                 }
             }
             *queue = remaining;
+            crate::utility::maybe_shrink_vec(&mut queue);
         }
 
         let sweep_due = self.recent_depth > 0
@@ -581,10 +817,17 @@ impl WalletMonitorTask for TaskReorg {
                 }
             }
             *queue = remaining;
+            crate::utility::maybe_shrink_vec(&mut queue);
         }
 
         let chain_tracker = self.services.get_chain_tracker().await.ok();
         let mut checkpoint_dirty = false;
+        // Hard terminal retry ceiling to prevent infinite re-queue loops during
+        // permanent provider outages or unrecoverable orphan headers (F-09).
+        let hard_retry_limit = self
+            .max_retries
+            .saturating_mul(4)
+            .max(self.max_retries.max(1));
 
         while let Some(header) = self.process.pop() {
             checkpoint_dirty = true;
@@ -600,13 +843,41 @@ impl WalletMonitorTask for TaskReorg {
                 Ok(txs) => txs,
                 Err(e) => {
                     log.push_str(&format!("    error finding proven txs: {e}\n"));
-                    // Re-queue on storage error so work is not dropped.
-                    let mut queue = self.deactivated_headers.lock().await;
-                    queue.push(DeactivatedHeader {
-                        header: header.header,
-                        when_msecs: now_msecs(),
-                        tries: header.tries + 1,
-                    });
+                    let next_tries = header.tries.saturating_add(1);
+                    if next_tries < hard_retry_limit {
+                        let backoff_ms = ONE_SECOND
+                            .saturating_mul(1u64 << next_tries.min(10))
+                            .min(ONE_MINUTE * 15);
+                        let mut queue = self.deactivated_headers.lock().await;
+                        crate::monitor::push_deactivated_header(
+                            &mut queue,
+                            DeactivatedHeader {
+                                header: header.header,
+                                when_msecs: now_msecs().saturating_add(backoff_ms),
+                                tries: next_tries,
+                            },
+                        );
+                    } else {
+                        log.push_str(&format!(
+                            "    hard retry ceiling {} reached after storage error; moving header height={} hash={} to dead-letter event\n",
+                            hard_retry_limit, header.header.height, header.header.hash
+                        ));
+                        self.record_dead_letter(header.header.height, header.header.hash.clone());
+                        let dl_now = chrono::Utc::now().naive_utc();
+                        let _ = self
+                            .storage
+                            .insert_monitor_event(&MonitorEvent {
+                                created_at: dl_now,
+                                updated_at: dl_now,
+                                id: 0,
+                                event: "ReorgRecoveryDeadLetter".to_string(),
+                                details: Some(format!(
+                                    "height={} hash={} tries={} error={e}",
+                                    header.header.height, header.header.hash, next_tries
+                                )),
+                            })
+                            .await;
+                    }
                     continue;
                 }
             };
@@ -630,25 +901,59 @@ impl WalletMonitorTask for TaskReorg {
                 }
             }
 
-            // Retain unresolved headers in durable recovery rather than silently dropping them.
+            // Retain unresolved headers in durable recovery with backoff up to
+            // the hard terminal retry ceiling, then dead-letter rather than looping forever (F-09).
             if unavailable_count > 0 {
                 let next_tries = header.tries.saturating_add(1);
-                if next_tries >= self.max_retries {
+                if next_tries >= hard_retry_limit {
                     log.push_str(&format!(
-                        "    retry threshold {} reached (tries={}) — retaining in durable ReorgRecovery checkpoint with backoff\n",
-                        self.max_retries, next_tries
+                        "    hard retry ceiling {} reached (tries={}) — moving header height={} hash={} to dead-letter event\n",
+                        hard_retry_limit, next_tries, header.header.height, header.header.hash
                     ));
+                    self.record_dead_letter(header.header.height, header.header.hash.clone());
+                    let dl_now = chrono::Utc::now().naive_utc();
+                    let _ = self
+                        .storage
+                        .insert_monitor_event(&MonitorEvent {
+                            created_at: dl_now,
+                            updated_at: dl_now,
+                            id: 0,
+                            event: "ReorgRecoveryDeadLetter".to_string(),
+                            details: Some(format!(
+                                "height={} hash={} tries={} unavailable_txs={}",
+                                header.header.height,
+                                header.header.hash,
+                                next_tries,
+                                unavailable_count
+                            )),
+                        })
+                        .await;
                 } else {
-                    log.push_str("    retrying...\n");
+                    let backoff_ms = if next_tries >= self.max_retries {
+                        log.push_str(&format!(
+                            "    retry threshold {} reached (tries={}) — retaining in durable ReorgRecovery checkpoint with backoff\n",
+                            self.max_retries, next_tries
+                        ));
+                        ONE_SECOND
+                            .saturating_mul(1u64 << (next_tries - self.max_retries).min(10))
+                            .min(ONE_MINUTE * 15)
+                    } else {
+                        log.push_str("    retrying...\n");
+                        0
+                    };
+                    let mut queue = self.deactivated_headers.lock().await;
+                    crate::monitor::push_deactivated_header(
+                        &mut queue,
+                        DeactivatedHeader {
+                            header: header.header,
+                            when_msecs: now_msecs().saturating_add(backoff_ms),
+                            tries: next_tries,
+                        },
+                    );
                 }
-                let mut queue = self.deactivated_headers.lock().await;
-                queue.push(DeactivatedHeader {
-                    header: header.header,
-                    when_msecs: now_msecs(),
-                    tries: next_tries,
-                });
             }
         }
+        crate::utility::maybe_shrink_vec(&mut self.process);
 
         // Run periodic recent-height sweep when a ChainTracker is available.
         let sweep_due = self.recent_depth > 0
@@ -743,14 +1048,96 @@ mod tests {
         let cp = ReorgRecoveryCheckpoint {
             pending_headers: vec![PersistedDeactivatedHeader::from(&dh)],
             last_swept_tip: Some(800_010),
+            dead_lettered: vec![(800_001, "44".repeat(32))],
         };
         let json = serde_json::to_string(&cp).unwrap();
         let decoded: ReorgRecoveryCheckpoint = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.last_swept_tip, Some(800_010));
         assert_eq!(decoded.pending_headers.len(), 1);
+        assert_eq!(decoded.dead_lettered, vec![(800_001, "44".repeat(32))]);
         let restored = DeactivatedHeader::from(decoded.pending_headers[0].clone());
         assert_eq!(restored.header.height, 800_000);
         assert_eq!(restored.header.hash, "33".repeat(32));
         assert_eq!(restored.tries, 2);
+
+        // Legacy checkpoints without `deadLettered` must deserialize cleanly via #[serde(default)].
+        let legacy_json = r#"{"pendingHeaders":[],"lastSweptTip":42}"#;
+        let legacy: ReorgRecoveryCheckpoint = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.last_swept_tip, Some(42));
+        assert!(legacy.dead_lettered.is_empty());
+    }
+
+    #[test]
+    fn test_push_deactivated_header_preserves_age_on_reobservation_and_allows_retry_backoff() {
+        let mut queue = Vec::new();
+        let make = |when_msecs: u64, tries: u32| DeactivatedHeader {
+            header: BlockHeader {
+                version: 1,
+                previous_hash: "00".repeat(32),
+                merkle_root: "11".repeat(32),
+                time: 1_700_000_000,
+                bits: 0x1d00ffff,
+                nonce: 1,
+                height: 100,
+                hash: "aa".repeat(32),
+            },
+            when_msecs,
+            tries,
+        };
+
+        // Initial observation at t=1000, tries=0.
+        crate::monitor::push_deactivated_header(&mut queue, make(1000, 0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 1000);
+
+        // Re-observation by sweep at t=5000 (tries=0 <= existing.tries) must NOT reset when_msecs!
+        crate::monitor::push_deactivated_header(&mut queue, make(5000, 0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 1000);
+        assert_eq!(queue[0].tries, 0);
+
+        // Explicit retry backoff (tries=1 > existing.tries=0) advances when_msecs.
+        crate::monitor::push_deactivated_header(&mut queue, make(9000, 1));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 9000);
+        assert_eq!(queue[0].tries, 1);
+
+        // Re-observation at tries=0 after retry backoff must preserve tries=1 and earlier time.
+        crate::monitor::push_deactivated_header(&mut queue, make(12000, 0));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].when_msecs, 9000);
+        assert_eq!(queue[0].tries, 1);
+    }
+
+    #[test]
+    fn test_push_deactivated_header_dedups_and_enforces_cap() {
+        let mut queue = Vec::new();
+        for i in 0..(crate::monitor::MAX_DEACTIVATED_HEADERS + 128) {
+            let dh = DeactivatedHeader {
+                header: BlockHeader {
+                    version: 1,
+                    previous_hash: "00".repeat(32),
+                    merkle_root: "11".repeat(32),
+                    time: 1_700_000_000 + i as u32,
+                    bits: 0x1d00ffff,
+                    nonce: i as u32,
+                    height: i as u32,
+                    hash: format!("{i:064x}"),
+                },
+                when_msecs: 1_700_000_000_000 + i as u64,
+                tries: 0,
+            };
+            crate::monitor::push_deactivated_header(&mut queue, dh.clone());
+            // Pushing the same block hash again must deduplicate without growing queue.
+            crate::monitor::push_deactivated_header(&mut queue, dh);
+        }
+
+        assert_eq!(queue.len(), crate::monitor::MAX_DEACTIVATED_HEADERS);
+        // Oldest 128 headers were evicted; newest header is retained.
+        assert_eq!(queue.first().unwrap().header.height, 128);
+        assert_eq!(
+            queue.last().unwrap().header.height as usize,
+            crate::monitor::MAX_DEACTIVATED_HEADERS + 127
+        );
     }
 }

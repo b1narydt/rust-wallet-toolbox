@@ -1706,7 +1706,7 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
 
     let outpoint = format!("{}.0", "a".repeat(64));
 
-    // Wrong basket must be rejected (cross-basket bypass prevented!).
+    // Wrong basket must be rejected with typed OutputNotFound (cross-basket bypass prevented!).
     let wrong_basket_err = wallet_provider::WalletStorageProvider::relinquish_output(
         &storage,
         &auth,
@@ -1717,12 +1717,10 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
     )
     .await
     .expect_err("wrong basket must be rejected");
-    assert!(matches!(
-        wrong_basket_err,
-        WalletError::InvalidParameter { .. }
-    ));
+    assert!(wrong_basket_err.is_not_found());
+    assert!(matches!(wrong_basket_err, WalletError::OutputNotFound(_)));
 
-    // Nonexistent basket must be rejected.
+    // Nonexistent basket must be rejected with typed OutputNotFound.
     let missing_basket_err = wallet_provider::WalletStorageProvider::relinquish_output(
         &storage,
         &auth,
@@ -1733,10 +1731,8 @@ async fn p0_7_and_p0_8_relinquish_certificate_and_output() {
     )
     .await
     .expect_err("missing basket must be rejected");
-    assert!(matches!(
-        missing_basket_err,
-        WalletError::InvalidParameter { .. }
-    ));
+    assert!(missing_basket_err.is_not_found());
+    assert!(matches!(missing_basket_err, WalletError::OutputNotFound(_)));
 
     // Correct basket succeeds and clears basket_id to NULL (None), NOT Some(0)!
     let out_rows = wallet_provider::WalletStorageProvider::relinquish_output(

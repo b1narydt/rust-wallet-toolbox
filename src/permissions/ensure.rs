@@ -16,7 +16,8 @@ use std::time::Duration;
 use chrono::Utc;
 
 use super::cache::{
-    wait_for_deduplicated_result, DeduplicateResult, PermissionCache, MANIFEST_CACHE_TTL,
+    wait_for_deduplicated_outcome, DeduplicateResult, DeduplicatedOutcome, PermissionCache,
+    MANIFEST_CACHE_TTL,
 };
 use super::callbacks::fire_permission_callback;
 use super::config::PermissionsManagerConfig;
@@ -145,35 +146,42 @@ async fn resolve_permission(
 ) -> Result<(), bsv::wallet::error::WalletError> {
     let perm_cache = mgr.cache();
 
-    // Step 1: Manifest cache check (only positive grants are cached).
-    if let Some(true) = perm_cache.check_cache(cache_key).await {
-        return Ok(());
-    }
+    // Steps 1-3 repeat if a coalesced leader resolves with a single-use
+    // `EphemeralGrant`: waiters MUST NOT inherit the leader's one-time grant
+    // and instead re-enter the queue to prompt independently.
+    let handle = loop {
+        // Step 1: Manifest cache check (only positive grants are cached).
+        if let Some(true) = perm_cache.check_cache(cache_key).await {
+            return Ok(());
+        }
 
-    // Step 2: Recent grant check (for persistent grants only).
-    if perm_cache.is_recent_grant(cache_key).await {
-        return Ok(());
-    }
+        // Step 2: Recent grant check (for persistent grants only).
+        if perm_cache.is_recent_grant(cache_key).await {
+            return Ok(());
+        }
 
-    // Step 3: Deduplication (race-free wait + Drop-safe leader handle).
-    let handle = match perm_cache.try_deduplicate(cache_key).await {
-        DeduplicateResult::Wait(notify, result_holder) => {
-            match wait_for_deduplicated_result(notify, result_holder).await {
-                Some(Ok(true)) => return Ok(()),
-                Some(Ok(false)) => {
-                    return Err(bsv::wallet::error::WalletError::NotImplemented(
-                        denial_msg.to_string(),
-                    ))
-                }
-                Some(Err(e)) => return Err(bsv::wallet::error::WalletError::NotImplemented(e)),
-                None => {
-                    return Err(bsv::wallet::error::WalletError::NotImplemented(
-                        denial_msg.to_string(),
-                    ))
+        // Step 3: Deduplication (race-free wait + Drop-safe leader handle).
+        match perm_cache.try_deduplicate(cache_key).await {
+            DeduplicateResult::Wait(notify, result_holder) => {
+                match wait_for_deduplicated_outcome(notify, result_holder).await {
+                    DeduplicatedOutcome::Resolved(Ok(true)) => return Ok(()),
+                    DeduplicatedOutcome::Resolved(Ok(false)) => {
+                        return Err(bsv::wallet::error::WalletError::NotImplemented(
+                            denial_msg.to_string(),
+                        ))
+                    }
+                    DeduplicatedOutcome::Resolved(Err(e)) => {
+                        return Err(bsv::wallet::error::WalletError::NotImplemented(e))
+                    }
+                    DeduplicatedOutcome::EphemeralRetry => {
+                        // Leader received a single-use ephemeral grant; re-check
+                        // and acquire our own leader handle to prompt independently.
+                        continue;
+                    }
                 }
             }
+            DeduplicateResult::Proceed(h) => break h,
         }
-        DeduplicateResult::Proceed(h) => h,
     };
 
     // Step 4: Cryptographically authenticated on-chain token lookup.
@@ -241,8 +249,9 @@ async fn resolve_permission(
             Ok(())
         }
         Ok(PermissionResponse::EphemeralGrant) => {
-            // Single-use ephemeral grant: NEVER cache in manifest_cache or recent_grants.
-            perm_cache.complete_handle(handle, Ok(true)).await;
+            // Single-use ephemeral grant: NEVER cache in manifest_cache or recent_grants,
+            // and NEVER wake coalesced waiters with Ok(true) — force them to re-prompt.
+            perm_cache.complete_handle_ephemeral(handle).await;
             Ok(())
         }
         Ok(PermissionResponse::Deny { reason }) => {
@@ -367,12 +376,13 @@ pub(crate) async fn ensure_protocol_permission_with_options(
         return Ok(());
     }
 
-    // Build cache key and filters.
-    let details = format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}");
-    let cache_key = PermissionCache::build_cache_key(
+    // Build collision-free structured cache key and filters.
+    let level_str = security_level.to_string();
+    let priv_str = if privileged { "1" } else { "0" };
+    let cache_key = PermissionCache::build_structured_cache_key(
         &PermissionType::ProtocolPermission,
         &normalized,
-        &details,
+        &[protocol, &level_str, effective_counterparty, priv_str],
     );
 
     let filters = TokenLookupFilters {
@@ -576,9 +586,12 @@ pub(crate) async fn ensure_certificate_access_with_options(
     };
 
     let verifier_str = verifier.unwrap_or("");
-    let details = format!("{cert_type}:{verifier_str}:{privileged}:{fields_key}");
-    let cache_key =
-        PermissionCache::build_cache_key(&PermissionType::CertificateAccess, &normalized, &details);
+    let priv_str = if privileged { "1" } else { "0" };
+    let cache_key = PermissionCache::build_structured_cache_key(
+        &PermissionType::CertificateAccess,
+        &normalized,
+        &[cert_type, verifier_str, priv_str, &fields_key],
+    );
 
     let filters = TokenLookupFilters {
         cert_type: Some(cert_type.to_string()),

@@ -149,7 +149,12 @@ impl GetMerklePathProvider for Bitails {
             };
         }
 
-        let proof: BitailsTscProof = match resp.json().await {
+        let proof: BitailsTscProof = match crate::utility::http::read_json_capped(
+            resp,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => {
                 return GetMerklePathResult {
@@ -300,7 +305,12 @@ impl PostBeefProvider for Bitails {
         }
 
         // Parse response: array of results
-        let btrs: Vec<BitailsPostRawsResultEntry> = match resp.json().await {
+        let btrs: Vec<BitailsPostRawsResultEntry> = match crate::utility::http::read_json_capped(
+            resp,
+            crate::utility::http::MAX_JSON_BODY_BYTES,
+        )
+        .await
+        {
             Ok(d) => d,
             Err(e) => {
                 result.error = Some(format!("Failed to parse response: {e}"));

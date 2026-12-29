@@ -158,6 +158,8 @@ impl TaskReviewProvenTxs {
                         limit: page_limit,
                         offset,
                     }),
+                    no_raw_tx: true,
+                    ..Default::default()
                 })
                 .await?;
             let count = rows.len();
@@ -306,6 +308,8 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
                     },
                     since: None,
                     paged: None,
+                    no_raw_tx: true,
+                    ..Default::default()
                 })
                 .await?;
 
