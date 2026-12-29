@@ -60,4 +60,7 @@ pub trait WalletSigner: Send + Sync {
     ///
     /// Releases any locked UTXOs and removes pending state.
     async fn abort_action(&self, args: ValidAbortActionArgs) -> WalletResult<AbortActionResult>;
+
+    /// Clear any cached in-memory pending sign actions (called on `Wallet::destroy`).
+    async fn clear_pending_sign_actions(&self) {}
 }

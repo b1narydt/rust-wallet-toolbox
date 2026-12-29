@@ -1,6 +1,7 @@
 {
   "_comment": "pub fns referenced only by #[cfg(test)], reviewed and accepted as consumer API. A NEW entry fails CI until reviewed. See scripts/unwired-pub-fns.py.",
   "reviewed": {
+    "all_services": "public ServiceCollection iterator API; reviewed 2026-12-21",
     "bulk_header_count": "pre-existing; reviewed 2026-08-22",
     "clear_conformance_entropy": "pre-existing; reviewed 2026-08-22",
     "create_ump_token": "pre-existing; reviewed 2026-08-22",
@@ -16,6 +17,7 @@
     "get_headers_by_height_range": "pre-existing; reviewed 2026-08-22",
     "get_key_pair": "pre-existing; reviewed 2026-08-22",
     "get_lock_p2pkh": "pre-existing; reviewed 2026-08-22",
+    "has_permission_module": "public WalletPermissionsManager inspection API (pair with register_module); reviewed 2026-12-21",
     "header_count": "pre-existing; reviewed 2026-08-22",
     "in_memory": "pre-existing; reviewed 2026-08-22",
     "invalidate_cache": "pre-existing; reviewed 2026-08-22",
@@ -36,6 +38,7 @@
     "set_conformance_entropy": "pre-existing; reviewed 2026-08-22",
     "set_live_ingestor_count": "pre-existing; reviewed 2026-08-22",
     "to_wallet_error_object": "pre-existing; reviewed 2026-08-22",
+    "unwrap_key_with_privileged_key": "public BRC-2 UMP key-unwrapping consumer API (pair with wrap_key_with_privileged_key); reviewed 2026-12-21",
     "upsert_suffix": "pre-existing; reviewed 2026-08-22",
     "with_api_key": "pre-existing; reviewed 2026-08-22",
     "with_idle_timeout": "pre-existing; reviewed 2026-08-22",

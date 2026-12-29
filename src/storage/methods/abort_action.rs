@@ -229,8 +229,11 @@ pub async fn abort_action(
             .await?;
         if let Some(req) = reqs.into_iter().next() {
             let original_reference = txid_fallback.as_deref().unwrap_or(&reference);
-            let mut history: serde_json::Value =
-                serde_json::from_str(&req.history).unwrap_or_else(|_| serde_json::json!({}));
+            let mut history: serde_json::Value = match serde_json::from_str(&req.history) {
+                Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                Ok(serde_json::Value::Array(arr)) => serde_json::json!({ "notes": arr }),
+                _ => serde_json::json!({ "notes": [] }),
+            };
             let history_object = history.as_object_mut().ok_or_else(|| {
                 WalletError::Internal(format!(
                     "abort_action: proven request {} history is not an object",

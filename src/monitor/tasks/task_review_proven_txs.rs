@@ -1,22 +1,40 @@
 //! TaskReviewProvenTxs -- audits proven_txs merkle roots against the canonical chain.
 //!
-//! Translated from wallet-toolbox/src/monitor/tasks/TaskReviewProvenTxs.ts.
+//! Translated from wallet-toolbox/src/monitor/tasks/TaskReviewProvenTxs.ts &
+//! reviewProvenTxHeights.ts.
 //!
-//! Walks block heights from `last_reviewed_height` up to `tip - min_block_age`,
-//! finds proven txs at each height, and reproves any whose merkle root doesn't
-//! match the canonical header via the chain tracker.
+//! Walks block heights from a durably checkpointed `last_reviewed_height` (or
+//! the database's minimum `proven_txs.height` on first run) up to
+//! `tip - min_block_age`, finds proven txs at each height, and reproves any whose
+//! merkle root doesn't match the canonical header via the chain tracker.
+//! Never advances the cursor past heights that experienced transient ChainTracker
+//! errors.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::error::WalletError;
 use crate::monitor::helpers::now_msecs;
 use crate::monitor::task_trait::WalletMonitorTask;
 use crate::monitor::ONE_MINUTE;
 use crate::services::traits::WalletServices;
-use crate::storage::find_args::{FindProvenTxsArgs, ProvenTxPartial};
+use crate::storage::find_args::{
+    FindMonitorEventsArgs, FindProvenTxsArgs, MonitorEventPartial, Paged, ProvenTxPartial,
+};
 use crate::storage::manager::WalletStorageManager;
+use crate::tables::MonitorEvent;
+
+/// Monitor event name for durable `TaskReviewProvenTxs` height checkpoints.
+pub const REVIEW_PROVEN_TXS_EVENT: &str = "ReviewProvenTxs";
+
+/// Durable checkpoint persisted to `monitor_events`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewProvenTxsCheckpoint {
+    pub last_reviewed_height: u32,
+}
 
 /// Audits proven transaction merkle roots against the canonical chain.
 ///
@@ -37,6 +55,8 @@ pub struct TaskReviewProvenTxs {
     min_block_age: u32,
     /// When true, use the quick trigger interval.
     use_quick_trigger: bool,
+    /// Whether the durable checkpoint / DB minimum height has been initialized.
+    checkpoint_loaded: bool,
 }
 
 impl TaskReviewProvenTxs {
@@ -52,7 +72,25 @@ impl TaskReviewProvenTxs {
             max_heights_per_run: 100,
             min_block_age: 100,
             use_quick_trigger: false,
+            checkpoint_loaded: false,
         }
+    }
+
+    /// Expose the current `last_reviewed_height` watermark.
+    pub fn last_reviewed_height(&self) -> u32 {
+        self.last_reviewed_height
+    }
+
+    /// Configure an explicit starting height (useful for tests/backfills).
+    pub fn with_last_reviewed_height(mut self, height: u32) -> Self {
+        self.last_reviewed_height = height;
+        self
+    }
+
+    /// Configure the max heights scanned per run.
+    pub fn with_max_heights_per_run(mut self, max_heights_per_run: u32) -> Self {
+        self.max_heights_per_run = max_heights_per_run.max(1);
+        self
     }
 
     /// Current effective trigger interval.
@@ -62,6 +100,111 @@ impl TaskReviewProvenTxs {
         } else {
             self.trigger_msecs
         }
+    }
+
+    /// Load durable height checkpoint from `monitor_events`, or jump directly to
+    /// `MIN(proven_txs.height) - 1` when starting fresh so restarts never scan
+    /// 900,000+ empty blocks from height 0 (P1-10).
+    async fn init_cursor_if_needed(&mut self, max_eligible: u32) -> Result<(), WalletError> {
+        if self.checkpoint_loaded {
+            return Ok(());
+        }
+        self.checkpoint_loaded = true;
+
+        // If caller explicitly seeded a non-zero starting height, respect it.
+        if self.last_reviewed_height > 0 {
+            return Ok(());
+        }
+
+        // 1. Check durable checkpoint in monitor_events.
+        let events = self
+            .storage
+            .find_monitor_events(&FindMonitorEventsArgs {
+                partial: MonitorEventPartial {
+                    id: None,
+                    event: Some(REVIEW_PROVEN_TXS_EVENT.to_string()),
+                    ..Default::default()
+                },
+                since: None,
+                paged: Some(Paged {
+                    limit: 5,
+                    offset: 0,
+                }),
+            })
+            .await?;
+
+        let mut sorted = events;
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.id));
+        for ev in sorted {
+            if let Some(ref details) = ev.details {
+                if let Ok(cp) = serde_json::from_str::<ReviewProvenTxsCheckpoint>(details) {
+                    self.last_reviewed_height = cp.last_reviewed_height;
+                    return Ok(());
+                }
+            }
+        }
+
+        // 2. No checkpoint yet — scan stored proven_txs in pages to find MIN(height).
+        let mut min_height: Option<u32> = None;
+        let page_limit = 500i64;
+        let mut offset = 0i64;
+        loop {
+            let rows = self
+                .storage
+                .find_proven_txs(&FindProvenTxsArgs {
+                    partial: ProvenTxPartial::default(),
+                    since: None,
+                    paged: Some(Paged {
+                        limit: page_limit,
+                        offset,
+                    }),
+                })
+                .await?;
+            let count = rows.len();
+            for ptx in rows {
+                if ptx.height > 0 {
+                    let h = ptx.height as u32;
+                    min_height = Some(min_height.map_or(h, |cur| cur.min(h)));
+                }
+            }
+            if (count as i64) < page_limit {
+                break;
+            }
+            offset += count as i64;
+        }
+
+        match min_height {
+            Some(min_h) => {
+                self.last_reviewed_height = min_h.saturating_sub(1);
+            }
+            None => {
+                // No proven_txs in storage — advance directly to max_eligible.
+                self.last_reviewed_height = max_eligible;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Persist `last_reviewed_height` checkpoint to `monitor_events`.
+    async fn save_checkpoint(&self) -> Result<(), WalletError> {
+        let cp = ReviewProvenTxsCheckpoint {
+            last_reviewed_height: self.last_reviewed_height,
+        };
+        let now = chrono::Utc::now().naive_utc();
+        let event = MonitorEvent {
+            created_at: now,
+            updated_at: now,
+            id: 0,
+            event: REVIEW_PROVEN_TXS_EVENT.to_string(),
+            details: serde_json::to_string(&cp).ok(),
+        };
+        let inserted_id = self.storage.insert_monitor_event(&event).await?;
+        let _ = self
+            .storage
+            .delete_monitor_events_before_id(REVIEW_PROVEN_TXS_EVENT, inserted_id)
+            .await;
+        Ok(())
     }
 }
 
@@ -75,6 +218,40 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
         "ReviewProvenTxs"
     }
 
+    async fn async_setup(&mut self) -> Result<(), WalletError> {
+        if self.checkpoint_loaded || self.last_reviewed_height > 0 {
+            return Ok(());
+        }
+        let events = self
+            .storage
+            .find_monitor_events(&FindMonitorEventsArgs {
+                partial: MonitorEventPartial {
+                    id: None,
+                    event: Some(REVIEW_PROVEN_TXS_EVENT.to_string()),
+                    ..Default::default()
+                },
+                since: None,
+                paged: Some(Paged {
+                    limit: 5,
+                    offset: 0,
+                }),
+            })
+            .await?;
+
+        let mut sorted = events;
+        sorted.sort_by_key(|b| std::cmp::Reverse(b.id));
+        for ev in sorted {
+            if let Some(ref details) = ev.details {
+                if let Ok(cp) = serde_json::from_str::<ReviewProvenTxsCheckpoint>(details) {
+                    self.last_reviewed_height = cp.last_reviewed_height;
+                    self.checkpoint_loaded = true;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn trigger(&mut self, now_msecs: u64) -> bool {
         let interval = self.effective_trigger();
         interval > 0 && now_msecs > self.last_run_msecs + interval
@@ -86,8 +263,18 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
         let tip = self.services.get_height().await?;
         let max_eligible = tip.saturating_sub(self.min_block_age);
 
-        if max_eligible == 0 || self.last_reviewed_height >= max_eligible {
+        if max_eligible == 0 {
             self.use_quick_trigger = false;
+            return Ok(format!(
+                "tip={tip}, max_eligible={max_eligible}, nothing to review"
+            ));
+        }
+
+        self.init_cursor_if_needed(max_eligible).await?;
+
+        if self.last_reviewed_height >= max_eligible {
+            self.use_quick_trigger = false;
+            let _ = self.save_checkpoint().await;
             return Ok(format!(
                 "tip={tip}, max_eligible={max_eligible}, nothing to review"
             ));
@@ -103,6 +290,7 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
         let mut mismatched_heights = 0u32;
         let mut affected_txs = 0u32;
         let mut reproved_txs = 0u32;
+        let mut first_error_height: Option<u32> = None;
         let mut log = String::new();
 
         for height in start..=end {
@@ -130,12 +318,9 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
 
             for ptx in &ptxs {
                 // Distinguish "chain tracker says this root is wrong" (Ok(false))
-                // from "chain tracker is unavailable" (Err). Collapsing Err into
-                // `false` (as a plain `.unwrap_or(false)` would) turns a full
-                // chain-tracker outage into a flood of false-positive mismatches,
-                // which then get force-reproved. That's PR review IMPORTANT #7:
-                // an outage must NOT count as a mismatch. Per-tx skip on Err is
-                // sufficient for correctness.
+                // from "chain tracker is unavailable" (Err). On transient Err,
+                // do NOT count as a mismatch AND record `first_error_height` so
+                // the cursor does NOT advance past this height (P1-10).
                 let is_valid = match chain_tracker
                     .is_valid_root_for_height(&ptx.merkle_root, height)
                     .await
@@ -146,8 +331,9 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
                             txid = %ptx.txid,
                             height,
                             error = %e,
-                            "TaskReviewProvenTxs: chain tracker error - skipping (treating as unknown, not mismatch)"
+                            "TaskReviewProvenTxs: chain tracker error - holding cursor at height (not mismatch)"
                         );
+                        first_error_height.get_or_insert(height);
                         continue;
                     }
                 };
@@ -173,8 +359,25 @@ impl WalletMonitorTask for TaskReviewProvenTxs {
             }
         }
 
-        self.last_reviewed_height = end;
-        self.use_quick_trigger = end < max_eligible;
+        // P1-10: Never advance `last_reviewed_height` past any height that hit a
+        // transient ChainTracker error — hold the cursor just before the first
+        // failed height so the next run retries it.
+        if let Some(err_h) = first_error_height {
+            let safe_watermark = err_h.saturating_sub(1);
+            if safe_watermark > self.last_reviewed_height {
+                self.last_reviewed_height = safe_watermark;
+            }
+            self.use_quick_trigger = true;
+            log += &format!(
+                "  held cursor at height {} due to transient ChainTracker error at height {err_h}\n",
+                self.last_reviewed_height
+            );
+        } else {
+            self.last_reviewed_height = end;
+            self.use_quick_trigger = end < max_eligible;
+        }
+
+        let _ = self.save_checkpoint().await;
 
         Ok(format!(
             "tip={tip}, reviewed heights {start}..={end}: \
@@ -189,9 +392,9 @@ mod tests {
     //! Behavioral tests for `TaskReviewProvenTxs`.
     //!
     //! Exercises merkle-root auditing against a scripted mock chain tracker.
-    //! Covers the `mismatched_heights` counter fix from commit f0b7c12 and
-    //! the PR review IMPORTANT #7 concern about chain-tracker outages being
-    //! mistakenly treated as mismatches.
+    //! Covers the `mismatched_heights` counter fix from commit f0b7c12,
+    //! PR review IMPORTANT #7 (chain-tracker outages not treated as mismatches),
+    //! and P1-10 (durable checkpoints, MIN(height) bootstrap, and cursor holding).
 
     use super::*;
     use crate::error::WalletResult;
@@ -213,15 +416,6 @@ mod tests {
     use bsv::transaction::Beef;
     use chrono::Utc;
     use std::sync::Mutex;
-
-    // -----------------------------------------------------------------------
-    // Scripted chain tracker.
-    //
-    // Behaviour flags:
-    //   * `all_valid = true`  -> every root is valid
-    //   * `all_error = true`  -> every lookup returns Err (outage)
-    //   * otherwise: exact `valid_roots` hash set determines the answer.
-    // -----------------------------------------------------------------------
 
     struct ScriptedTracker {
         all_valid: bool,
@@ -248,13 +442,8 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Minimal WalletServices that yields a configured tip height and tracker.
-    // -----------------------------------------------------------------------
-
     struct MockServices {
         height: u32,
-        /// A boxed tracker factory, invoked on every `get_chain_tracker` call.
         tracker: Mutex<Option<Box<dyn ChainTracker>>>,
     }
 
@@ -365,10 +554,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Storage fixtures
-    // -----------------------------------------------------------------------
-
     async fn make_manager_and_storage() -> (Arc<WalletStorageManager>, Arc<SqliteStorage>) {
         let cfg = StorageConfig {
             url: "sqlite::memory:".to_string(),
@@ -387,7 +572,6 @@ mod tests {
         (mgr, storage)
     }
 
-    /// Insert a ProvenTx at `height` with the given `merkle_root`. Returns id.
     async fn insert_proven_tx(
         storage: &SqliteStorage,
         txid: &str,
@@ -411,25 +595,12 @@ mod tests {
         storage.insert_proven_tx(&ptx, None).await.unwrap()
     }
 
-    // =======================================================================
-    // Tests
-    // =======================================================================
-
-    /// Regression test for commit f0b7c12 — `mismatched_heights` must equal
-    /// the number of heights with at least one mismatched tx, not the number
-    /// of mismatched txs. Seeds four txs at two heights, half valid.
-    ///
-    /// The run log is the only observable surface of the counter, so we
-    /// parse it. If this test fails because the log format changed, update
-    /// the parser — do NOT loosen the numeric assertions.
     #[tokio::test]
     async fn test_mismatched_heights_counted_per_height_not_per_tx() {
         let (mgr, storage) = make_manager_and_storage().await;
 
-        // Height 101: one valid + one mismatched -> counts as 1 mismatched height.
         insert_proven_tx(&storage, "tx_101_a", 101, "root_valid_a").await;
         insert_proven_tx(&storage, "tx_101_b", 101, "root_bad_b").await;
-        // Height 102: both mismatched -> counts as 1 mismatched height.
         insert_proven_tx(&storage, "tx_102_a", 102, "root_bad_c").await;
         insert_proven_tx(&storage, "tx_102_b", 102, "root_bad_d").await;
 
@@ -442,7 +613,6 @@ mod tests {
             call_count: Mutex::new(0),
         });
 
-        // Tip = 300 so max_eligible = 200 covers heights 101-102.
         let services: Arc<dyn WalletServices> = Arc::new(MockServices {
             height: 300,
             tracker: Mutex::new(Some(tracker)),
@@ -450,20 +620,18 @@ mod tests {
         mgr.set_services(services.clone()).await;
 
         let mut task = TaskReviewProvenTxs::new(mgr.clone(), services);
-        // Shrink scan range so we don't iterate 100 empty heights.
         task.last_reviewed_height = 100;
         task.max_heights_per_run = 2;
 
         let log = task.run_task().await.unwrap();
 
-        // Expected: 2 heights reviewed, 2 mismatched heights, 3 affected txs.
         assert!(
             log.contains("2 mismatched"),
-            "mismatched_heights must be 2 (one per height with any mismatch); log = {log}"
+            "mismatched_heights must be 2; log = {log}"
         );
         assert!(
             log.contains("3 affected"),
-            "affected_txs must be 3 (individual mismatched txs); log = {log}"
+            "affected_txs must be 3; log = {log}"
         );
         assert!(
             !log.contains("4 mismatched") && !log.contains("0 mismatched"),
@@ -471,16 +639,6 @@ mod tests {
         );
     }
 
-    /// PR review IMPORTANT #7: a chain-tracker outage (Err) must NOT be
-    /// treated as a mismatch. Currently `is_valid_root_for_height(...).unwrap_or(false)`
-    /// collapses Err → false, which WOULD count every tx as mismatched.
-    /// We don't call `reprove_proven` here because the mock services can't
-    /// provide a merkle path — but we can observe that the task proceeds to
-    /// try reprove (`affected_txs` > 0), which is the bug.
-    ///
-    /// This test is expected to FAIL against current code, surfacing the
-    /// PR #7 regression. Per instructions: do NOT loosen the assertion;
-    /// document the failure.
     #[tokio::test]
     async fn test_chain_tracker_outage_does_not_count_as_mismatch() {
         let (mgr, storage) = make_manager_and_storage().await;
@@ -503,30 +661,17 @@ mod tests {
         task.last_reviewed_height = 100;
         task.max_heights_per_run = 1;
 
-        // If the outage is treated correctly, the task will either short-circuit
-        // or skip affected counting. If it is treated as mismatch, `reprove_proven`
-        // will be attempted and fail due to unavailable merkle path → log "unavailable".
-        let result = task.run_task().await;
-
-        // If the code treated outage properly, run_task would succeed with
-        // `0 affected`. If it treats outage as mismatch, it would try reprove
-        // and log "unavailable" (because mock services have no merkle path).
-        match result {
-            Ok(log) => {
-                assert!(
-                    log.contains("0 affected"),
-                    "chain-tracker outage must NOT mark any tx as affected; log = {log}"
-                );
-            }
-            Err(e) => {
-                panic!(
-                    "chain-tracker outage should not propagate an error from run_task; got {e:?}"
-                );
-            }
-        }
+        let log = task.run_task().await.unwrap();
+        assert!(
+            log.contains("0 affected"),
+            "chain-tracker outage must NOT mark any tx as affected; log = {log}"
+        );
+        assert_eq!(
+            task.last_reviewed_height, 100,
+            "P1-10: cursor must NOT advance past height 101 that errored"
+        );
     }
 
-    /// All roots valid on a populated height — no mismatches, no reprove.
     #[tokio::test]
     async fn test_all_roots_valid_produces_no_mismatches() {
         let (mgr, storage) = make_manager_and_storage().await;
@@ -552,12 +697,9 @@ mod tests {
         let log = task.run_task().await.unwrap();
         assert!(log.contains("0 mismatched"), "log = {log}");
         assert!(log.contains("0 affected"), "log = {log}");
-        // last_reviewed_height advances to 101 after processing.
         assert_eq!(task.last_reviewed_height, 101);
     }
 
-    /// Tip too low for eligibility: task short-circuits without querying
-    /// the chain tracker. `last_reviewed_height` must NOT advance.
     #[tokio::test]
     async fn test_tip_below_min_block_age_is_noop() {
         let (mgr, _storage) = make_manager_and_storage().await;
@@ -569,7 +711,7 @@ mod tests {
             call_count: Mutex::new(0),
         });
         let services: Arc<dyn WalletServices> = Arc::new(MockServices {
-            height: 50, // below default min_block_age (100)
+            height: 50,
             tracker: Mutex::new(Some(tracker)),
         });
         mgr.set_services(services.clone()).await;

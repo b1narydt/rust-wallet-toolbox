@@ -11,18 +11,49 @@ use bsv::primitives::hash::pbkdf2_hmac_sha512;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::primitives::random::random_bytes;
 use bsv::primitives::symmetric_key::SymmetricKey;
+use bsv::wallet::proto_wallet::ProtoWallet;
+use bsv::wallet::types::{Counterparty, CounterpartyType, Protocol};
 
 use crate::WalletError;
 
 use super::types::StateSnapshot;
 use super::ump_token::{
-    PasswordKdf, UMPToken, ARGON2ID_DEFAULT_HASH_LENGTH, ARGON2ID_DEFAULT_ITERATIONS,
-    ARGON2ID_DEFAULT_MEMORY_KIB, ARGON2ID_DEFAULT_PARALLELISM, KDF_ALGORITHM_ARGON2ID,
-    KDF_ALGORITHM_PBKDF2,
+    PasswordKdf, UMPToken, ARGON2ID_DEFAULT_HASH_LENGTH, ARGON2ID_DEFAULT_MEMORY_KIB,
+    ARGON2ID_DEFAULT_PARALLELISM, KDF_ALGORITHM_ARGON2ID, KDF_ALGORITHM_PBKDF2,
 };
 
 /// Default number of PBKDF2 iterations matching the TS constant `PBKDF2_NUM_ROUNDS`.
 pub const PBKDF2_NUM_ROUNDS: u32 = 7777;
+
+/// Minimum allowed Argon2id time cost (iterations).
+pub const ARGON2ID_MIN_ITERATIONS: u32 = 1;
+/// Maximum allowed Argon2id time cost (iterations) to bound CPU DoS.
+pub const ARGON2ID_MAX_ITERATIONS: u32 = 20;
+/// Minimum allowed Argon2id memory cost in KiB (RFC 9106 minimum per lane).
+pub const ARGON2ID_MIN_MEMORY_KIB: u32 = 8;
+/// Maximum allowed Argon2id memory cost in KiB (256 MiB) to prevent OOM DoS
+/// from untrusted on-chain UMP tokens.
+pub const ARGON2ID_MAX_MEMORY_KIB: u32 = 262_144;
+/// Minimum allowed Argon2id degree of parallelism.
+pub const ARGON2ID_MIN_PARALLELISM: u32 = 1;
+/// Maximum allowed Argon2id degree of parallelism.
+pub const ARGON2ID_MAX_PARALLELISM: u32 = 16;
+/// Minimum allowed PBKDF2 iterations.
+pub const PBKDF2_MIN_ITERATIONS: u32 = 1;
+/// Maximum allowed PBKDF2 iterations to bound CPU DoS.
+pub const PBKDF2_MAX_ITERATIONS: u32 = 10_000_000;
+/// Minimum allowed derived key length in bytes.
+pub const KDF_MIN_HASH_LENGTH: u32 = 16;
+/// Maximum allowed derived key length in bytes.
+pub const KDF_MAX_HASH_LENGTH: u32 = 64;
+
+/// BRC-2 protocol security level for wrapping keys with the root privileged key.
+pub const ADMIN_KEY_WRAPPING_SECURITY_LEVEL: u8 = 2;
+/// BRC-2 protocol name for wrapping keys with the root privileged key
+/// (matching TS `CWIStyleWalletManager`).
+pub const ADMIN_KEY_WRAPPING_PROTOCOL: &str = "admin key wrapping";
+/// BRC-2 key ID for admin key wrapping.
+pub const ADMIN_KEY_WRAPPING_KEY_ID: &str = "1";
 
 /// Snapshot format version 1 (legacy).
 const SNAPSHOT_VERSION_1: u8 = 1;
@@ -39,6 +70,84 @@ const PROFILE_ID_SIZE: usize = 16;
 /// Size of the root primary key in the decrypted payload.
 const ROOT_KEY_SIZE: usize = 32;
 
+/// Validate KDF parameters against strict safety and DoS bounds before executing
+/// key derivation or accepting an untrusted on-chain UMP token.
+///
+/// Prevents OOM DoS (`memory_kib > 262_144`), CPU DoS (`iterations > 20` for
+/// Argon2id or `> 10_000_000` for PBKDF2), and parameter-downgrade attacks
+/// (`iterations == 0`, `parallelism == 0`, unsupported algorithms).
+pub fn validate_password_kdf(kdf: &PasswordKdf) -> Result<(), WalletError> {
+    match kdf.algorithm.as_str() {
+        KDF_ALGORITHM_PBKDF2 => {
+            if !(PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(&kdf.iterations) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "password_kdf.iterations".to_string(),
+                    must_be: format!(
+                        "between {PBKDF2_MIN_ITERATIONS} and {PBKDF2_MAX_ITERATIONS}, got {}",
+                        kdf.iterations
+                    ),
+                });
+            }
+            let hash_len = kdf.hash_length.unwrap_or(32);
+            if !(KDF_MIN_HASH_LENGTH..=KDF_MAX_HASH_LENGTH).contains(&hash_len) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "password_kdf.hash_length".to_string(),
+                    must_be: format!(
+                        "between {KDF_MIN_HASH_LENGTH} and {KDF_MAX_HASH_LENGTH}, got {hash_len}"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        KDF_ALGORITHM_ARGON2ID => {
+            if !(ARGON2ID_MIN_ITERATIONS..=ARGON2ID_MAX_ITERATIONS).contains(&kdf.iterations) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "password_kdf.iterations".to_string(),
+                    must_be: format!(
+                        "between {ARGON2ID_MIN_ITERATIONS} and {ARGON2ID_MAX_ITERATIONS}, got {}",
+                        kdf.iterations
+                    ),
+                });
+            }
+            let parallelism = kdf.parallelism.unwrap_or(ARGON2ID_DEFAULT_PARALLELISM);
+            if !(ARGON2ID_MIN_PARALLELISM..=ARGON2ID_MAX_PARALLELISM).contains(&parallelism) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "password_kdf.parallelism".to_string(),
+                    must_be: format!(
+                        "between {ARGON2ID_MIN_PARALLELISM} and {ARGON2ID_MAX_PARALLELISM}, got {parallelism}"
+                    ),
+                });
+            }
+            let memory_kib = kdf.memory_kib.unwrap_or(ARGON2ID_DEFAULT_MEMORY_KIB);
+            let min_memory = ARGON2ID_MIN_MEMORY_KIB.max(parallelism.saturating_mul(8));
+            if memory_kib < min_memory || memory_kib > ARGON2ID_MAX_MEMORY_KIB {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "password_kdf.memory_kib".to_string(),
+                    must_be: format!(
+                        "between {min_memory} and {ARGON2ID_MAX_MEMORY_KIB} KiB, got {memory_kib}"
+                    ),
+                });
+            }
+            let hash_len = kdf.hash_length.unwrap_or(ARGON2ID_DEFAULT_HASH_LENGTH);
+            if !(KDF_MIN_HASH_LENGTH..=KDF_MAX_HASH_LENGTH).contains(&hash_len) {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "password_kdf.hash_length".to_string(),
+                    must_be: format!(
+                        "between {KDF_MIN_HASH_LENGTH} and {KDF_MAX_HASH_LENGTH}, got {hash_len}"
+                    ),
+                });
+            }
+            Ok(())
+        }
+        other => Err(WalletError::InvalidParameter {
+            parameter: "password_kdf.algorithm".to_string(),
+            must_be: format!(
+                "{KDF_ALGORITHM_ARGON2ID:?} or {KDF_ALGORITHM_PBKDF2:?}, got {other:?}"
+            ),
+        }),
+    }
+}
+
 /// Derive a key from a password using PBKDF2-HMAC-SHA512.
 ///
 /// Returns a 64-byte derived key. Uses bsv-sdk's `pbkdf2_hmac_sha512`
@@ -54,57 +163,59 @@ pub fn derive_key_from_password(password: &[u8], salt: &[u8], iterations: u32) -
 
 /// Derive the password key from a password using the KDF specified by a UMP token.
 ///
-/// Ports the TS `derivePasswordKey` dispatch:
-/// - No metadata or `pbkdf2-sha512` -> PBKDF2-HMAC-SHA512 (default 7777 rounds),
-///   32-byte output.
-/// - `argon2id` (UMP v3) -> Argon2id with the token's memory/iteration/parallelism
-///   parameters (defaults: 7 iterations, 128 MiB, parallelism 1, 32-byte output).
-///
-/// The 32-byte output is XOR-combined with the 32-byte presentation (or recovery)
-/// key, so it must match that length.
-///
-/// # Arguments
-/// * `salt` - Salt bytes (the UMP token `password_salt`)
-/// * `password` - Raw password bytes
-/// * `kdf` - KDF metadata; `None` selects legacy PBKDF2-SHA512/7777
+/// Validates all KDF parameters via [`validate_password_kdf`] before executing
+/// derivation to defend against untrusted on-chain OOM/CPU DoS or downgrade
+/// parameters.
 pub fn derive_password_key(
     salt: &[u8],
     password: &[u8],
     kdf: Option<&PasswordKdf>,
 ) -> Result<Vec<u8>, WalletError> {
+    if salt.is_empty() {
+        return Err(WalletError::InvalidParameter {
+            parameter: "salt".to_string(),
+            must_be: "non-empty".to_string(),
+        });
+    }
     match kdf {
         None => Ok(pbkdf2_hmac_sha512(password, salt, PBKDF2_NUM_ROUNDS, 32)),
-        Some(kdf) if kdf.algorithm == KDF_ALGORITHM_PBKDF2 => {
-            let iterations = if kdf.iterations == 0 {
-                PBKDF2_NUM_ROUNDS
-            } else {
-                kdf.iterations
-            };
-            let len = kdf.hash_length.unwrap_or(32) as usize;
-            Ok(pbkdf2_hmac_sha512(password, salt, iterations, len))
+        Some(kdf) => {
+            validate_password_kdf(kdf)?;
+            match kdf.algorithm.as_str() {
+                KDF_ALGORITHM_PBKDF2 => {
+                    let len = kdf.hash_length.unwrap_or(32) as usize;
+                    Ok(pbkdf2_hmac_sha512(password, salt, kdf.iterations, len))
+                }
+                KDF_ALGORITHM_ARGON2ID => {
+                    if salt.len() < 8 {
+                        return Err(WalletError::InvalidParameter {
+                            parameter: "salt".to_string(),
+                            must_be: "at least 8 bytes for Argon2id".to_string(),
+                        });
+                    }
+                    let memory = kdf.memory_kib.unwrap_or(ARGON2ID_DEFAULT_MEMORY_KIB);
+                    let parallelism = kdf.parallelism.unwrap_or(ARGON2ID_DEFAULT_PARALLELISM);
+                    let hash_length =
+                        kdf.hash_length.unwrap_or(ARGON2ID_DEFAULT_HASH_LENGTH) as usize;
+                    let params =
+                        Params::new(memory, kdf.iterations, parallelism, Some(hash_length))
+                            .map_err(|e| {
+                                WalletError::Internal(format!("Invalid Argon2id params: {e}"))
+                            })?;
+                    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+                    let mut out = vec![0u8; hash_length];
+                    argon2
+                        .hash_password_into(password, salt, &mut out)
+                        .map_err(|e| {
+                            WalletError::Internal(format!("Argon2id derivation failed: {e}"))
+                        })?;
+                    Ok(out)
+                }
+                other => Err(WalletError::Internal(format!(
+                    "Unsupported KDF algorithm: {other}"
+                ))),
+            }
         }
-        Some(kdf) if kdf.algorithm == KDF_ALGORITHM_ARGON2ID => {
-            let iterations = if kdf.iterations == 0 {
-                ARGON2ID_DEFAULT_ITERATIONS
-            } else {
-                kdf.iterations
-            };
-            let memory = kdf.memory_kib.unwrap_or(ARGON2ID_DEFAULT_MEMORY_KIB);
-            let parallelism = kdf.parallelism.unwrap_or(ARGON2ID_DEFAULT_PARALLELISM);
-            let hash_length = kdf.hash_length.unwrap_or(ARGON2ID_DEFAULT_HASH_LENGTH) as usize;
-            let params = Params::new(memory, iterations, parallelism, Some(hash_length))
-                .map_err(|e| WalletError::Internal(format!("Invalid Argon2id params: {e}")))?;
-            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-            let mut out = vec![0u8; hash_length];
-            argon2
-                .hash_password_into(password, salt, &mut out)
-                .map_err(|e| WalletError::Internal(format!("Argon2id derivation failed: {e}")))?;
-            Ok(out)
-        }
-        Some(kdf) => Err(WalletError::Internal(format!(
-            "Unsupported KDF algorithm: {}",
-            kdf.algorithm
-        ))),
     }
 }
 
@@ -117,12 +228,6 @@ pub fn derive_password_key(
 ///
 /// The password factor is mandatory: the presentation key alone cannot recover the
 /// root. Returns an error if the password is wrong (the AEAD decrypt fails).
-///
-/// # Arguments
-/// * `token` - The UMP token holding `password_salt`, `password_kdf`, and the
-///   `password_presentation_primary` ciphertext
-/// * `presentation_key` - The 32-byte presentation key from the WAB flow
-/// * `password` - Raw password bytes
 pub fn derive_root_primary_key(
     token: &UMPToken,
     presentation_key: &[u8],
@@ -146,12 +251,121 @@ pub fn derive_root_primary_key(
     let decryption_key = xor_keys(presentation_key, &password_key);
     let sym = SymmetricKey::from_bytes(&decryption_key)
         .map_err(|e| WalletError::Internal(format!("Failed to build decryption key: {e}")))?;
-    sym.decrypt(&token.password_presentation_primary)
+    let root_key = sym
+        .decrypt(&token.password_presentation_primary)
         .map_err(|e| {
             WalletError::Internal(format!(
                 "Failed to decrypt root primary key (wrong password?): {e}"
             ))
-        })
+        })?;
+    if root_key.len() != ROOT_KEY_SIZE {
+        return Err(WalletError::Internal(format!(
+            "Decrypted root primary key must be {ROOT_KEY_SIZE} bytes, got {}",
+            root_key.len()
+        )));
+    }
+    Ok(root_key)
+}
+
+/// Derive the root privileged key from a UMP token via the root-primary-key +
+/// password path:
+///   rootPrivilegedKey = SymmetricKey(XOR(rootPrimaryKey, derivedPasswordKey))
+///                         .decrypt(passwordPrimaryPrivileged)
+pub fn derive_root_privileged_key(
+    token: &UMPToken,
+    root_primary_key: &[u8],
+    password: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    if root_primary_key.len() != ROOT_KEY_SIZE {
+        return Err(WalletError::Internal(format!(
+            "Root primary key must be {ROOT_KEY_SIZE} bytes, got {}",
+            root_primary_key.len()
+        )));
+    }
+    let password_key =
+        derive_password_key(&token.password_salt, password, token.password_kdf.as_ref())?;
+    if password_key.len() != root_primary_key.len() {
+        return Err(WalletError::Internal(format!(
+            "Derived password key length {} does not match root primary key length {}",
+            password_key.len(),
+            root_primary_key.len()
+        )));
+    }
+    let decryption_key = xor_keys(root_primary_key, &password_key);
+    let sym = SymmetricKey::from_bytes(&decryption_key).map_err(|e| {
+        WalletError::Internal(format!("Failed to build privileged decryption key: {e}"))
+    })?;
+    let priv_key = sym
+        .decrypt(&token.password_primary_privileged)
+        .map_err(|e| {
+            WalletError::Internal(format!(
+                "Failed to decrypt root privileged key (wrong password or corrupt token?): {e}"
+            ))
+        })?;
+    if priv_key.len() != ROOT_KEY_SIZE {
+        return Err(WalletError::Internal(format!(
+            "Decrypted root privileged key must be {ROOT_KEY_SIZE} bytes, got {}",
+            priv_key.len()
+        )));
+    }
+    Ok(priv_key)
+}
+
+/// Wrap sensitive UMP key material using the root privileged key via BRC-2
+/// key derivation (`[2, "admin key wrapping"]`, `key_id = "1"`, `counterparty = Self_`),
+/// matching TS `CWIStyleWalletManager`.
+pub fn wrap_key_with_privileged_key(
+    root_privileged_key: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let pk = PrivateKey::from_bytes(root_privileged_key).map_err(|e| {
+        WalletError::Internal(format!("Invalid root privileged key for BRC-2 wrap: {e}"))
+    })?;
+    let proto = ProtoWallet::new(pk);
+    let protocol = Protocol {
+        security_level: ADMIN_KEY_WRAPPING_SECURITY_LEVEL,
+        protocol: ADMIN_KEY_WRAPPING_PROTOCOL.to_string(),
+    };
+    let counterparty = Counterparty {
+        counterparty_type: CounterpartyType::Self_,
+        public_key: None,
+    };
+    proto
+        .encrypt_sync(
+            plaintext,
+            &protocol,
+            ADMIN_KEY_WRAPPING_KEY_ID,
+            &counterparty,
+        )
+        .map_err(|e| WalletError::Internal(format!("BRC-2 privileged key wrap failed: {e}")))
+}
+
+/// Unwrap sensitive UMP key material previously wrapped with
+/// [`wrap_key_with_privileged_key`].
+pub fn unwrap_key_with_privileged_key(
+    root_privileged_key: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, WalletError> {
+    let pk = PrivateKey::from_bytes(root_privileged_key).map_err(|e| {
+        WalletError::Internal(format!("Invalid root privileged key for BRC-2 unwrap: {e}"))
+    })?;
+    let proto = ProtoWallet::new(pk);
+    let protocol = Protocol {
+        security_level: ADMIN_KEY_WRAPPING_SECURITY_LEVEL,
+        protocol: ADMIN_KEY_WRAPPING_PROTOCOL.to_string(),
+    };
+    let counterparty = Counterparty {
+        counterparty_type: CounterpartyType::Self_,
+        public_key: None,
+    };
+    proto
+        .decrypt_sync(
+            ciphertext,
+            &protocol,
+            ADMIN_KEY_WRAPPING_KEY_ID,
+            &counterparty,
+        )
+        .map_err(|e| WalletError::Internal(format!("BRC-2 privileged key unwrap failed: {e}")))
 }
 
 /// XOR two byte arrays of equal length.

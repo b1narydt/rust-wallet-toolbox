@@ -41,6 +41,7 @@ pub struct Transaction {
     /// Unique reference string for idempotency.
     pub reference: String,
     /// Whether this transaction sends funds out of the wallet.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub is_outgoing: bool,
     /// Net satoshi value (positive for incoming, negative for outgoing).
     pub satoshis: i64,

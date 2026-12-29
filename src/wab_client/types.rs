@@ -114,3 +114,190 @@ pub struct DeleteUserResponse {
     /// Optional message from the server.
     pub message: Option<String>,
 }
+
+/// Maximum allowed length for diagnostic message strings returned by WAB.
+const MAX_MESSAGE_BYTES: usize = 4096;
+/// Maximum allowed length for a Shamir share string.
+const MAX_SHARE_BYTES: usize = 65_536;
+/// Maximum allowed number of supported/linked methods in a response.
+const MAX_METHODS_COUNT: usize = 256;
+
+fn is_valid_hex(s: &str) -> bool {
+    !s.is_empty() && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_hex_exact(s: &str, expected_chars: usize) -> bool {
+    s.len() == expected_chars && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_optional_message(msg: Option<&str>) -> Result<(), crate::error::WalletError> {
+    if let Some(m) = msg {
+        if m.len() > MAX_MESSAGE_BYTES {
+            return Err(crate::error::WalletError::Internal(
+                "WAB response message exceeds maximum allowed length".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Schema validation trait implemented by all WAB server response payloads.
+pub trait WabResponse {
+    /// Validate semantic and structural invariants on the deserialized response.
+    fn validate(&self) -> Result<(), crate::error::WalletError>;
+}
+
+impl WabResponse for WABInfo {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        if let Some(ref name) = self.server_name {
+            if name.len() > 256 {
+                return Err(crate::error::WalletError::Internal(
+                    "WABInfo serverName exceeds maximum length".to_string(),
+                ));
+            }
+        }
+        if let Some(ref version) = self.version {
+            if version.len() > 128 {
+                return Err(crate::error::WalletError::Internal(
+                    "WABInfo version exceeds maximum length".to_string(),
+                ));
+            }
+        }
+        if let Some(ref methods) = self.supported_methods {
+            if methods.len() > MAX_METHODS_COUNT {
+                return Err(crate::error::WalletError::Internal(
+                    "WABInfo supportedMethods exceeds maximum count".to_string(),
+                ));
+            }
+            for m in methods {
+                if m.is_empty() || m.len() > 128 {
+                    return Err(crate::error::WalletError::Internal(format!(
+                        "WABInfo contains invalid auth method name: {m:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WabResponse for StartAuthResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        validate_optional_message(self.message.as_deref())
+    }
+}
+
+impl WabResponse for CompleteAuthResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        validate_optional_message(self.message.as_deref())?;
+        if self.success {
+            let pk = self.presentation_key.as_deref().ok_or_else(|| {
+                crate::error::WalletError::Internal(
+                    "CompleteAuthResponse marked success=true but missing presentationKey"
+                        .to_string(),
+                )
+            })?;
+            if !is_valid_hex_exact(pk, 64) {
+                return Err(crate::error::WalletError::Internal(
+                    "CompleteAuthResponse presentationKey must be 64 hex characters".to_string(),
+                ));
+            }
+        } else if let Some(ref pk) = self.presentation_key {
+            if !pk.is_empty() && !is_valid_hex_exact(pk, 64) {
+                return Err(crate::error::WalletError::Internal(
+                    "CompleteAuthResponse presentationKey has invalid hex format".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WabResponse for FaucetResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        validate_optional_message(self.message.as_deref())?;
+        if self.success == Some(false) {
+            return Ok(());
+        }
+        let txid = self.txid.as_deref().ok_or_else(|| {
+            crate::error::WalletError::Internal("FaucetResponse missing txid".to_string())
+        })?;
+        if !is_valid_hex_exact(txid, 64) {
+            return Err(crate::error::WalletError::Internal(
+                "FaucetResponse txid must be 64 hex characters".to_string(),
+            ));
+        }
+        let k = self.k.as_deref().ok_or_else(|| {
+            crate::error::WalletError::Internal("FaucetResponse missing k".to_string())
+        })?;
+        if !is_valid_hex(k) || k.len() > 128 {
+            return Err(crate::error::WalletError::Internal(
+                "FaucetResponse k must be valid hex (<= 64 bytes)".to_string(),
+            ));
+        }
+        let tx = self.tx.as_deref().ok_or_else(|| {
+            crate::error::WalletError::Internal("FaucetResponse missing tx".to_string())
+        })?;
+        if !is_valid_hex(tx) {
+            return Err(crate::error::WalletError::Internal(
+                "FaucetResponse tx must be non-empty valid hex".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl WabResponse for ShamirShareResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        validate_optional_message(self.message.as_deref())?;
+        if let Some(ref share) = self.share_b {
+            if share.is_empty() || share.len() > MAX_SHARE_BYTES {
+                return Err(crate::error::WalletError::Internal(
+                    "ShamirShareResponse shareB has invalid length".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WabResponse for LinkedMethodsResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        if let Some(ref methods) = self.methods {
+            if methods.len() > MAX_METHODS_COUNT {
+                return Err(crate::error::WalletError::Internal(
+                    "LinkedMethodsResponse methods exceeds maximum count".to_string(),
+                ));
+            }
+            for m in methods {
+                if let Some(ref mt) = m.method_type {
+                    if mt.is_empty() || mt.len() > 128 {
+                        return Err(crate::error::WalletError::Internal(
+                            "LinkedMethod methodType has invalid length".to_string(),
+                        ));
+                    }
+                }
+                if let Some(ref id) = m.identifier {
+                    if id.len() > 512 {
+                        return Err(crate::error::WalletError::Internal(
+                            "LinkedMethod identifier exceeds maximum length".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WabResponse for UnlinkResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        validate_optional_message(self.message.as_deref())
+    }
+}
+
+impl WabResponse for DeleteUserResponse {
+    fn validate(&self) -> Result<(), crate::error::WalletError> {
+        validate_optional_message(self.message.as_deref())
+    }
+}

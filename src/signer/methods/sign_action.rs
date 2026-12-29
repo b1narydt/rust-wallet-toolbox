@@ -53,6 +53,22 @@ pub async fn signer_sign_action(
     let is_delayed = args.is_delayed.unwrap_or(pending.args.is_delayed);
     let is_send_with = args.is_send_with.unwrap_or(pending.args.is_send_with);
 
+    // F-07: Mutual exclusion of noSend and sendWith.
+    if is_no_send && is_send_with {
+        return Err(WalletError::InvalidParameter {
+            parameter: "options".to_string(),
+            must_be: "cannot specify both noSend=true and sendWith".to_string(),
+        });
+    }
+
+    // F-12: Validate caller spends before signing (vin bounds + cannot overwrite
+    // storage-managed BRC-29 pending inputs).
+    crate::signer::complete_signed::validate_sign_action_spends(
+        &pending.args.inputs,
+        &args.spends,
+        tx.inputs.len(),
+    )?;
+
     // --- Step 2: Sign the transaction ---
     let signed_tx_bytes = match backend {
         SigningBackend::Local {
@@ -90,7 +106,12 @@ pub async fn signer_sign_action(
     // --- Step 3: Build BEEF, verify unlock scripts, then serialize ---
     let beef = super::create_action::build_beef(&tx, &pending.dcr.input_beef)?;
     crate::signer::verify_unlock_scripts::verify_unlock_scripts(&txid, &beef)?;
-    let beef_bytes = super::create_action::serialize_beef_atomic(&beef, &txid)?;
+    let beef_bytes = crate::wallet::beef_helpers::serialize_result_beef(
+        &beef,
+        &txid,
+        pending.args.options.known_txids.as_deref().unwrap_or(&[]),
+    )
+    .map_err(|e| WalletError::Internal(e.to_string()))?;
 
     // --- Step 4: Process action in storage ---
     let process_args = StorageProcessActionArgs {
@@ -129,72 +150,48 @@ pub async fn signer_sign_action(
     };
 
     // --- Step 5: Broadcast and update status ---
-    // Must mirror create_action's post-broadcast handling. In the TS reference
-    // implementation, signAction and createAction share the same processAction →
-    // shareReqsWithWorld → attemptToPostReqsToNetwork code path. Without status
-    // updates here, transactions stay stuck as unprocessed and outputs remain
-    // invisible to balance/UTXO queries.
-    if !is_no_send && !is_delayed {
-        // The network gets the plain sorted broadcast copy (TS ARC.ts posts
-        // plain BEEF); `beef_bytes` — the Atomic frame — is the caller's
-        // return shape only.
-        let broadcast_bytes = super::create_action::serialize_beef_for_broadcast(&beef)?;
-        let post_results = services
-            .post_beef(&broadcast_bytes, std::slice::from_ref(&txid))
-            .await;
+    // Shares create_action's broadcast_and_review_action path (F-02, F-07) so
+    // recovered permanent failures apply Success, sendWith batches broadcast
+    // together, and undelayed failures populate ReviewActions.
+    let (send_with_results, not_delayed_results) = if !is_no_send && !is_delayed {
+        let (swr, ndr) = super::create_action::broadcast_and_review_action(
+            storage,
+            services,
+            Some(&txid),
+            Some(&beef),
+            is_send_with,
+            process_result.send_with_results,
+        )
+        .await?;
+        (swr, Some(ndr))
+    } else {
+        let swr = super::create_action::reconcile_proven_send_with_results(
+            storage,
+            process_result.send_with_results.unwrap_or_default(),
+        )
+        .await?;
+        (swr, process_result.not_delayed_results)
+    };
 
-        let outcome = crate::signer::broadcast_outcome::classify_broadcast_results(&post_results);
-
-        match &outcome {
-            crate::signer::broadcast_outcome::BroadcastOutcome::Success
-            | crate::signer::broadcast_outcome::BroadcastOutcome::OrphanMempool { .. } => {
-                let _ = crate::signer::broadcast_outcome::apply_success_or_orphan_outcome(
-                    storage, &txid, &outcome,
-                )
-                .await;
-            }
-            crate::signer::broadcast_outcome::BroadcastOutcome::DoubleSpend { .. }
-            | crate::signer::broadcast_outcome::BroadcastOutcome::InvalidTx { .. } => {
-                // Log any handler error for ops visibility; do not propagate — the broadcast
-                // outcome we already have remains authoritative for the caller.
-                if let Err(e) =
-                    crate::signer::broadcast_outcome::handle_permanent_broadcast_failure(
-                        storage, services, &txid, &outcome,
-                    )
-                    .await
-                {
-                    tracing::error!(
-                        error = %e,
-                        txid = %txid,
-                        "signAction: permanent failure handler errored"
-                    );
-                }
-            }
-            crate::signer::broadcast_outcome::BroadcastOutcome::ServiceError { details } => {
-                // Transition tx+req back to Sending and bump attempts so
-                // TaskSendWaiting will actually retry. Log any handler error
-                // but don't propagate — the broadcast already happened and the
-                // caller's contract is to return the classified outcome.
-                if let Err(e) = crate::signer::broadcast_outcome::apply_service_error_outcome(
-                    storage,
-                    &txid,
-                    details.clone(),
-                )
-                .await
-                {
-                    tracing::error!(
-                        error = %e,
-                        txid = %txid,
-                        "signAction: service error retry transition failed"
-                    );
-                }
-            }
-        }
+    // F-02: Propagate WERR_REVIEW_ACTIONS on any undelayed failure.
+    if let Some(ref ndr) = not_delayed_results {
+        crate::wallet::error_helpers::check_undelayed_review_results(
+            Some(ndr.as_slice()),
+            Some(send_with_results.as_slice()),
+            Some(txid.clone()),
+            Some(beef_bytes.clone()),
+            None,
+        )?;
     }
 
-    // returnTXIDOnly: check signAction's own option, falling back to createAction's
-    let return_txid_only = args.options.return_txid_only.0.unwrap_or(false)
-        || pending.args.options.return_txid_only.0.unwrap_or(false);
+    // returnTXIDOnly: explicit signAction value wins over prior createAction's
+    // (TS mergePriorOptions: `args.options.returnTXIDOnly ?? prior.options.returnTXIDOnly`).
+    let return_txid_only = args
+        .options
+        .return_txid_only
+        .0
+        .or(pending.args.options.return_txid_only.0)
+        .unwrap_or(false);
 
     let result = SignerSignActionResult {
         txid: Some(txid),
@@ -203,8 +200,8 @@ pub async fn signer_sign_action(
         } else {
             Some(beef_bytes)
         },
-        send_with_results: process_result.send_with_results.unwrap_or_default(),
-        not_delayed_results: process_result.not_delayed_results,
+        send_with_results,
+        not_delayed_results,
     };
 
     Ok(result)
@@ -259,22 +256,28 @@ mod tests {
     fn test_return_txid_only_sign_action() {
         use bsv::wallet::types::BooleanDefaultFalse;
 
-        // signAction's own returnTXIDOnly takes effect
+        // signAction's own returnTXIDOnly=true overrides prior false
         let sign_return = BooleanDefaultFalse(Some(true));
         let prior_return = BooleanDefaultFalse(Some(false));
-        let return_txid_only = sign_return.0.unwrap_or(false) || prior_return.0.unwrap_or(false);
+        let return_txid_only = sign_return.0.or(prior_return.0).unwrap_or(false);
         assert!(return_txid_only);
 
-        // Falls back to prior createAction's setting
+        // signAction's explicit returnTXIDOnly=false overrides prior true
+        let sign_return = BooleanDefaultFalse(Some(false));
+        let prior_return = BooleanDefaultFalse(Some(true));
+        let return_txid_only = sign_return.0.or(prior_return.0).unwrap_or(false);
+        assert!(!return_txid_only);
+
+        // Falls back to prior createAction's setting when signAction omits it
         let sign_return = BooleanDefaultFalse(None);
         let prior_return = BooleanDefaultFalse(Some(true));
-        let return_txid_only = sign_return.0.unwrap_or(false) || prior_return.0.unwrap_or(false);
+        let return_txid_only = sign_return.0.or(prior_return.0).unwrap_or(false);
         assert!(return_txid_only);
 
         // Neither set → false
         let sign_return = BooleanDefaultFalse(None);
         let prior_return = BooleanDefaultFalse(None);
-        let return_txid_only = sign_return.0.unwrap_or(false) || prior_return.0.unwrap_or(false);
+        let return_txid_only = sign_return.0.or(prior_return.0).unwrap_or(false);
         assert!(!return_txid_only);
     }
 

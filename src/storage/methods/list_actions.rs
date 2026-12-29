@@ -17,7 +17,7 @@ use crate::storage::find_args::{
 };
 use crate::storage::traits::reader::StorageReader;
 use crate::storage::TrxToken;
-use crate::tables::{Output, Transaction, TxLabelMap};
+use crate::tables::{Output, Transaction};
 use crate::wallet::types::{SPEC_OP_FAILED_ACTIONS, SPEC_OP_NO_SEND_ACTIONS};
 
 // ---------------------------------------------------------------------------
@@ -206,7 +206,15 @@ pub async fn list_actions(
     let labels = &args.labels;
     let mut label_ids: Vec<i64> = Vec::new();
 
-    if !labels.is_empty() {
+    // Deduplicate labels so duplicate inputs don't break "all" mode length checks.
+    let mut unique_labels: Vec<String> = Vec::with_capacity(labels.len());
+    for l in labels {
+        if !unique_labels.contains(l) {
+            unique_labels.push(l.clone());
+        }
+    }
+
+    if !unique_labels.is_empty() {
         let found = storage
             .find_tx_labels(
                 &FindTxLabelsArgs {
@@ -215,19 +223,21 @@ pub async fn list_actions(
                         is_deleted: Some(false),
                         ..Default::default()
                     },
-                    labels: Some(labels.clone()),
+                    labels: Some(unique_labels.clone()),
                     ..Default::default()
                 },
                 trx,
             )
             .await?;
         for tl in found {
-            label_ids.push(tl.tx_label_id);
+            if !label_ids.contains(&tl.tx_label_id) {
+                label_ids.push(tl.tx_label_id);
+            }
         }
     }
 
-    // Short-circuit: "all" mode requires all labels present
-    if is_query_mode_all && label_ids.len() < labels.len() {
+    // Short-circuit: "all" mode requires all unique labels present
+    if is_query_mode_all && label_ids.len() < unique_labels.len() {
         return Ok(ListActionsResult {
             total_actions: 0,
             actions: vec![],
@@ -235,7 +245,7 @@ pub async fn list_actions(
     }
 
     // Short-circuit: "any" mode with no matching labels
-    if !is_query_mode_all && label_ids.is_empty() && !labels.is_empty() {
+    if !is_query_mode_all && label_ids.is_empty() && !unique_labels.is_empty() {
         return Ok(ListActionsResult {
             total_actions: 0,
             actions: vec![],
@@ -256,60 +266,21 @@ pub async fn list_actions(
         ..Default::default()
     };
 
-    // Find transactions (base query)
-    let txs = storage.find_transactions(&find_args, trx).await?;
-
-    // Filter by labels if needed (post-query filtering)
-    let filtered_txs: Vec<Transaction> = if label_ids.is_empty() {
-        txs
+    // Execute transaction query with pre-pagination SQL label pushdown when labels are specified.
+    let filtered_txs: Vec<Transaction> = if unique_labels.is_empty() {
+        storage.find_transactions(&find_args, trx).await?
     } else {
-        let transaction_ids = txs.iter().map(|tx| tx.transaction_id).collect::<Vec<_>>();
-        let mut maps_by_transaction = HashMap::<i64, Vec<TxLabelMap>>::new();
-        for transaction_ids_chunk in transaction_ids.chunks(ENRICHMENT_IN_CHUNK_SIZE) {
-            let maps = storage
-                .find_tx_label_maps(
-                    &FindTxLabelMapsArgs {
-                        partial: TxLabelMapPartial {
-                            is_deleted: Some(false),
-                            ..Default::default()
-                        },
-                        transaction_ids: Some(transaction_ids_chunk.to_vec()),
-                        ..Default::default()
-                    },
-                    trx,
-                )
-                .await?;
-            for map in maps {
-                maps_by_transaction
-                    .entry(map.transaction_id)
-                    .or_default()
-                    .push(map);
-            }
-        }
-
-        txs.into_iter()
-            .filter(|tx| {
-                let matching_count = maps_by_transaction
-                    .get(&tx.transaction_id)
-                    .into_iter()
-                    .flatten()
-                    .filter(|map| label_ids.contains(&map.tx_label_id))
-                    .count();
-
-                if is_query_mode_all {
-                    matching_count >= label_ids.len()
-                } else {
-                    matching_count > 0
-                }
-            })
-            .collect()
+        storage
+            .find_transactions_by_labels(&find_args, &label_ids, is_query_mode_all, trx)
+            .await?
     };
 
-    // Get total count for pagination
-    let total_actions = if filtered_txs.len() < limit as usize {
+    // Get total count for pagination (avoid returning `offset` on empty out-of-range pages).
+    let total_actions = if !filtered_txs.is_empty() && filtered_txs.len() < limit as usize {
         (offset as u32) + filtered_txs.len() as u32
+    } else if filtered_txs.is_empty() && offset == 0 {
+        0
     } else {
-        // Need to count all matching rows
         let count_args = FindTransactionsArgs {
             partial: TransactionPartial {
                 user_id: Some(user_id),
@@ -319,7 +290,13 @@ pub async fn list_actions(
             no_raw_tx: true,
             ..Default::default()
         };
-        let total = storage.count_transactions(&count_args, trx).await?;
+        let total = if unique_labels.is_empty() {
+            storage.count_transactions(&count_args, trx).await?
+        } else {
+            storage
+                .count_transactions_by_labels(&count_args, &label_ids, is_query_mode_all, trx)
+                .await?
+        };
         total as u32
     };
 
@@ -1205,7 +1182,7 @@ mod tests {
         // One base transaction statement plus four enrichment statements.
         assert_eq!(fixture.storage.sql_statement_count(), 5);
 
-        for (limit, expected_actions) in [(3, 1), (100, 2)] {
+        for (limit, expected_actions) in [(3, 2), (100, 2)] {
             let labelled_args: ListActionsArgs = serde_json::from_value(serde_json::json!({
                 "labels": ["label-0", "early-mapped-late"],
                 "includeLabels": true,
@@ -1219,9 +1196,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result.actions.len(), expected_actions);
-            // One batched label-name resolution, one base read, one batched map
-            // filter, and four enrichment reads: constant across page sizes.
-            assert_eq!(fixture.storage.sql_statement_count(), 7);
+            // One batched label-name resolution, one SQL label-filtered transaction
+            // read, and four enrichment reads: constant across page sizes.
+            assert_eq!(fixture.storage.sql_statement_count(), 6);
         }
 
         let no_enrichment_args: ListActionsArgs =
@@ -1248,7 +1225,7 @@ mod tests {
         }))
         .unwrap();
         fixture.storage.reset_sql_statement_count();
-        list_actions(
+        let empty_res = list_actions(
             &fixture.storage,
             "",
             fixture.user_id,
@@ -1257,7 +1234,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(fixture.storage.sql_statement_count(), 1);
+        assert!(empty_res.actions.is_empty());
+        assert_eq!(empty_res.total_actions, transactions.len() as u32);
+        // One base read plus one count query for out-of-range offset total_actions.
+        assert_eq!(fixture.storage.sql_statement_count(), 2);
     }
 
     #[tokio::test]

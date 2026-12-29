@@ -39,8 +39,10 @@ pub struct Output {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basket_id: Option<i64>,
     /// Whether this output is spendable by the wallet.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub spendable: bool,
     /// Whether this output is a change output.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub change: bool,
     /// Human-readable description of the output.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -4,19 +4,25 @@
 //!
 //! Finds transactions with status "unsigned" or "unprocessed" that have not
 //! been updated for longer than abandoned_msecs, and sets their status to "failed".
-//! This releases locked UTXOs back to spendable status.
+//! This releases locked UTXOs back to spendable status — including unsigned
+//! transactions whose `txid` is `None`.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use crate::error::WalletError;
 use crate::monitor::ONE_MINUTE;
 use crate::status::TransactionStatus;
-use crate::storage::find_args::{FindTransactionsArgs, TransactionPartial};
+use crate::storage::find_args::{FindTransactionsArgs, Paged, TransactionPartial};
 use crate::storage::manager::WalletStorageManager;
 
-use std::sync::Arc;
-
 use super::super::task_trait::WalletMonitorTask;
+
+/// Default per-run time budget under backlog (60 seconds).
+const DEFAULT_RUN_BUDGET_MSECS: u64 = 60_000;
 
 /// Background task that fails stuck transactions.
 ///
@@ -32,6 +38,10 @@ pub struct TaskFailAbandoned {
     last_run_msecs: u64,
     /// How long before a transaction is considered abandoned (default 5 minutes).
     abandoned_msecs: u64,
+    /// Page size for paginated queries (default 100).
+    page_limit: i64,
+    /// Per-run time budget in milliseconds.
+    run_budget_msecs: u64,
 }
 
 impl TaskFailAbandoned {
@@ -42,6 +52,8 @@ impl TaskFailAbandoned {
             trigger_msecs: ONE_MINUTE * 5,
             last_run_msecs: 0,
             abandoned_msecs,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
     }
 
@@ -56,7 +68,15 @@ impl TaskFailAbandoned {
             trigger_msecs,
             last_run_msecs: 0,
             abandoned_msecs,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
+    }
+
+    /// Override page size (useful for tests exercising multi-page pagination).
+    pub fn with_page_limit(mut self, page_limit: i64) -> Self {
+        self.page_limit = page_limit.max(1);
+        self
     }
 }
 
@@ -81,84 +101,102 @@ impl WalletMonitorTask for TaskFailAbandoned {
 
     async fn run_task(&mut self) -> Result<String, WalletError> {
         let mut log = String::new();
-        let limit = 100i64;
+        let limit = self.page_limit;
         let mut offset = 0i64;
+        let mut seen_ids: HashSet<i64> = HashSet::new();
+        let started_at = Instant::now();
+        let budget = Duration::from_millis(self.run_budget_msecs);
 
         let abandoned_cutoff = chrono::Utc::now().naive_utc()
             - chrono::Duration::milliseconds(self.abandoned_msecs as i64);
 
         loop {
+            if self.run_budget_msecs > 0 && started_at.elapsed() >= budget {
+                log.push_str(
+                    "time budget reached; deferring remaining abandoned checks to next run\n",
+                );
+                break;
+            }
+
             let args = FindTransactionsArgs {
                 partial: TransactionPartial::default(),
                 status: Some(vec![
                     TransactionStatus::Unprocessed,
                     TransactionStatus::Unsigned,
                 ]),
-                paged: Some(crate::storage::find_args::Paged { limit, offset }),
+                paged: Some(Paged { limit, offset }),
                 since: None,
                 no_raw_tx: true,
             };
 
             let txs = self.storage.find_transactions(&args).await?;
-            let count = txs.len();
+            let fetched = txs.len();
 
             if txs.is_empty() {
                 break;
             }
 
-            // Filter by age: only fail txs last updated before the cutoff
-            let abandoned_txs: Vec<_> = txs
-                .into_iter()
-                .filter(|tx| tx.updated_at < abandoned_cutoff)
-                .collect();
+            let mut new_seen = 0usize;
+            let mut remained_in_query = 0i64;
 
-            for tx in &abandoned_txs {
-                if let Some(ref txid) = tx.txid {
-                    match self
-                        .storage
-                        .update_transaction_status(txid, TransactionStatus::Failed)
-                        .await
-                    {
-                        Ok(_) => {
+            for tx in txs {
+                if !seen_ids.insert(tx.transaction_id) {
+                    remained_in_query += 1;
+                    continue;
+                }
+                new_seen += 1;
+
+                if tx.updated_at >= abandoned_cutoff {
+                    remained_in_query += 1;
+                    continue;
+                }
+
+                // P1-7: Fail by transaction_id directly so unsigned/unprocessed txs
+                // with `tx.txid == None` are ALSO failed and their locked UTXOs restored.
+                let txid_label = tx.txid.as_deref().unwrap_or("<no-txid>");
+                match self
+                    .storage
+                    .update_transaction(
+                        tx.transaction_id,
+                        &TransactionPartial {
+                            status: Some(TransactionStatus::Failed),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        log.push_str(&format!(
+                            "updated tx {} (id={}) status to 'failed'\n",
+                            txid_label, tx.transaction_id
+                        ));
+                        // Abandoned txs never hit the chain so restoring every consumed
+                        // input (`spent_by == tx.transaction_id`) is safe.
+                        if let Err(e) = self
+                            .storage
+                            .restore_consumed_inputs(tx.transaction_id)
+                            .await
+                        {
                             log.push_str(&format!(
-                                "updated tx {} (id={}) status to 'failed'\n",
-                                txid, tx.transaction_id
-                            ));
-                            // Explicitly restore inputs this abandoned tx had
-                            // locked. The cascade is no longer implicit in
-                            // `update_transaction_status` (it was removed so
-                            // DoubleSpend recovery can restore only chain-
-                            // verified inputs); abandoned txs never hit the
-                            // chain so restoring every consumed input is safe
-                            // and matches the previous behavior.
-                            if let Err(e) = self
-                                .storage
-                                .restore_consumed_inputs(tx.transaction_id)
-                                .await
-                            {
-                                log.push_str(&format!(
-                                    "warn restore_consumed_inputs tx {} (id={}): {}\n",
-                                    txid, tx.transaction_id, e
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            log.push_str(&format!(
-                                "error failing tx {} (id={}): {}\n",
-                                txid, tx.transaction_id, e
+                                "warn restore_consumed_inputs tx {} (id={}): {}\n",
+                                txid_label, tx.transaction_id, e
                             ));
                         }
                     }
-                } else {
-                    // Transaction has no txid -- fail by transaction_id reference
-                    log.push_str(&format!("skipped tx id={} (no txid)\n", tx.transaction_id));
+                    Err(e) => {
+                        remained_in_query += 1;
+                        log.push_str(&format!(
+                            "error failing tx {} (id={}): {}\n",
+                            txid_label, tx.transaction_id, e
+                        ));
+                    }
                 }
             }
 
-            if (count as i64) < limit {
+            if (fetched as i64) < limit || new_seen == 0 {
                 break;
             }
-            offset += limit;
+            offset += remained_in_query;
         }
 
         Ok(log)

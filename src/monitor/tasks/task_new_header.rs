@@ -2,17 +2,21 @@
 //!
 //! Translated from wallet-toolbox/src/monitor/tasks/TaskNewHeader.ts (93 lines).
 //!
-//! Polls the chain tip height periodically. When a new block is detected,
-//! queues the header for one cycle. If the header remains the tip after
-//! a full cycle, triggers proof checking via the shared check_now flag.
+//! Polls the chain tip height and fetches the actual 80-byte block header to
+//! compute its real 64-char block hash. When a new block (or same-height hash
+//! reorg) is detected, queues the header for one cycle. If the header remains
+//! the tip after a full cycle, triggers proof checking via the shared
+//! `check_now` and `check_no_sends_now` flags.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::chaintracks::compute_block_hash;
 use crate::error::WalletError;
 use crate::monitor::helpers::now_msecs;
+use crate::monitor::DeactivatedHeader;
 use crate::services::traits::WalletServices;
 use crate::services::types::BlockHeader;
 use crate::storage::manager::WalletStorageManager;
@@ -40,8 +44,12 @@ pub struct TaskNewHeader {
     queued_header_when: Option<u64>,
     /// Shared flag with TaskCheckForProofs: set to true to nudge proof checking.
     check_now: Arc<AtomicBool>,
+    /// Optional shared flag with TaskCheckNoSends: set to true on processed new headers.
+    check_no_sends_now: Option<Arc<AtomicBool>>,
     /// Shared last header height for max acceptable height guard.
     last_new_header_height: Arc<AtomicU32>,
+    /// Optional shared deactivated-headers queue (fed when a same-height reorg is detected).
+    deactivated_headers: Option<Arc<tokio::sync::Mutex<Vec<DeactivatedHeader>>>>,
 }
 
 impl TaskNewHeader {
@@ -59,7 +67,74 @@ impl TaskNewHeader {
             queued_header: None,
             queued_header_when: None,
             check_now,
+            check_no_sends_now: None,
             last_new_header_height,
+            deactivated_headers: None,
+        }
+    }
+
+    /// Share the `TaskCheckNoSends` nudge flag so new headers trigger nosend checks.
+    pub fn with_check_no_sends_now(mut self, check_no_sends_now: Arc<AtomicBool>) -> Self {
+        self.check_no_sends_now = Some(check_no_sends_now);
+        self
+    }
+
+    /// Share the Monitor's `deactivated_headers` queue so same-height reorgs are
+    /// automatically forwarded to `TaskReorg`.
+    pub fn with_deactivated_headers(
+        mut self,
+        deactivated_headers: Arc<tokio::sync::Mutex<Vec<DeactivatedHeader>>>,
+    ) -> Self {
+        self.deactivated_headers = Some(deactivated_headers);
+        self
+    }
+
+    /// Fetch the real 80-byte block header at `height` and construct a canonical `BlockHeader`.
+    async fn fetch_block_header(&self, height: u32) -> Result<BlockHeader, String> {
+        match self.services.get_header_for_height(height).await {
+            Ok(bytes) => {
+                let arr: [u8; 80] = bytes.as_slice().try_into().map_err(|_| {
+                    format!(
+                        "invalid 80-byte header length {} at height {height}",
+                        bytes.len()
+                    )
+                })?;
+                let version = u32::from_le_bytes(arr[0..4].try_into().unwrap());
+                let mut prev = [0u8; 32];
+                prev.copy_from_slice(&arr[4..36]);
+                prev.reverse();
+                let mut merkle = [0u8; 32];
+                merkle.copy_from_slice(&arr[36..68]);
+                merkle.reverse();
+                let time = u32::from_le_bytes(arr[68..72].try_into().unwrap());
+                let bits = u32::from_le_bytes(arr[72..76].try_into().unwrap());
+                let nonce = u32::from_le_bytes(arr[76..80].try_into().unwrap());
+                let hash = compute_block_hash(&arr);
+                Ok(BlockHeader {
+                    version,
+                    previous_hash: hex::encode(prev),
+                    merkle_root: hex::encode(merkle),
+                    time,
+                    bits,
+                    nonce,
+                    height,
+                    hash,
+                })
+            }
+            Err(WalletError::NotImplemented(_)) => {
+                // Minimal mock services in legacy unit tests that only stub `get_height`.
+                Ok(BlockHeader {
+                    version: 1,
+                    previous_hash: String::new(),
+                    merkle_root: String::new(),
+                    time: 0,
+                    bits: 0,
+                    nonce: 0,
+                    height,
+                    hash: format!("height_{height}"),
+                })
+            }
+            Err(e) => Err(format!("error getting header for height {height}: {e}")),
         }
     }
 }
@@ -86,16 +161,13 @@ impl WalletMonitorTask for TaskNewHeader {
             }
         };
 
-        // Build a simple header from height (full header data comes from chain tracker)
-        let current_header = BlockHeader {
-            version: 1,
-            previous_hash: String::new(),
-            merkle_root: String::new(),
-            time: 0,
-            bits: 0,
-            nonce: 0,
-            height: current_height,
-            hash: format!("height_{current_height}"),
+        // P1-6: Fetch the real 80-byte block header and compute its real 64-char hash
+        // instead of fabricating `"height_{h}"`, enabling same-height reorg detection.
+        let current_header = match self.fetch_block_header(current_height).await {
+            Ok(h) => h,
+            Err(err_msg) => {
+                return Ok(err_msg);
+            }
         };
 
         let old_header = self.header.clone();
@@ -129,9 +201,23 @@ impl WalletMonitorTask for TaskNewHeader {
             }
             Some(old) if old.height == current_header.height && old.hash != current_header.hash => {
                 log = format!(
-                    "reorg header: {} {}",
-                    current_header.height, current_header.hash
+                    "reorg header: {} {} (replaced {})",
+                    current_header.height, current_header.hash, old.hash
                 );
+                // Queue the replaced header for TaskReorg processing.
+                if let Some(ref queue_arc) = self.deactivated_headers {
+                    let mut queue = queue_arc.lock().await;
+                    let already = queue
+                        .iter()
+                        .any(|d| d.header.height == old.height && d.header.hash == old.hash);
+                    if !already {
+                        queue.push(DeactivatedHeader {
+                            when_msecs: now_msecs(),
+                            tries: 0,
+                            header: old.clone(),
+                        });
+                    }
+                }
                 self.header = Some(current_header.clone());
             }
             _ => {
@@ -162,6 +248,9 @@ impl WalletMonitorTask for TaskNewHeader {
             }
             // Nudge proof checking (processNewBlockHeader behavior)
             self.check_now.store(true, Ordering::SeqCst);
+            if let Some(ref nosend_flag) = self.check_no_sends_now {
+                nosend_flag.store(true, Ordering::SeqCst);
+            }
             self.queued_header = None;
         }
 

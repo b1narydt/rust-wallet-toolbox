@@ -7,21 +7,48 @@ use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-use crate::services::traits::PostBeefProvider;
-use crate::services::types::{ArcConfig, PostBeefResult, PostTxResultForTxid};
+use crate::services::providers::whats_on_chain::hex_to_bytes;
+use crate::services::traits::{
+    GetMerklePathProvider, GetStatusForTxidsProvider, PostBeefProvider, WalletServices,
+};
+use crate::services::types::{
+    ArcConfig, GetMerklePathResult, GetStatusForTxidsResult, PostBeefResult, PostTxResultForTxid,
+    StatusForTxidResult,
+};
 
-use super::arc::build_arc_headers;
+use super::arc::{
+    build_arc_headers, classify_post_tx_response, is_accepted_tx_status, is_mined_tx_status,
+};
 
 const ARCADE_POST_BEEF_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArcadeResponse {
+    #[serde(default)]
     txid: String,
     #[serde(default)]
     tx_status: String,
     #[serde(default)]
+    extra_info: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    block_hash: Option<String>,
+    #[serde(default)]
+    block_height: Option<u32>,
+    #[serde(default)]
+    merkle_path: Option<String>,
+    #[serde(default)]
     competing_txs: Option<Vec<String>>,
+}
+
+enum ArcadeLookupResult {
+    Found(ArcadeResponse),
+    NotFound,
+    Error(String),
 }
 
 /// Broadcasts each requested BEEF transaction to Arcade as Extended Format.
@@ -58,7 +85,37 @@ impl ArcadeProvider {
         }
     }
 
-    async fn post_ef(&self, txid: &str, ef_hex: String) -> PostTxResultForTxid {
+    async fn fetch_tx_status(&self, txid: &str) -> ArcadeLookupResult {
+        let url = format!("{}/tx/{txid}", self.base_url);
+        let resp = match self
+            .client
+            .get(&url)
+            .headers(self.build_headers())
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return ArcadeLookupResult::Error(format!("Arcade request failed: {e}")),
+        };
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return ArcadeLookupResult::NotFound;
+        }
+        if !resp.status().is_success() {
+            return ArcadeLookupResult::Error(format!(
+                "Arcade GET /tx/{txid} returned {}",
+                resp.status()
+            ));
+        }
+
+        match resp.json::<ArcadeResponse>().await {
+            Ok(body) => ArcadeLookupResult::Found(body),
+            Err(e) => ArcadeLookupResult::Error(format!("Failed to parse Arcade tx status: {e}")),
+        }
+    }
+
+    async fn post_ef(&self, txid: &str, ef_hex: String) -> (PostTxResultForTxid, Option<String>) {
         let response = self
             .client
             .post(format!("{}/tx", self.base_url))
@@ -70,29 +127,48 @@ impl ArcadeProvider {
 
         let response = match response {
             Ok(response) => response,
-            Err(_) => return Self::error_result(txid),
+            Err(e) => {
+                return (
+                    Self::error_result(txid),
+                    Some(format!("Arcade HTTP request failed for {txid}: {e}")),
+                );
+            }
         };
         let status = response.status();
         let body = match response.json::<ArcadeResponse>().await {
             Ok(body) => body,
-            Err(_) => return Self::error_result(txid),
+            Err(e) => {
+                // On non-JSON auth/server error responses (e.g. plain-text 401/403/502),
+                // classify as transient service_error with accurate HTTP status.
+                let (tr, err) = classify_post_tx_response(
+                    txid,
+                    status,
+                    "",
+                    Some(&format!("non-JSON response ({e})")),
+                    None,
+                    None,
+                    None,
+                );
+                return (tr, err);
+            }
         };
-        let is_double_spend = body.tx_status == "DOUBLE_SPEND_ATTEMPTED";
-        let is_orphan_mempool = body.tx_status == "SEEN_IN_ORPHAN_MEMPOOL";
-        let accepted = status.is_success() && !is_double_spend && !is_orphan_mempool;
-        let service_error = matches!(status.as_u16(), 408 | 429 | 476) || status.is_server_error();
 
-        PostTxResultForTxid {
-            txid: body.txid,
-            status: if accepted { "success" } else { "error" }.to_string(),
-            already_known: None,
-            double_spend: is_double_spend.then_some(true),
-            block_hash: None,
-            block_height: None,
-            competing_txs: body.competing_txs,
-            service_error: (!accepted).then_some(service_error),
-            orphan_mempool: is_orphan_mempool.then_some(true),
-        }
+        let result_txid = if body.txid.is_empty() {
+            txid.to_string()
+        } else {
+            body.txid
+        };
+        let extra_info = body.extra_info.or(body.detail).or(body.title);
+
+        classify_post_tx_response(
+            &result_txid,
+            status,
+            &body.tx_status,
+            extra_info.as_deref(),
+            body.block_hash,
+            body.block_height,
+            body.competing_txs,
+        )
     }
 }
 
@@ -105,7 +181,7 @@ impl PostBeefProvider for ArcadeProvider {
     async fn post_beef(&self, beef: &[u8], txids: &[String]) -> PostBeefResult {
         let parsed = Beef::from_binary(&mut std::io::Cursor::new(beef));
         let mut result = PostBeefResult {
-            name: self.name().to_string(),
+            name: PostBeefProvider::name(self).to_string(),
             status: "success".to_string(),
             error: None,
             txid_results: Vec::with_capacity(txids.len()),
@@ -149,7 +225,7 @@ impl PostBeefProvider for ArcadeProvider {
             .map(|(index, txid)| (txid.as_str(), index))
             .collect();
         let mut pending: HashSet<usize> = (0..prepared.len()).collect();
-        let mut txid_results: Vec<Option<PostTxResultForTxid>> =
+        let mut txid_results: Vec<Option<(PostTxResultForTxid, Option<String>)>> =
             (0..prepared.len()).map(|_| None).collect();
 
         while !pending.is_empty() {
@@ -171,16 +247,23 @@ impl PostBeefProvider for ArcadeProvider {
 
             for chunk in ready.chunks(ARCADE_POST_BEEF_CONCURRENCY) {
                 let prepared = &prepared;
+                let parsed_ref = &parsed;
                 let posts = chunk.iter().copied().map(|index| async move {
                     let (txid, ef_hex, _) = &prepared[index];
-                    let tx_result = match ef_hex {
+                    let tx_outcome = match ef_hex {
                         Some(ef_hex) => self.post_ef(txid, ef_hex.clone()).await,
-                        None => Self::error_result(txid),
+                        None => (
+                            Self::error_result(txid),
+                            Some(body_error_description(
+                                txid,
+                                parsed_ref.find_txid(txid).is_some(),
+                            )),
+                        ),
                     };
-                    (index, tx_result)
+                    (index, tx_outcome)
                 });
-                for (index, tx_result) in join_all(posts).await {
-                    txid_results[index] = Some(tx_result);
+                for (index, tx_outcome) in join_all(posts).await {
+                    txid_results[index] = Some(tx_outcome);
                 }
             }
 
@@ -189,26 +272,172 @@ impl PostBeefProvider for ArcadeProvider {
             }
         }
 
+        let mut first_error: Option<String> = None;
         result.txid_results = txid_results
             .into_iter()
             .enumerate()
-            .map(|(index, tx_result)| {
-                tx_result.unwrap_or_else(|| Self::error_result(txids[index].as_str()))
+            .map(|(index, tx_outcome)| match tx_outcome {
+                Some((tr, err_desc)) => {
+                    if tr.status != "success" && first_error.is_none() {
+                        first_error = err_desc
+                            .or_else(|| Some(format!("Arcade rejected transaction {}", tr.txid)));
+                    }
+                    tr
+                }
+                None => {
+                    let txid = txids[index].as_str();
+                    if first_error.is_none() {
+                        first_error = Some(format!("No broadcast result produced for {txid}"));
+                    }
+                    Self::error_result(txid)
+                }
             })
             .collect();
-        if let Some(failed) = result
+
+        if result
             .txid_results
             .iter()
-            .find(|tx_result| tx_result.status == "error")
+            .any(|tx_result| tx_result.status != "success")
         {
             result.status = "error".to_string();
-            result.error = Some(body_error_description(
-                &failed.txid,
-                parsed.find_txid(&failed.txid).is_some(),
-            ));
+            result.error = first_error;
         }
 
         result
+    }
+}
+
+#[async_trait]
+impl GetMerklePathProvider for ArcadeProvider {
+    fn name(&self) -> &str {
+        "Arcade"
+    }
+
+    async fn get_merkle_path(
+        &self,
+        txid: &str,
+        services: &dyn WalletServices,
+    ) -> GetMerklePathResult {
+        match self.fetch_tx_status(txid).await {
+            ArcadeLookupResult::NotFound => GetMerklePathResult {
+                name: Some("Arcade".to_string()),
+                ..Default::default()
+            },
+            ArcadeLookupResult::Error(err) => GetMerklePathResult {
+                name: Some("Arcade".to_string()),
+                error: Some(err),
+                ..Default::default()
+            },
+            ArcadeLookupResult::Found(body) => {
+                let mp_hex = match body.merkle_path.filter(|s| !s.is_empty()) {
+                    Some(h) => h,
+                    None => {
+                        return GetMerklePathResult {
+                            name: Some("Arcade".to_string()),
+                            ..Default::default()
+                        };
+                    }
+                };
+                let mp_bytes = match hex_to_bytes(&mp_hex) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return GetMerklePathResult {
+                            name: Some("Arcade".to_string()),
+                            error: Some(format!("Invalid Arcade merklePath hex: {e}")),
+                            ..Default::default()
+                        };
+                    }
+                };
+                let header = if let Some(ref block_hash) = body.block_hash {
+                    if !block_hash.is_empty() {
+                        match services.hash_to_header(block_hash).await {
+                            Ok(h) => Some(h),
+                            Err(e) => {
+                                return GetMerklePathResult {
+                                    name: Some("Arcade".to_string()),
+                                    error: Some(format!("hashToHeader failed: {e}")),
+                                    ..Default::default()
+                                };
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                GetMerklePathResult {
+                    name: Some("Arcade".to_string()),
+                    merkle_path: Some(mp_bytes),
+                    header,
+                    error: None,
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl GetStatusForTxidsProvider for ArcadeProvider {
+    fn name(&self) -> &str {
+        "Arcade"
+    }
+
+    async fn get_status_for_txids(&self, txids: &[String]) -> GetStatusForTxidsResult {
+        let mut results = Vec::with_capacity(txids.len());
+        for chunk in txids.chunks(ARCADE_POST_BEEF_CONCURRENCY) {
+            let futs = chunk.iter().map(|txid| async move {
+                let lookup = self.fetch_tx_status(txid).await;
+                (txid.clone(), lookup)
+            });
+            for (txid, lookup) in join_all(futs).await {
+                match lookup {
+                    ArcadeLookupResult::Error(err) => {
+                        return GetStatusForTxidsResult {
+                            name: "Arcade".to_string(),
+                            status: "error".to_string(),
+                            error: Some(err),
+                            results: Vec::new(),
+                        };
+                    }
+                    ArcadeLookupResult::NotFound => {
+                        results.push(StatusForTxidResult {
+                            txid,
+                            status: "unknown".to_string(),
+                            depth: None,
+                        });
+                    }
+                    ArcadeLookupResult::Found(body) => {
+                        if is_mined_tx_status(&body.tx_status) {
+                            results.push(StatusForTxidResult {
+                                txid,
+                                status: "mined".to_string(),
+                                depth: Some(1),
+                            });
+                        } else if is_accepted_tx_status(&body.tx_status) {
+                            results.push(StatusForTxidResult {
+                                txid,
+                                status: "known".to_string(),
+                                depth: Some(0),
+                            });
+                        } else {
+                            results.push(StatusForTxidResult {
+                                txid,
+                                status: "unknown".to_string(),
+                                depth: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        GetStatusForTxidsResult {
+            name: "Arcade".to_string(),
+            status: "success".to_string(),
+            error: None,
+            results,
+        }
     }
 }
 

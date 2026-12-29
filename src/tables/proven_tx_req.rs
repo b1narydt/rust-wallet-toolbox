@@ -39,6 +39,7 @@ pub struct ProvenTxReq {
     /// Number of broadcast/proof-fetch attempts made.
     pub attempts: i32,
     /// Whether the caller has been notified of completion.
+    #[serde(deserialize_with = "crate::serde_helpers::bool_from_int_or_bool")]
     pub notified: bool,
     /// Transaction ID hex string.
     pub txid: String,

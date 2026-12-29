@@ -1,95 +1,42 @@
 //! Signer-level abortAction.
 //!
-//! Cancels an in-progress unsigned transaction and releases locked UTXOs.
-//! Checks both in-memory pending sign actions and storage records.
+//! Cancels an in-progress transaction by delegating to `storage.abort_action`,
+//! which validates abortability (including nosend transactions), releases
+//! locked inputs, retires outputs, and invalidates associated `ProvenTxReq` rows.
 
-use bsv::wallet::interfaces::AbortActionResult;
+use base64::Engine as _;
+use bsv::wallet::interfaces::{AbortActionArgs, AbortActionResult};
 
-use crate::error::{WalletError, WalletResult};
+use crate::error::WalletResult;
 use crate::signer::types::ValidAbortActionArgs;
-use crate::status::TransactionStatus;
-use crate::storage::find_args::{
-    FindOutputsArgs, FindTransactionsArgs, OutputPartial, TransactionPartial,
-};
 use crate::storage::manager::WalletStorageManager;
+use crate::wallet::types::AuthId;
 
-/// Execute the signer-level abortAction flow.
+/// Execute the signer-level abortAction flow by delegating to storage.
 ///
-/// 1. Find the transaction by reference
-/// 2. Verify it is in unsigned or unprocessed status
-/// 3. Update transaction status to failed
-/// 4. Release all UTXOs still claimed by this transaction
+/// `args.reference` is the canonical base64 reference string (as returned by
+/// `createAction` and stored in `pending_sign_actions`). `storage.abort_action`
+/// expects `AbortActionArgs.reference: Vec<u8>` (the decoded bytes, which
+/// storage base64-encodes to look up the transaction, or raw 64-byte ASCII txid
+/// bytes). Decoding here avoids double base64 encoding.
 pub async fn signer_abort_action(
     storage: &WalletStorageManager,
     auth: &str,
     args: &ValidAbortActionArgs,
 ) -> WalletResult<AbortActionResult> {
-    // Find the user
-    let (user, _) = storage.find_or_insert_user(auth).await?;
-    let user_id = user.user_id;
-
-    // Find the transaction by reference
-    let find_tx_args = FindTransactionsArgs {
-        partial: TransactionPartial {
-            user_id: Some(user_id),
-            reference: Some(args.reference.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
+    let auth_id = AuthId {
+        identity_key: auth.to_string(),
+        user_id: None,
+        is_active: None,
     };
-    let txs = storage.find_transactions(&find_tx_args).await?;
-    let transaction = txs
-        .into_iter()
-        .next()
-        .ok_or_else(|| WalletError::InvalidParameter {
-            parameter: "reference".to_string(),
-            must_be: format!(
-                "a valid transaction reference. '{}' not found",
-                args.reference
-            ),
-        })?;
 
-    // Only allow aborting unsigned or unprocessed transactions
-    if transaction.status != TransactionStatus::Unsigned
-        && transaction.status != TransactionStatus::Unprocessed
-    {
-        return Err(WalletError::InvalidOperation(format!(
-            "Cannot abort transaction with status {}. Only unsigned or unprocessed transactions can be aborted.",
-            transaction.status
-        )));
-    }
+    let reference_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&args.reference)
+        .unwrap_or_else(|_| args.reference.as_bytes().to_vec());
 
-    let transaction_id = transaction.transaction_id;
-
-    // Update transaction status to failed
-    let tx_update = TransactionPartial {
-        status: Some(TransactionStatus::Failed),
-        ..Default::default()
+    let sdk_args = AbortActionArgs {
+        reference: reference_bytes,
     };
-    storage
-        .update_transaction(transaction_id, &tx_update)
-        .await?;
 
-    // Release locked UTXOs: find all outputs where spentBy = this transaction
-    // and set them back to spendable
-    let find_spent_args = FindOutputsArgs {
-        partial: OutputPartial {
-            user_id: Some(user_id),
-            spent_by: Some(transaction_id),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let spent_outputs = storage.find_outputs(&find_spent_args).await?;
-
-    let spent_output_ids: Vec<i64> = spent_outputs
-        .iter()
-        .filter(|output| output.transaction_id != transaction_id)
-        .map(|output| output.output_id)
-        .collect();
-    storage
-        .release_inputs_spent_by_trx(&spent_output_ids, transaction_id, None)
-        .await?;
-
-    Ok(AbortActionResult { aborted: true })
+    storage.abort_action(&auth_id, &sdk_args).await
 }

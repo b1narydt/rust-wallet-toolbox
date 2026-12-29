@@ -102,45 +102,51 @@ pub async fn list_certificates(
         }
     }
 
+    // Deduplicate multi-value certifier and type filters for pre-pagination SQL pushdown.
+    let certifiers_filter: Option<Vec<String>> = if args.certifiers.is_empty() {
+        None
+    } else {
+        let mut unique = Vec::with_capacity(args.certifiers.len());
+        for pk in &args.certifiers {
+            let hex = pk.to_der_hex();
+            if !unique.contains(&hex) {
+                unique.push(hex);
+            }
+        }
+        Some(unique)
+    };
+    let types_filter: Option<Vec<String>> = if args.types.is_empty() {
+        None
+    } else {
+        let mut unique = Vec::with_capacity(args.types.len());
+        for ct in &args.types {
+            let encoded = cert_type_to_string(ct);
+            if !unique.contains(&encoded) {
+                unique.push(encoded);
+            }
+        }
+        Some(unique)
+    };
+
+    let count_partial = CertificatePartial {
+        user_id: cert_partial.user_id,
+        cert_type: cert_partial.cert_type.clone(),
+        serial_number: cert_partial.serial_number.clone(),
+        certifier: cert_partial.certifier.clone(),
+        subject: cert_partial.subject.clone(),
+        is_deleted: cert_partial.is_deleted,
+        ..Default::default()
+    };
+
     let find_args = FindCertificatesArgs {
         partial: cert_partial,
+        certifiers: certifiers_filter.clone(),
+        types: types_filter.clone(),
         paged: Some(Paged { limit, offset }),
         ..Default::default()
     };
 
-    let certs = storage.find_certificates(&find_args, trx).await?;
-
-    // Filter by certifiers and types in-memory.
-    // The TS version passes these to the storage query directly, but our FindCertificatesArgs
-    // doesn't have multi-value certifier/type filters, so we filter post-query.
-    let filtered_certs: Vec<_> = certs
-        .into_iter()
-        .filter(|c| {
-            // Filter by certifiers if specified
-            if !args.certifiers.is_empty() {
-                let cert_key_hex = &c.certifier;
-                let matches_certifier = args
-                    .certifiers
-                    .iter()
-                    .any(|pk| pk.to_der_hex() == *cert_key_hex);
-                if !matches_certifier {
-                    return false;
-                }
-            }
-            // Filter by types if specified
-            if !args.types.is_empty() {
-                let matches_type = args.types.iter().any(|ct| {
-                    let parsed = CertificateType::from_string(&c.cert_type)
-                        .unwrap_or(CertificateType([0u8; 32]));
-                    parsed == *ct
-                });
-                if !matches_type {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    let filtered_certs = storage.find_certificates(&find_args, trx).await?;
 
     // Build CertificateResult with fields joined
     let mut certificates: Vec<CertificateResult> = Vec::with_capacity(filtered_certs.len());
@@ -214,15 +220,17 @@ pub async fn list_certificates(
         });
     }
 
-    let total_certificates = if filtered_certs.len() < limit as usize {
+    // Count all matching certificates (avoid returning `offset` on empty out-of-range pages).
+    let total_certificates = if !filtered_certs.is_empty() && filtered_certs.len() < limit as usize
+    {
         (offset as u32) + filtered_certs.len() as u32
+    } else if filtered_certs.is_empty() && offset == 0 {
+        0
     } else {
         let count_args = FindCertificatesArgs {
-            partial: CertificatePartial {
-                user_id: Some(user_id),
-                is_deleted: Some(false),
-                ..Default::default()
-            },
+            partial: count_partial,
+            certifiers: certifiers_filter,
+            types: types_filter,
             ..Default::default()
         };
         storage.count_certificates(&count_args, trx).await? as u32

@@ -422,6 +422,13 @@ pub trait StorageReaderWriter: StorageReader {
         if let Some(user) = existing {
             return Ok((user, false));
         }
+        let active_storage = self
+            .find_settings(&FindSettingsArgs::default(), trx)
+            .await?
+            .into_iter()
+            .next()
+            .map(|s| s.storage_identity_key)
+            .unwrap_or_default();
         let now = chrono::Utc::now().naive_utc();
         let new_user = User {
             created_at: now,
@@ -431,7 +438,7 @@ pub trait StorageReaderWriter: StorageReader {
                 .unwrap(),
             user_id: 0,
             identity_key: identity_key.to_string(),
-            active_storage: String::new(),
+            active_storage,
         };
         let user_id = self.insert_user(&new_user, trx).await?;
         let mut user = new_user;
@@ -541,5 +548,107 @@ pub trait StorageReaderWriter: StorageReader {
         let mut result = new_tag;
         result.output_tag_id = output_tag_id;
         Ok(result)
+    }
+
+    /// Find a transaction label map entry or insert it if absent.
+    /// If a soft-deleted mapping exists, restores `is_deleted = false`.
+    /// Check-before-insert avoids duplicate-key errors that abort PostgreSQL transactions (`25P02`).
+    async fn find_or_insert_tx_label_map(
+        &self,
+        transaction_id: i64,
+        tx_label_id: i64,
+        trx: Option<&TrxToken>,
+    ) -> WalletResult<TxLabelMap> {
+        let existing = verify_one_or_none(
+            self.find_tx_label_maps(
+                &FindTxLabelMapsArgs {
+                    partial: TxLabelMapPartial {
+                        transaction_id: Some(transaction_id),
+                        tx_label_id: Some(tx_label_id),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                trx,
+            )
+            .await?,
+        )?;
+        if let Some(mut map) = existing {
+            if map.is_deleted {
+                self.update_tx_label_map(
+                    transaction_id,
+                    tx_label_id,
+                    &TxLabelMapPartial {
+                        is_deleted: Some(false),
+                        ..Default::default()
+                    },
+                    trx,
+                )
+                .await?;
+                map.is_deleted = false;
+            }
+            return Ok(map);
+        }
+        let now = chrono::Utc::now().naive_utc();
+        let new_map = TxLabelMap {
+            created_at: now,
+            updated_at: now,
+            tx_label_id,
+            transaction_id,
+            is_deleted: false,
+        };
+        self.insert_tx_label_map(&new_map, trx).await?;
+        Ok(new_map)
+    }
+
+    /// Find an output tag map entry or insert it if absent.
+    /// If a soft-deleted mapping exists, restores `is_deleted = false`.
+    /// Check-before-insert avoids duplicate-key errors that abort PostgreSQL transactions (`25P02`).
+    async fn find_or_insert_output_tag_map(
+        &self,
+        output_id: i64,
+        output_tag_id: i64,
+        trx: Option<&TrxToken>,
+    ) -> WalletResult<OutputTagMap> {
+        let existing = verify_one_or_none(
+            self.find_output_tag_maps(
+                &FindOutputTagMapsArgs {
+                    partial: OutputTagMapPartial {
+                        output_id: Some(output_id),
+                        output_tag_id: Some(output_tag_id),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                trx,
+            )
+            .await?,
+        )?;
+        if let Some(mut map) = existing {
+            if map.is_deleted {
+                self.update_output_tag_map(
+                    output_id,
+                    output_tag_id,
+                    &OutputTagMapPartial {
+                        is_deleted: Some(false),
+                        ..Default::default()
+                    },
+                    trx,
+                )
+                .await?;
+                map.is_deleted = false;
+            }
+            return Ok(map);
+        }
+        let now = chrono::Utc::now().naive_utc();
+        let new_map = OutputTagMap {
+            created_at: now,
+            updated_at: now,
+            output_tag_id,
+            output_id,
+            is_deleted: false,
+        };
+        self.insert_output_tag_map(&new_map, trx).await?;
+        Ok(new_map)
     }
 }

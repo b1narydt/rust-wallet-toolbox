@@ -15,45 +15,205 @@ use bsv::transaction::chain_tracker::ChainTracker;
 use bsv::transaction::Beef;
 use bsv::wallet::interfaces::InternalizeOutput;
 
+use base64::Engine as _;
+use rand::RngCore;
+
 use crate::error::{WalletError, WalletResult};
 use crate::services::traits::WalletServices;
 use crate::status::TransactionStatus;
 use crate::storage::action_types::{StorageInternalizeActionArgs, StorageInternalizeActionResult};
 use crate::storage::find_args::{
-    FindOutputsArgs, FindProvenTxsArgs, FindTransactionsArgs, OutputPartial, ProvenTxPartial,
-    TransactionPartial,
+    FindOutputsArgs, FindProvenTxReqsArgs, FindProvenTxsArgs, FindTransactionsArgs, OutputPartial,
+    Paged, ProvenTxPartial, ProvenTxReqPartial, TransactionPartial,
 };
 use crate::storage::traits::reader_writer::StorageReaderWriter;
 use crate::storage::{verify_one_or_none, TrxToken};
 use crate::tables::{Output, ProvenTx, Transaction};
 use crate::types::StorageProvidedBy;
 
+/// Generate `n` cryptographically random bytes encoded as standard base64.
+fn random_bytes_base64(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    rand::thread_rng().fill_bytes(&mut buf);
+    base64::engine::general_purpose::STANDARD.encode(&buf)
+}
+
+/// Extract the block leaf index (`offset`) of `txid` from level 0 of a `MerklePath`.
+fn merkle_path_leaf_index(bump: &bsv::transaction::merkle_path::MerklePath, txid: &str) -> i32 {
+    bump.path
+        .first()
+        .and_then(|leaves| {
+            leaves
+                .iter()
+                .find(|leaf| leaf.hash.as_deref() == Some(txid))
+                .map(|leaf| leaf.offset as i32)
+        })
+        .unwrap_or(0)
+}
+
+/// Hydrate BRC-96 `txid-only` ancestor entries in `ab` from local storage (`proven_txs`
+/// and the user's `transactions`) before full SPV verification.
+///
+/// Bounded to 16 rounds so multi-hop unmined chains resolve while preventing cycles.
+/// Any `txid-only` entry not found in storage remains `txid-only` so `verify_atomic_beef`
+/// still fails closed.
+async fn hydrate_ancestry_from_storage<S: StorageReaderWriter + ?Sized>(
+    storage: &S,
+    user_id: i64,
+    ab: &mut Beef,
+    trx: Option<&TrxToken>,
+) -> WalletResult<()> {
+    const MAX_ROUNDS: usize = 16;
+    let mut attempted: HashSet<String> = HashSet::new();
+
+    for _ in 0..MAX_ROUNDS {
+        let txid_only: Vec<String> = ab
+            .txs
+            .iter()
+            .filter(|t| t.tx.is_none() && !attempted.contains(&t.txid))
+            .map(|t| t.txid.clone())
+            .collect();
+        if txid_only.is_empty() {
+            break;
+        }
+
+        let mut hydrated_any = false;
+        for anc_txid in txid_only {
+            attempted.insert(anc_txid.clone());
+
+            // 1. Check proven_txs first (complete raw tx + merkle proof).
+            let proven = verify_one_or_none(
+                storage
+                    .find_proven_txs(
+                        &FindProvenTxsArgs {
+                            partial: ProvenTxPartial {
+                                txid: Some(anc_txid.clone()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        trx,
+                    )
+                    .await?,
+            )?;
+            if let Some(ptx) = proven {
+                if !ptx.raw_tx.is_empty() && !ptx.merkle_path.is_empty() {
+                    let mut mp_cursor = Cursor::new(&ptx.merkle_path);
+                    if let Ok(mp) =
+                        bsv::transaction::merkle_path::MerklePath::from_binary(&mut mp_cursor)
+                    {
+                        if let Ok(bump_idx) = ab.merge_bump(&mp) {
+                            if ab.merge_raw_tx(&ptx.raw_tx, Some(bump_idx)).is_ok() {
+                                hydrated_any = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: check user's transactions table (raw_tx + stored input_beef).
+            let txs = storage
+                .find_transactions(
+                    &FindTransactionsArgs {
+                        partial: TransactionPartial {
+                            user_id: Some(user_id),
+                            txid: Some(anc_txid.clone()),
+                            ..Default::default()
+                        },
+                        no_raw_tx: false,
+                        ..Default::default()
+                    },
+                    trx,
+                )
+                .await?;
+            if let Some(tx_row) = txs.into_iter().next() {
+                if let Some(ref ib) = tx_row.input_beef {
+                    if !ib.is_empty() {
+                        let _ = ab.merge_beef_from_binary(ib);
+                    }
+                }
+                if let Some(ref raw) = tx_row.raw_tx {
+                    if !raw.is_empty() && ab.merge_raw_tx(raw, None).is_ok() {
+                        hydrated_any = true;
+                    }
+                }
+            }
+        }
+
+        if !hydrated_any {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Merge a `transaction_id` into a `ProvenTxReq.notify` JSON payload (set-union on `transactionIds`).
+fn merge_notify_transaction_id(existing_notify: &str, transaction_id: i64) -> String {
+    let mut notify: serde_json::Value = serde_json::from_str::<serde_json::Value>(existing_notify)
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({ "transactionIds": [] }));
+    let obj = notify.as_object_mut().expect("notify is object");
+    let ids = obj
+        .entry("transactionIds")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut();
+    if let Some(arr) = ids {
+        let target = serde_json::json!(transaction_id);
+        if !arr.contains(&target) {
+            arr.push(target);
+        }
+    }
+    notify.to_string()
+}
+
+/// Append a note to a `ProvenTxReq.history` JSON object, normalizing legacy JSON arrays.
+fn append_history_note(existing_history: &str, note: serde_json::Value) -> String {
+    let mut history: serde_json::Value = match serde_json::from_str(existing_history) {
+        Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+        Ok(serde_json::Value::Array(arr)) => serde_json::json!({ "notes": arr }),
+        _ => serde_json::json!({ "notes": [] }),
+    };
+    if let Some(obj) = history.as_object_mut() {
+        let notes = obj.entry("notes").or_insert_with(|| serde_json::json!([]));
+        if !notes.is_array() {
+            *notes = serde_json::json!([]);
+        }
+        if let Some(arr) = notes.as_array_mut() {
+            arr.push(note);
+        }
+    }
+    history.to_string()
+}
+
 /// Internalize outputs from an external transaction.
 ///
-/// Parses AtomicBEEF, validates merkle proofs via chain tracker, creates
-/// Transaction and Output records, and handles both wallet-payment and
+/// Parses AtomicBEEF, hydrates any BRC-96 txid-only ancestors known to storage,
+/// validates merkle proofs via chain tracker, creates/merges Transaction, Output,
+/// ProvenTx, and ProvenTxReq records, and handles both wallet-payment and
 /// basket-insertion protocols.
 pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
     storage: &S,
     services: &dyn WalletServices,
     user_id: i64,
     args: &StorageInternalizeActionArgs,
-    _trx: Option<&TrxToken>,
+    trx: Option<&TrxToken>,
 ) -> WalletResult<StorageInternalizeActionResult> {
     // Parse AtomicBEEF
     let mut cursor = Cursor::new(&args.tx);
-    let ab = Beef::from_binary(&mut cursor).map_err(|e| WalletError::InvalidParameter {
+    let mut ab = Beef::from_binary(&mut cursor).map_err(|e| WalletError::InvalidParameter {
         parameter: "tx".to_string(),
         must_be: format!("valid AtomicBEEF: {e}"),
     })?;
 
+    // Hydrate any BRC-96 txid-only ancestors from local storage before verification (#68).
+    hydrate_ancestry_from_storage(storage, user_id, &mut ab, trx).await?;
+
     // Full structural + SPV verification of the whole AtomicBEEF before any
     // output is taken into custody — the parity counterpart of TS
-    // internalizeAction's `ab.verify(chainTracker, false)`. This rejects
-    // proofless or dangling BEEFs (an unproven transaction that does not chain
-    // to a proven ancestor present in the BEEF); the previous code only
-    // validated bumps that happened to be present and silently accepted a BEEF
-    // with no proofs at all. Fail closed.
+    // internalizeAction's `ab.verify(chainTracker, false)`. Fail closed.
     let chain_tracker = services.get_chain_tracker().await?;
     verify_atomic_beef(&ab, chain_tracker.as_ref()).await?;
 
@@ -113,7 +273,7 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
         },
         ..Default::default()
     };
-    let existing_tx = verify_one_or_none(storage.find_transactions(&find_tx_args, _trx).await?)?;
+    let existing_tx = verify_one_or_none(storage.find_transactions(&find_tx_args, trx).await?)?;
     let is_merge = existing_tx.is_some();
 
     if let Some(ref etx) = existing_tx {
@@ -131,9 +291,55 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
         }
     }
 
+    // Resolve any locally known block hashes by height without issuing network
+    // requests (matches TS internalizeAction offline verification invariant).
+    let mut block_hashes: HashMap<u32, String> = HashMap::new();
+    for bump in &ab.bumps {
+        let height = bump.block_height;
+        if let Entry::Vacant(entry) = block_hashes.entry(height) {
+            let local_hash = storage
+                .find_proven_txs(
+                    &FindProvenTxsArgs {
+                        partial: ProvenTxPartial {
+                            height: Some(height as i32),
+                            ..Default::default()
+                        },
+                        paged: Some(Paged {
+                            limit: 1,
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    trx,
+                )
+                .await
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .map(|r| r.block_hash)
+                        .find(|h| !h.is_empty())
+                })
+                .unwrap_or_default();
+            entry.insert(local_hash);
+        }
+    }
+
+    // Serialize the hydrated BEEF once for storage on Transaction / ProvenTxReq.
+    let hydrated_beef_bytes: Vec<u8> = {
+        let mut buf = Vec::new();
+        if ab.to_binary_atomic(&txid).map(|b| buf = b).is_err() {
+            let _ = ab.to_binary(&mut buf);
+        }
+        if buf.is_empty() {
+            args.tx.clone()
+        } else {
+            buf
+        }
+    };
+
     // Get or create the default basket
     let default_basket = storage
-        .find_or_insert_output_basket(user_id, "default", _trx)
+        .find_or_insert_output_basket(user_id, "default", trx)
         .await?;
 
     // Calculate net satoshis change
@@ -157,7 +363,7 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                         },
                         ..Default::default()
                     };
-                    let eo = verify_one_or_none(storage.find_outputs(&find_out, _trx).await?)?;
+                    let eo = verify_one_or_none(storage.find_outputs(&find_out, trx).await?)?;
                     if let Some(ref existing_output) = eo {
                         if existing_output.basket_id == Some(default_basket.basket_id) {
                             // Ignore existing change output
@@ -182,7 +388,7 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                         },
                         ..Default::default()
                     };
-                    let eo = verify_one_or_none(storage.find_outputs(&find_out, _trx).await?)?;
+                    let eo = verify_one_or_none(storage.find_outputs(&find_out, trx).await?)?;
                     if let Some(ref existing_output) = eo {
                         if existing_output.basket_id == Some(default_basket.basket_id) {
                             satoshis -= output_satoshis;
@@ -202,240 +408,269 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
         TransactionStatus::Unproven
     };
 
-    // Begin database transaction
-    let db_trx = storage.begin_transaction().await?;
+    // Reuse caller transaction if provided; otherwise open one and rollback on error.
+    let owned_trx = if trx.is_none() {
+        Some(storage.begin_transaction().await?)
+    } else {
+        None
+    };
+    let active_trx = trx.or(owned_trx.as_ref());
 
-    // Store ALL proven ancestor transactions from the BEEF into proven_txs table.
-    // This ensures get_valid_beef_for_txid can later reconstruct BEEF for any
-    // transaction that spends outputs from these ancestors.
-    let now_for_proven = Utc::now().naive_utc();
-    for btx in &ab.txs {
-        if let Some(bump_idx) = btx.bump_index {
-            if let Some(bump) = ab.bumps.get(bump_idx) {
-                // This tx has a merkle proof — store it as proven
-                if let Some(ref bsv_tx) = btx.tx {
-                    let ancestor_txid = &btx.txid;
-                    let merkle_root = bump.compute_root(Some(ancestor_txid)).unwrap_or_default();
+    let work_result: WalletResult<()> = async {
+        // Store ALL proven ancestor transactions from the BEEF into proven_txs table.
+        // This ensures get_valid_beef_for_txid can later reconstruct BEEF for any
+        // transaction that spends outputs from these ancestors.
+        let now_for_proven = Utc::now().naive_utc();
+        for btx in &ab.txs {
+            if let Some(bump_idx) = btx.bump_index {
+                if let Some(bump) = ab.bumps.get(bump_idx) {
+                    if let Some(ref bsv_tx) = btx.tx {
+                        let ancestor_txid = &btx.txid;
+                        let merkle_root =
+                            bump.compute_root(Some(ancestor_txid)).unwrap_or_default();
 
-                    let raw_tx_bytes = bsv_tx.to_bytes().unwrap_or_default();
-                    let mut bump_bytes = Vec::new();
-                    let _ = bump.to_binary(&mut bump_bytes);
+                        let raw_tx_bytes = bsv_tx.to_bytes().unwrap_or_default();
+                        let mut bump_bytes = Vec::new();
+                        let _ = bump.to_binary(&mut bump_bytes);
 
-                    // Check if ProvenTx already exists
-                    let find_proven = FindProvenTxsArgs {
-                        partial: ProvenTxPartial {
-                            txid: Some(ancestor_txid.clone()),
+                        // Check if ProvenTx already exists
+                        let find_proven = FindProvenTxsArgs {
+                            partial: ProvenTxPartial {
+                                txid: Some(ancestor_txid.clone()),
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    let existing = verify_one_or_none(
-                        storage.find_proven_txs(&find_proven, Some(&db_trx)).await?,
-                    )?;
-
-                    if existing.is_none() && !raw_tx_bytes.is_empty() && !bump_bytes.is_empty() {
-                        let new_proven = ProvenTx {
-                            created_at: now_for_proven,
-                            updated_at: now_for_proven,
-                            proven_tx_id: 0,
-                            txid: ancestor_txid.clone(),
-                            height: bump.block_height as i32,
-                            index: 0,
-                            merkle_path: bump_bytes,
-                            raw_tx: raw_tx_bytes,
-                            block_hash: String::new(),
-                            merkle_root,
                         };
-                        let _ = storage.insert_proven_tx(&new_proven, Some(&db_trx)).await;
+                        let existing = verify_one_or_none(
+                            storage.find_proven_txs(&find_proven, active_trx).await?,
+                        )?;
+
+                        if existing.is_none() && !raw_tx_bytes.is_empty() && !bump_bytes.is_empty()
+                        {
+                            let leaf_index = merkle_path_leaf_index(bump, ancestor_txid);
+                            let block_hash = block_hashes
+                                .get(&bump.block_height)
+                                .cloned()
+                                .unwrap_or_default();
+                            let new_proven = ProvenTx {
+                                created_at: now_for_proven,
+                                updated_at: now_for_proven,
+                                proven_tx_id: 0,
+                                txid: ancestor_txid.clone(),
+                                height: bump.block_height as i32,
+                                index: leaf_index,
+                                merkle_path: bump_bytes,
+                                raw_tx: raw_tx_bytes,
+                                block_hash,
+                                merkle_root,
+                            };
+                            storage.insert_proven_tx(&new_proven, active_trx).await?;
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Create or find ProvenTx for the MAIN transaction if it has proof
-    let mut proven_tx_id: Option<i64> = None;
-    if has_proof {
-        if let Some(bump_idx) = beef_tx.bump_index {
-            if let Some(bump) = ab.bumps.get(bump_idx) {
-                let merkle_root = bump.compute_root(Some(&txid)).map_err(|e| {
-                    WalletError::Internal(format!("Failed to compute merkle root: {e}"))
-                })?;
+        // Create or find ProvenTx for the MAIN transaction if it has proof
+        let mut proven_tx_id: Option<i64> = None;
+        if has_proof {
+            if let Some(bump_idx) = beef_tx.bump_index {
+                if let Some(bump) = ab.bumps.get(bump_idx) {
+                    let merkle_root = bump.compute_root(Some(&txid)).map_err(|e| {
+                        WalletError::Internal(format!("Failed to compute merkle root: {e}"))
+                    })?;
 
-                let now = Utc::now().naive_utc();
-                let raw_tx_bytes = tx.to_bytes().unwrap_or_default();
+                    let now = Utc::now().naive_utc();
+                    let raw_tx_bytes = tx.to_bytes().unwrap_or_default();
 
-                let mut bump_bytes = Vec::new();
-                bump.to_binary(&mut bump_bytes).map_err(|e| {
-                    WalletError::Internal(format!("Failed to serialize merkle path: {e}"))
-                })?;
+                    let mut bump_bytes = Vec::new();
+                    bump.to_binary(&mut bump_bytes).map_err(|e| {
+                        WalletError::Internal(format!("Failed to serialize merkle path: {e}"))
+                    })?;
 
-                // Check if ProvenTx already exists (may have been inserted above)
-                let find_proven = FindProvenTxsArgs {
-                    partial: ProvenTxPartial {
-                        txid: Some(txid.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let existing_proven = verify_one_or_none(
-                    storage.find_proven_txs(&find_proven, Some(&db_trx)).await?,
-                )?;
-
-                if let Some(ep) = existing_proven {
-                    proven_tx_id = Some(ep.proven_tx_id);
-                } else {
-                    let new_proven = ProvenTx {
-                        created_at: now,
-                        updated_at: now,
-                        proven_tx_id: 0,
-                        txid: txid.clone(),
-                        height: bump.block_height as i32,
-                        index: 0,
-                        merkle_path: bump_bytes,
-                        raw_tx: raw_tx_bytes,
-                        block_hash: String::new(),
-                        merkle_root,
-                    };
-                    let ptx_id = storage.insert_proven_tx(&new_proven, Some(&db_trx)).await?;
-                    proven_tx_id = Some(ptx_id);
-                }
-            }
-        }
-    }
-
-    // Create or update the Transaction record
-    let transaction_id = if let Some(ref etx) = existing_tx {
-        let tid = etx.transaction_id;
-        if satoshis != 0 {
-            let update = TransactionPartial {
-                status: Some(tx_status.clone()),
-                ..Default::default()
-            };
-            storage
-                .update_transaction(tid, &update, Some(&db_trx))
-                .await?;
-        }
-        tid
-    } else {
-        let now = Utc::now().naive_utc();
-        // Store raw_tx so get_valid_beef_for_txid can build BEEF later
-        // (needed by createAction's merge_input_beef for remote clients)
-        let raw_tx_bytes = tx.to_bytes().unwrap_or_default();
-        // Store the full BEEF as input_beef to preserve ancestor proofs
-        let beef_bytes = {
-            let mut buf = Vec::new();
-            ab.to_binary(&mut buf).ok();
-            if buf.is_empty() {
-                None
-            } else {
-                Some(buf)
-            }
-        };
-        let new_tx = Transaction {
-            created_at: now,
-            updated_at: now,
-            transaction_id: 0,
-            user_id,
-            proven_tx_id,
-            status: tx_status,
-            reference: format!("int_{}", &txid[..std::cmp::min(16, txid.len())]),
-            is_outgoing: false,
-            satoshis,
-            description: args.description.clone(),
-            version: Some(tx.version as i32),
-            lock_time: Some(tx.lock_time as i32),
-            txid: Some(txid.clone()),
-            input_beef: beef_bytes,
-            raw_tx: Some(raw_tx_bytes),
-        };
-        storage.insert_transaction(&new_tx, Some(&db_trx)).await?
-    };
-
-    // Add labels
-    for label in &args.labels {
-        let tx_label = storage
-            .find_or_insert_tx_label(user_id, label, Some(&db_trx))
-            .await?;
-        let label_map = crate::tables::TxLabelMap {
-            created_at: Utc::now().naive_utc(),
-            updated_at: Utc::now().naive_utc(),
-            transaction_id,
-            tx_label_id: tx_label.tx_label_id,
-            is_deleted: false,
-        };
-        let _ = storage.insert_tx_label_map(&label_map, Some(&db_trx)).await;
-    }
-
-    // Process each output specification
-    for out_spec in &args.outputs {
-        let oi = output_index_of(out_spec);
-        let txo = &tx.outputs[oi as usize];
-        let vout = oi as i32;
-        let output_satoshis = txo.satoshis.unwrap_or(0) as i64;
-        let locking_script = txo.locking_script.to_binary();
-
-        match out_spec {
-            InternalizeOutput::WalletPayment {
-                output_index: _,
-                payment,
-            } => {
-                let sender_key = Some(payment.sender_identity_key.to_der_hex());
-                // BRC-29/BRC-42 derivation params come in as raw bytes on
-                // the wire but MUST be stored as base64 text — the signer
-                // pipeline (and TS wallet-toolbox) expects base64 strings
-                // when reading back to derive the spending key.
-                //
-                // Previously this used `String::from_utf8_lossy` which
-                // corrupted the binary bytes into Unicode replacement
-                // characters; the stored garbage then caused the signer
-                // to derive a different key than the one used to lock the
-                // output, producing OP_EQUALVERIFY failures at broadcast
-                // (ARC error 461).
-                //
-                // Matches the intent of `c06b415` ("fix: base64
-                // derivation prefix, storage auto-init, monitor
-                // make_available") but for the receive side of the
-                // storage path — `c06b415` only fixed the random-
-                // generator side in `setup.rs`.
-                use base64::Engine as _;
-                let prefix = Some(
-                    base64::engine::general_purpose::STANDARD.encode(&payment.derivation_prefix),
-                );
-                let suffix = Some(
-                    base64::engine::general_purpose::STANDARD.encode(&payment.derivation_suffix),
-                );
-
-                if is_merge {
-                    let find_out = FindOutputsArgs {
-                        partial: OutputPartial {
-                            user_id: Some(user_id),
+                    // Check if ProvenTx already exists (may have been inserted above)
+                    let find_proven = FindProvenTxsArgs {
+                        partial: ProvenTxPartial {
                             txid: Some(txid.clone()),
-                            vout: Some(vout),
                             ..Default::default()
                         },
                         ..Default::default()
                     };
-                    let eo =
-                        verify_one_or_none(storage.find_outputs(&find_out, Some(&db_trx)).await?)?;
+                    let existing_proven = verify_one_or_none(
+                        storage.find_proven_txs(&find_proven, active_trx).await?,
+                    )?;
 
-                    if let Some(existing_output) = eo {
-                        if existing_output.basket_id == Some(default_basket.basket_id) {
-                            continue; // No-op for existing change output
-                        }
-                        // Convert to change output
-                        let update = OutputPartial {
-                            basket_id: Some(default_basket.basket_id),
-                            output_type: Some("P2PKH".to_string()),
-                            change: Some(true),
-                            provided_by: Some(StorageProvidedBy::Storage),
-                            purpose: Some("change".to_string()),
-                            sender_identity_key: sender_key.clone(),
+                    if let Some(ep) = existing_proven {
+                        proven_tx_id = Some(ep.proven_tx_id);
+                    } else {
+                        let leaf_index = merkle_path_leaf_index(bump, &txid);
+                        let block_hash = block_hashes
+                            .get(&bump.block_height)
+                            .cloned()
+                            .unwrap_or_default();
+                        let new_proven = ProvenTx {
+                            created_at: now,
+                            updated_at: now,
+                            proven_tx_id: 0,
+                            txid: txid.clone(),
+                            height: bump.block_height as i32,
+                            index: leaf_index,
+                            merkle_path: bump_bytes,
+                            raw_tx: raw_tx_bytes,
+                            block_hash,
+                            merkle_root,
+                        };
+                        let ptx_id = storage.insert_proven_tx(&new_proven, active_trx).await?;
+                        proven_tx_id = Some(ptx_id);
+                    }
+                }
+            }
+        }
+
+        // Create or update the Transaction record
+        let transaction_id = if let Some(ref etx) = existing_tx {
+            let tid = etx.transaction_id;
+            let merged_status = if etx.status == TransactionStatus::Completed || has_proof {
+                TransactionStatus::Completed
+            } else {
+                etx.status.clone()
+            };
+            let merged_proven_tx_id = proven_tx_id.or(etx.proven_tx_id);
+            let merged_satoshis = etx.satoshis + satoshis;
+            if satoshis != 0
+                || merged_status != etx.status
+                || merged_proven_tx_id != etx.proven_tx_id
+            {
+                let update = TransactionPartial {
+                    status: Some(merged_status),
+                    satoshis: Some(merged_satoshis),
+                    proven_tx_id: merged_proven_tx_id,
+                    ..Default::default()
+                };
+                storage.update_transaction(tid, &update, active_trx).await?;
+            }
+            tid
+        } else {
+            let now = Utc::now().naive_utc();
+            // Store raw_tx so get_valid_beef_for_txid can build BEEF later
+            // (needed by createAction's merge_input_beef for remote clients)
+            let raw_tx_bytes = tx.to_bytes().unwrap_or_default();
+            let beef_bytes = if hydrated_beef_bytes.is_empty() {
+                None
+            } else {
+                Some(hydrated_beef_bytes.clone())
+            };
+            let new_tx = Transaction {
+                created_at: now,
+                updated_at: now,
+                transaction_id: 0,
+                user_id,
+                proven_tx_id,
+                status: tx_status,
+                // Per-user random 12-byte base64 reference (TS parity: randomBytesBase64(12))
+                // so multiple tenants internalizing the same txid never collide on UNIQUE(reference).
+                reference: random_bytes_base64(12),
+                is_outgoing: false,
+                satoshis,
+                description: args.description.clone(),
+                version: Some(tx.version as i32),
+                lock_time: Some(tx.lock_time as i32),
+                txid: Some(txid.clone()),
+                input_beef: beef_bytes,
+                raw_tx: Some(raw_tx_bytes),
+            };
+            storage.insert_transaction(&new_tx, active_trx).await?
+        };
+
+        // Add deduplicated labels using Postgres-safe check-before-insert (no 25P02 poisoning).
+        let mut seen_labels = HashSet::new();
+        for label in &args.labels {
+            if !seen_labels.insert(label.as_str()) {
+                continue;
+            }
+            let tx_label = storage
+                .find_or_insert_tx_label(user_id, label, active_trx)
+                .await?;
+            storage
+                .find_or_insert_tx_label_map(transaction_id, tx_label.tx_label_id, active_trx)
+                .await?;
+        }
+
+        // Process each output specification
+        for out_spec in &args.outputs {
+            let oi = output_index_of(out_spec);
+            let txo = &tx.outputs[oi as usize];
+            let vout = oi as i32;
+            let output_satoshis = txo.satoshis.unwrap_or(0) as i64;
+            let locking_script = txo.locking_script.to_binary();
+
+            match out_spec {
+                InternalizeOutput::WalletPayment {
+                    output_index: _,
+                    payment,
+                } => {
+                    let sender_key = Some(payment.sender_identity_key.to_der_hex());
+                    // BRC-29/BRC-42 derivation params come in as raw bytes on the wire
+                    // and MUST be stored as base64 text.
+                    let prefix = Some(
+                        base64::engine::general_purpose::STANDARD
+                            .encode(&payment.derivation_prefix),
+                    );
+                    let suffix = Some(
+                        base64::engine::general_purpose::STANDARD
+                            .encode(&payment.derivation_suffix),
+                    );
+
+                    if is_merge {
+                        let find_out = FindOutputsArgs {
+                            partial: OutputPartial {
+                                user_id: Some(user_id),
+                                txid: Some(txid.clone()),
+                                vout: Some(vout),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         };
-                        storage
-                            .update_output(existing_output.output_id, &update, Some(&db_trx))
+                        let eo =
+                            verify_one_or_none(storage.find_outputs(&find_out, active_trx).await?)?;
+
+                        if let Some(existing_output) = eo {
+                            if existing_output.basket_id == Some(default_basket.basket_id) {
+                                continue; // No-op for existing change output
+                            }
+                            // Convert to change/wallet-payment output, preserving BRC-29 derivation params.
+                            let update = OutputPartial {
+                                basket_id: Some(default_basket.basket_id),
+                                output_type: Some("P2PKH".to_string()),
+                                change: Some(true),
+                                spendable: Some(true),
+                                provided_by: Some(StorageProvidedBy::Storage),
+                                purpose: Some("change".to_string()),
+                                sender_identity_key: sender_key.clone(),
+                                derivation_prefix: prefix.clone(),
+                                derivation_suffix: suffix.clone(),
+                                ..Default::default()
+                            };
+                            storage
+                                .update_output(existing_output.output_id, &update, active_trx)
+                                .await?;
+                        } else {
+                            store_new_wallet_payment(
+                                storage,
+                                transaction_id,
+                                user_id,
+                                &txid,
+                                vout,
+                                output_satoshis,
+                                &locking_script,
+                                default_basket.basket_id,
+                                sender_key.as_deref(),
+                                prefix.as_deref(),
+                                suffix.as_deref(),
+                                active_trx,
+                            )
                             .await?;
+                        }
                     } else {
                         store_new_wallet_payment(
                             storage,
@@ -449,66 +684,67 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                             sender_key.as_deref(),
                             prefix.as_deref(),
                             suffix.as_deref(),
-                            Some(&db_trx),
+                            active_trx,
                         )
                         .await?;
                     }
-                } else {
-                    store_new_wallet_payment(
-                        storage,
-                        transaction_id,
-                        user_id,
-                        &txid,
-                        vout,
-                        output_satoshis,
-                        &locking_script,
-                        default_basket.basket_id,
-                        sender_key.as_deref(),
-                        prefix.as_deref(),
-                        suffix.as_deref(),
-                        Some(&db_trx),
-                    )
-                    .await?;
                 }
-            }
-            InternalizeOutput::BasketInsertion {
-                output_index: _,
-                insertion,
-            } => {
-                let basket_name = if insertion.basket.is_empty() {
-                    "default"
-                } else {
-                    &insertion.basket
-                };
-                let basket = storage
-                    .find_or_insert_output_basket(user_id, basket_name, Some(&db_trx))
-                    .await?;
-
-                if is_merge {
-                    let find_out = FindOutputsArgs {
-                        partial: OutputPartial {
-                            user_id: Some(user_id),
-                            txid: Some(txid.clone()),
-                            vout: Some(vout),
-                            ..Default::default()
-                        },
-                        ..Default::default()
+                InternalizeOutput::BasketInsertion {
+                    output_index: _,
+                    insertion,
+                } => {
+                    let basket_name = if insertion.basket.is_empty() {
+                        "default"
+                    } else {
+                        &insertion.basket
                     };
-                    let eo =
-                        verify_one_or_none(storage.find_outputs(&find_out, Some(&db_trx)).await?)?;
+                    let basket = storage
+                        .find_or_insert_output_basket(user_id, basket_name, active_trx)
+                        .await?;
 
-                    if let Some(existing_output) = eo {
-                        let update = OutputPartial {
-                            basket_id: Some(basket.basket_id),
-                            output_type: Some("custom".to_string()),
-                            change: Some(false),
-                            provided_by: Some(StorageProvidedBy::You),
-                            purpose: Some(String::new()),
+                    let output_id = if is_merge {
+                        let find_out = FindOutputsArgs {
+                            partial: OutputPartial {
+                                user_id: Some(user_id),
+                                txid: Some(txid.clone()),
+                                vout: Some(vout),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         };
-                        storage
-                            .update_output(existing_output.output_id, &update, Some(&db_trx))
-                            .await?;
+                        let eo =
+                            verify_one_or_none(storage.find_outputs(&find_out, active_trx).await?)?;
+
+                        if let Some(existing_output) = eo {
+                            let update = OutputPartial {
+                                basket_id: Some(basket.basket_id),
+                                output_type: Some("custom".to_string()),
+                                change: Some(false),
+                                spendable: Some(true),
+                                provided_by: Some(StorageProvidedBy::You),
+                                purpose: Some(String::new()),
+                                custom_instructions: insertion.custom_instructions.clone(),
+                                ..Default::default()
+                            };
+                            storage
+                                .update_output(existing_output.output_id, &update, active_trx)
+                                .await?;
+                            existing_output.output_id
+                        } else {
+                            store_new_basket_insertion(
+                                storage,
+                                transaction_id,
+                                user_id,
+                                &txid,
+                                vout,
+                                output_satoshis,
+                                &locking_script,
+                                basket.basket_id,
+                                insertion.custom_instructions.as_deref(),
+                                active_trx,
+                            )
+                            .await?
+                        }
                     } else {
                         store_new_basket_insertion(
                             storage,
@@ -520,90 +756,108 @@ pub async fn storage_internalize_action<S: StorageReaderWriter + ?Sized>(
                             &locking_script,
                             basket.basket_id,
                             insertion.custom_instructions.as_deref(),
-                            Some(&db_trx),
+                            active_trx,
                         )
-                        .await?;
-                    }
-                } else {
-                    store_new_basket_insertion(
-                        storage,
-                        transaction_id,
-                        user_id,
-                        &txid,
-                        vout,
-                        output_satoshis,
-                        &locking_script,
-                        basket.basket_id,
-                        insertion.custom_instructions.as_deref(),
-                        Some(&db_trx),
-                    )
-                    .await?;
-                }
-
-                // Add tags for basket insertions
-                for tag in &insertion.tags {
-                    let output_tag = storage
-                        .find_or_insert_output_tag(user_id, tag, Some(&db_trx))
-                        .await?;
-                    let find_out = FindOutputsArgs {
-                        partial: OutputPartial {
-                            user_id: Some(user_id),
-                            transaction_id: Some(transaction_id),
-                            vout: Some(vout),
-                            ..Default::default()
-                        },
-                        ..Default::default()
+                        .await?
                     };
-                    if let Some(out) =
-                        verify_one_or_none(storage.find_outputs(&find_out, Some(&db_trx)).await?)?
-                    {
-                        let tag_map = crate::tables::OutputTagMap {
-                            created_at: Utc::now().naive_utc(),
-                            updated_at: Utc::now().naive_utc(),
-                            output_id: out.output_id,
-                            output_tag_id: output_tag.output_tag_id,
-                            is_deleted: false,
-                        };
-                        let _ = storage.insert_output_tag_map(&tag_map, Some(&db_trx)).await;
+
+                    // Add deduplicated tags using Postgres-safe check-before-insert.
+                    let mut seen_tags = HashSet::new();
+                    for tag in &insertion.tags {
+                        if !seen_tags.insert(tag.as_str()) {
+                            continue;
+                        }
+                        let output_tag = storage
+                            .find_or_insert_output_tag(user_id, tag, active_trx)
+                            .await?;
+                        storage
+                            .find_or_insert_output_tag_map(
+                                output_id,
+                                output_tag.output_tag_id,
+                                active_trx,
+                            )
+                            .await?;
                     }
                 }
             }
         }
-    }
 
-    // Create ProvenTxReq if no proof exists (for monitor to collect proof later)
-    if !has_proof && !is_merge {
-        let now = Utc::now().naive_utc();
-        let raw_tx_bytes = tx.to_bytes().unwrap_or_default();
-        let notify = serde_json::json!({
-            "transactionIds": [transaction_id]
-        });
-        let new_req = crate::tables::ProvenTxReq {
-            created_at: now,
-            updated_at: now,
-            proven_tx_req_id: 0,
-            proven_tx_id: None,
-            status: crate::status::ProvenTxReqStatus::Unmined,
-            attempts: 0,
-            notified: false,
-            txid: txid.clone(),
-            batch: None,
-            history: serde_json::json!([{
+        // Create or merge ProvenTxReq when no proof exists (for monitor to collect proof later).
+        // Checking by txid handles both single-user merges and multi-tenant shared txids
+        // without hitting UNIQUE(txid) constraint failures.
+        if !has_proof {
+            let existing_req = verify_one_or_none(
+                storage
+                    .find_proven_tx_reqs(
+                        &FindProvenTxReqsArgs {
+                            partial: ProvenTxReqPartial {
+                                txid: Some(txid.clone()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        active_trx,
+                    )
+                    .await?,
+            )?;
+            let note = serde_json::json!({
                 "what": "internalizeAction",
-                "userId": user_id
-            }])
-            .to_string(),
-            notify: serde_json::to_string(&notify).unwrap_or_default(),
-            raw_tx: raw_tx_bytes,
-            input_beef: Some(args.tx.clone()),
-        };
-        let _ = storage
-            .insert_proven_tx_req(&new_req, Some(&db_trx))
-            .await?;
+                "userId": user_id,
+                "when": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            });
+            if let Some(req) = existing_req {
+                let merged_notify = merge_notify_transaction_id(&req.notify, transaction_id);
+                let merged_history = append_history_note(&req.history, note);
+                storage
+                    .update_proven_tx_req(
+                        req.proven_tx_req_id,
+                        &ProvenTxReqPartial {
+                            notify: Some(merged_notify),
+                            history: Some(merged_history),
+                            ..Default::default()
+                        },
+                        active_trx,
+                    )
+                    .await?;
+            } else {
+                let now = Utc::now().naive_utc();
+                let raw_tx_bytes = tx.to_bytes().unwrap_or_default();
+                let notify = serde_json::json!({
+                    "transactionIds": [transaction_id]
+                });
+                let new_req = crate::tables::ProvenTxReq {
+                    created_at: now,
+                    updated_at: now,
+                    proven_tx_req_id: 0,
+                    proven_tx_id: None,
+                    status: crate::status::ProvenTxReqStatus::Unmined,
+                    attempts: 0,
+                    notified: false,
+                    txid: txid.clone(),
+                    batch: None,
+                    history: serde_json::json!({ "notes": [note] }).to_string(),
+                    notify: serde_json::to_string(&notify).unwrap_or_default(),
+                    raw_tx: raw_tx_bytes,
+                    input_beef: Some(hydrated_beef_bytes.clone()),
+                };
+                storage.insert_proven_tx_req(&new_req, active_trx).await?;
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = work_result {
+        if let Some(t) = owned_trx {
+            let _ = storage.rollback_transaction(t).await;
+        }
+        return Err(err);
     }
 
-    // Commit database transaction
-    storage.commit_transaction(db_trx).await?;
+    if let Some(t) = owned_trx {
+        storage.commit_transaction(t).await?;
+    }
 
     Ok(StorageInternalizeActionResult {
         accepted: true,

@@ -52,8 +52,8 @@ impl Dialect {
     /// Return the appropriate SQL expression for "current timestamp" in this dialect.
     pub fn now_expr(self) -> &'static str {
         match self {
-            Dialect::Sqlite => "datetime('now')",
-            Dialect::Mysql => "NOW()",
+            Dialect::Sqlite => "strftime('%Y-%m-%d %H:%M:%f', 'now')",
+            Dialect::Mysql => "NOW(3)",
             Dialect::Postgres => "NOW()",
         }
     }
@@ -80,28 +80,38 @@ pub fn placeholder(dialect: Dialect, index: usize) -> String {
 
 /// Generate an upsert clause appropriate for the dialect.
 ///
-/// - SQLite/PostgreSQL: `INSERT ... ON CONFLICT (conflict_cols) DO UPDATE SET col1 = excluded.col1, ...`
-/// - MySQL: `INSERT ... ON DUPLICATE KEY UPDATE col1 = VALUES(col1), ...`
+/// - SQLite/PostgreSQL: `INSERT ... ON CONFLICT ("col") DO UPDATE SET "col1" = excluded."col1", ...`
+/// - MySQL: `INSERT ... ON DUPLICATE KEY UPDATE `col1` = VALUES(`col1`), ...`
 ///
+/// Identifiers are quoted per dialect so camelCase columns work on PostgreSQL.
 /// Returns the suffix to append after the VALUES clause.
 pub fn upsert_suffix(dialect: Dialect, conflict_cols: &[&str], update_cols: &[&str]) -> String {
     match dialect {
         Dialect::Sqlite | Dialect::Postgres => {
-            let conflict = conflict_cols.join(", ");
+            let conflict: Vec<String> = conflict_cols
+                .iter()
+                .map(|c| dialect.quote_column(c))
+                .collect();
             let updates: Vec<String> = update_cols
                 .iter()
-                .map(|c| format!("{c} = excluded.{c}"))
+                .map(|c| {
+                    let qc = dialect.quote_column(c);
+                    format!("{qc} = excluded.{qc}")
+                })
                 .collect();
             format!(
                 " ON CONFLICT ({}) DO UPDATE SET {}",
-                conflict,
+                conflict.join(", "),
                 updates.join(", ")
             )
         }
         Dialect::Mysql => {
             let updates: Vec<String> = update_cols
                 .iter()
-                .map(|c| format!("{c} = VALUES({c})"))
+                .map(|c| {
+                    let qc = dialect.quote_column(c);
+                    format!("{qc} = VALUES({qc})")
+                })
                 .collect();
             format!(" ON DUPLICATE KEY UPDATE {}", updates.join(", "))
         }
@@ -239,6 +249,48 @@ impl WhereBuilder {
         ));
     }
 
+    /// Add a join-table membership filter (for output tags or transaction labels).
+    ///
+    /// - When `count == 0`, emits `1 = 0` and consumes 0 placeholders.
+    /// - When `match_all == false` (ANY): binds `[false, id_1, ..., id_count]`.
+    /// - When `match_all == true` (ALL): binds `[false, id_1, ..., id_count, count_as_i64]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_map_filter(
+        &mut self,
+        map_table: &str,
+        fk_col: &str,
+        entity_col: &str,
+        outer_table: &str,
+        outer_col: &str,
+        count: usize,
+        match_all: bool,
+    ) {
+        if count == 0 {
+            self.clauses.push("1 = 0".to_string());
+            return;
+        }
+        let qm = self.dialect.quote_column(map_table);
+        let qfk = self.dialect.quote_column(fk_col);
+        let qe = self.dialect.quote_column(entity_col);
+        let qot = self.dialect.quote_column(outer_table);
+        let qoc = self.dialect.quote_column(outer_col);
+        let qdel = self.dialect.quote_column("isDeleted");
+        let del_ph = self.next_placeholder();
+        let placeholders: Vec<String> = (0..count).map(|_| self.next_placeholder()).collect();
+        if match_all {
+            let cnt_ph = self.next_placeholder();
+            self.clauses.push(format!(
+                "(SELECT COUNT(DISTINCT {qm}.{qfk}) FROM {qm} WHERE {qm}.{qe} = {qot}.{qoc} AND {qm}.{qdel} = {del_ph} AND {qm}.{qfk} IN ({})) = {cnt_ph}",
+                placeholders.join(", ")
+            ));
+        } else {
+            self.clauses.push(format!(
+                "EXISTS (SELECT 1 FROM {qm} WHERE {qm}.{qe} = {qot}.{qoc} AND {qm}.{qdel} = {del_ph} AND {qm}.{qfk} IN ({}))",
+                placeholders.join(", ")
+            ));
+        }
+    }
+
     /// Return the current parameter count (useful for building subsequent
     /// parameterized SQL that continues after the WHERE clause).
     pub fn param_count(&self) -> usize {
@@ -255,7 +307,7 @@ impl WhereBuilder {
         }
     }
 
-    /// Build " ORDER BY <cols> LIMIT n OFFSET m" for a paged query.
+    /// Build `" ORDER BY <cols> LIMIT n OFFSET m"` for a paged query.
     ///
     /// Offset pagination is only stable over a total order: SQL leaves the
     /// enumeration order of an unordered SELECT plan-dependent, so paging
@@ -412,7 +464,16 @@ mod tests {
         let result = upsert_suffix(Dialect::Sqlite, &["userId"], &["name", "updated_at"]);
         assert_eq!(
             result,
-            " ON CONFLICT (userId) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at"
+            " ON CONFLICT (`userId`) DO UPDATE SET `name` = excluded.`name`, `updated_at` = excluded.`updated_at`"
+        );
+    }
+
+    #[test]
+    fn upsert_postgres() {
+        let result = upsert_suffix(Dialect::Postgres, &["userId"], &["name", "updated_at"]);
+        assert_eq!(
+            result,
+            " ON CONFLICT (\"userId\") DO UPDATE SET \"name\" = excluded.\"name\", \"updated_at\" = excluded.\"updated_at\""
         );
     }
 
@@ -421,7 +482,7 @@ mod tests {
         let result = upsert_suffix(Dialect::Mysql, &["userId"], &["name", "updated_at"]);
         assert_eq!(
             result,
-            " ON DUPLICATE KEY UPDATE name = VALUES(name), updated_at = VALUES(updated_at)"
+            " ON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `updated_at` = VALUES(`updated_at`)"
         );
     }
 

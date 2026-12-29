@@ -175,6 +175,7 @@ impl WalletError {
 
         match self {
             Self::InvalidParameter { parameter, .. } => {
+                obj.code = Some(6);
                 obj.parameter = Some(parameter.clone());
             }
             Self::MissingParameter(p) => {
@@ -185,6 +186,7 @@ impl WalletError {
                 more_satoshis_needed,
                 ..
             } => {
+                obj.code = Some(7);
                 obj.total_satoshis_needed = Some(*total_satoshis_needed);
                 obj.more_satoshis_needed = Some(*more_satoshis_needed);
             }
@@ -226,38 +228,78 @@ impl WalletError {
     }
 }
 
+/// Strip a leading `"WERR_CODE: "` prefix if present so repeated wire
+/// round-trips do not accumulate duplicate prefixes.
+fn strip_werr_prefix<'a>(message: &'a str, code: &str) -> &'a str {
+    let prefix = format!("{code}: ");
+    message.strip_prefix(&prefix).unwrap_or(message)
+}
+
 /// Convert a `WalletErrorObject` received over the wire into the appropriate `WalletError` variant.
 ///
-/// Maps WERR error code strings (e.g. "WERR_INVALID_PARAMETER") from a JSON-RPC error
-/// response body onto the local `WalletError` enum. Used by `StorageClient::rpc_call`
-/// after deserializing a remote error payload.
+/// Maps WERR error code strings (e.g. "WERR_INVALID_PARAMETER") or HTTPWalletJSON
+/// numeric codes (5, 6, 7, 8) from a JSON-RPC error response body onto the local
+/// `WalletError` enum. Used by `StorageClient::rpc_call` after deserializing a
+/// remote error payload.
 pub fn wallet_error_from_object(obj: WalletErrorObject) -> WalletError {
-    match obj.name.as_str() {
-        "WERR_INVALID_PARAMETER" => WalletError::InvalidParameter {
-            parameter: obj.parameter.unwrap_or_default(),
-            must_be: obj.message,
-        },
-        "WERR_NOT_IMPLEMENTED" => WalletError::NotImplemented(obj.message),
-        "WERR_BAD_REQUEST" => WalletError::BadRequest(obj.message),
-        "WERR_UNAUTHORIZED" => WalletError::Unauthorized(obj.message),
-        "WERR_NOT_ACTIVE" => WalletError::NotActive(obj.message),
-        "WERR_INVALID_OPERATION" => WalletError::InvalidOperation(obj.message),
+    let effective_name = if obj.name.is_empty() || obj.name == "WalletError" {
+        match obj.code {
+            Some(5) => "WERR_REVIEW_ACTIONS",
+            Some(6) => "WERR_INVALID_PARAMETER",
+            Some(7) => "WERR_INSUFFICIENT_FUNDS",
+            Some(8) => "WERR_INVALID_MERKLE_ROOT",
+            _ => obj.name.as_str(),
+        }
+    } else {
+        obj.name.as_str()
+    };
+
+    match effective_name {
+        "WERR_INVALID_PARAMETER" => {
+            let parameter = obj.parameter.unwrap_or_default();
+            let stripped = strip_werr_prefix(&obj.message, "WERR_INVALID_PARAMETER");
+            let expected_prefix = format!("The {parameter} parameter must be ");
+            let must_be = stripped
+                .strip_prefix(&expected_prefix)
+                .unwrap_or(stripped)
+                .to_string();
+            WalletError::InvalidParameter { parameter, must_be }
+        }
+        "WERR_NOT_IMPLEMENTED" => WalletError::NotImplemented(
+            strip_werr_prefix(&obj.message, "WERR_NOT_IMPLEMENTED").to_string(),
+        ),
+        "WERR_BAD_REQUEST" => {
+            WalletError::BadRequest(strip_werr_prefix(&obj.message, "WERR_BAD_REQUEST").to_string())
+        }
+        "WERR_UNAUTHORIZED" => WalletError::Unauthorized(
+            strip_werr_prefix(&obj.message, "WERR_UNAUTHORIZED").to_string(),
+        ),
+        "WERR_NOT_ACTIVE" => {
+            WalletError::NotActive(strip_werr_prefix(&obj.message, "WERR_NOT_ACTIVE").to_string())
+        }
+        "WERR_INVALID_OPERATION" => WalletError::InvalidOperation(
+            strip_werr_prefix(&obj.message, "WERR_INVALID_OPERATION").to_string(),
+        ),
         "WERR_MISSING_PARAMETER" => {
-            WalletError::MissingParameter(obj.parameter.unwrap_or_else(|| obj.message.clone()))
+            WalletError::MissingParameter(obj.parameter.unwrap_or_else(|| {
+                strip_werr_prefix(&obj.message, "WERR_MISSING_PARAMETER").to_string()
+            }))
         }
         "WERR_INSUFFICIENT_FUNDS" => WalletError::InsufficientFunds {
-            message: obj.message,
+            message: strip_werr_prefix(&obj.message, "WERR_INSUFFICIENT_FUNDS").to_string(),
             total_satoshis_needed: obj.total_satoshis_needed.unwrap_or(0),
             more_satoshis_needed: obj.more_satoshis_needed.unwrap_or(0),
         },
         "WERR_BROADCAST_UNAVAILABLE" => WalletError::BroadcastUnavailable,
-        "WERR_NETWORK_CHAIN" => WalletError::NetworkChain(obj.message),
+        "WERR_NETWORK_CHAIN" => WalletError::NetworkChain(
+            strip_werr_prefix(&obj.message, "WERR_NETWORK_CHAIN").to_string(),
+        ),
         "WERR_INVALID_PUBLIC_KEY" => WalletError::InvalidPublicKey {
-            message: obj.message,
+            message: strip_werr_prefix(&obj.message, "WERR_INVALID_PUBLIC_KEY").to_string(),
             key: obj.key.or(obj.parameter).unwrap_or_default(),
         },
         "WERR_REVIEW_ACTIONS" => WalletError::ReviewActions {
-            message: obj.message,
+            message: strip_werr_prefix(&obj.message, "WERR_REVIEW_ACTIONS").to_string(),
             review_action_results: obj.review_action_results.unwrap_or_default(),
             send_with_results: obj.send_with_results.unwrap_or_default(),
             txid: obj.txid,
@@ -265,13 +307,13 @@ pub fn wallet_error_from_object(obj: WalletErrorObject) -> WalletError {
             no_send_change: obj.no_send_change.unwrap_or_default(),
         },
         "WERR_INVALID_MERKLE_ROOT" => WalletError::InvalidMerkleRoot {
-            message: obj.message,
+            message: strip_werr_prefix(&obj.message, "WERR_INVALID_MERKLE_ROOT").to_string(),
             block_hash: obj.block_hash.unwrap_or_default(),
             block_height: obj.block_height.unwrap_or(0),
             merkle_root: obj.merkle_root.unwrap_or_default(),
             txid: obj.txid,
         },
-        _ => WalletError::Internal(obj.message),
+        _ => WalletError::Internal(strip_werr_prefix(&obj.message, "WERR_INTERNAL").to_string()),
     }
 }
 

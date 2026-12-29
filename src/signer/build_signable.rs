@@ -240,6 +240,14 @@ fn make_change_lock(
     Ok(LockingScript::from_binary(&script_bytes))
 }
 
+/// Maximum possible satoshis on BSV (20,999,999.99999999 BSV).
+///
+/// Matches TS `maxPossibleSatoshis` (`2099999999999999`). When a caller passes
+/// `satoshis == MAX_POSSIBLE_SATOSHIS` on a `createAction` output, storage
+/// computes the sweep amount (available inputs minus fee) and returns that
+/// concrete satoshi value in `dcr.outputs`.
+pub const MAX_POSSIBLE_SATOSHIS: u64 = 2_099_999_999_999_999;
+
 /// Default ceiling for a storage-provided commission (service-charge) output, in
 /// satoshis. The commission is the one output whose locking script is taken
 /// verbatim from storage and cannot be re-derived or verified client-side, so a
@@ -271,6 +279,11 @@ fn bytes_to_hex_lower(bytes: &[u8]) -> String {
 /// response, an untrusted storage provider must not be allowed to alter the
 /// recipient script (or amount) of a caller-specified output. Any mismatch is a
 /// hard error. (GHSA-36f9-7rg5-cpf8)
+///
+/// Exception: when `requested.satoshis == MAX_POSSIBLE_SATOSHIS` (a send-all
+/// sweep), storage resolves the concrete output amount after fees, so exact
+/// equality against the sentinel is skipped while still verifying the script
+/// matches verbatim and the amount does not exceed `MAX_POSSIBLE_SATOSHIS`.
 ///
 /// Ported from `verifyRequestedOutputsUnchanged`
 /// (wallet-toolbox/src/signer/methods/buildSignableTransaction.ts).
@@ -319,7 +332,18 @@ pub(crate) fn verify_requested_outputs_unchanged(
             });
         }
 
-        if provided.satoshis != requested.satoshis {
+        let is_send_all = requested.satoshis == MAX_POSSIBLE_SATOSHIS;
+        if is_send_all {
+            if provided.satoshis > MAX_POSSIBLE_SATOSHIS {
+                return Err(WalletError::InvalidParameter {
+                    parameter: "output.satoshis".to_string(),
+                    must_be: format!(
+                        "at most MAX_POSSIBLE_SATOSHIS for send-all output index {i}, got {}.",
+                        provided.satoshis
+                    ),
+                });
+            }
+        } else if provided.satoshis != requested.satoshis {
             return Err(WalletError::InvalidParameter {
                 parameter: "output.satoshis".to_string(),
                 must_be: format!(

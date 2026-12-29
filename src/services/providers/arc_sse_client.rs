@@ -128,8 +128,18 @@ impl ArcSseClient {
     pub async fn connect(&mut self) {
         let url = self.stream_url();
         let mut backoff_secs: u64 = 1;
-        #[allow(unused_assignments)]
         let max_backoff_secs: u64 = 30;
+
+        let http_client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[ArcSSE] Failed to build HTTP client: {e}");
+                return;
+            }
+        };
 
         loop {
             if self.cancel_token.is_cancelled() {
@@ -137,14 +147,18 @@ impl ArcSseClient {
                 break;
             }
 
-            let mut request = reqwest::Client::new().get(&url);
+            let mut request = http_client.get(&url);
 
             if let Some(ref api_key) = self.arc_api_key {
-                request = request.header("Authorization", format!("Bearer {api_key}"));
+                if !api_key.is_empty() {
+                    request = request.header("Authorization", format!("Bearer {api_key}"));
+                }
             }
 
             if let Some(ref last_id) = self.last_event_id {
-                request = request.header("Last-Event-ID", last_id.as_str());
+                if !last_id.is_empty() {
+                    request = request.header("Last-Event-ID", last_id.as_str());
+                }
             }
 
             tracing::info!(
@@ -153,7 +167,21 @@ impl ArcSseClient {
                 self.last_event_id
             );
 
-            let mut es = EventSource::new(request).expect("Failed to create EventSource");
+            let mut es = match EventSource::new(request) {
+                Ok(es) => es,
+                Err(e) => {
+                    tracing::warn!(
+                        "[ArcSSE] Failed to create EventSource: {}",
+                        self.redact_error(&e.to_string())
+                    );
+                    tokio::select! {
+                        _ = self.cancel_token.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                    backoff_secs = (backoff_secs * 2).min(max_backoff_secs);
+                    continue;
+                }
+            };
 
             // Note: backoff is reset on `Event::Open` below (successful connection),
             // not on every reconnect attempt, to preserve exponential backoff.
@@ -174,34 +202,48 @@ impl ArcSseClient {
                                 backoff_secs = 1;
                             }
                             Some(Ok(Event::Message(msg))) => {
-                                if msg.event == "status" {
+                                if msg.event == "status" || msg.event == "message" || msg.event.is_empty() {
                                     match serde_json::from_str::<ArcSseEvent>(&msg.data) {
-                                        Ok(sse_event) => {
+                                        Ok(mut sse_event) => {
                                             tracing::debug!(
                                                 "[ArcSSE] Event: txid={} status={}",
                                                 sse_event.txid,
                                                 sse_event.tx_status
                                             );
 
-                                            // Update last_event_id
-                                            if !msg.id.is_empty() {
-                                                self.last_event_id = Some(msg.id.clone());
-                                                if let Some(ref cb) = self.on_last_event_id_changed {
-                                                    cb(&msg.id);
-                                                }
+                                            let event_id = (!msg.id.is_empty()).then(|| msg.id.clone());
+                                            if sse_event.event_id.is_none() {
+                                                sse_event.event_id = event_id.clone();
                                             }
 
-                                            // Send event through channel (non-blocking)
-                                            if self.event_tx.try_send(sse_event).is_err() {
-                                                tracing::warn!(
-                                                    "[ArcSSE] Event channel full, dropping event"
-                                                );
+                                            // Deliver event with backpressure BEFORE advancing last_event_id
+                                            // so a busy consumer never silently loses events.
+                                            let delivered = tokio::select! {
+                                                _ = self.cancel_token.cancelled() => {
+                                                    es.close();
+                                                    return;
+                                                }
+                                                res = self.event_tx.send(sse_event) => res.is_ok(),
+                                            };
+
+                                            if !delivered {
+                                                tracing::info!("[ArcSSE] Event receiver closed, stopping stream");
+                                                es.close();
+                                                return;
+                                            }
+
+                                            if let Some(id) = event_id {
+                                                self.last_event_id = Some(id.clone());
+                                                if let Some(ref cb) = self.on_last_event_id_changed {
+                                                    cb(&id);
+                                                }
                                             }
                                         }
                                         Err(_e) => {
+                                            let preview: String = msg.data.chars().take(200).collect();
                                             tracing::warn!(
                                                 "[ArcSSE] Malformed event data: {}",
-                                                &msg.data[..msg.data.len().min(200)]
+                                                preview
                                             );
                                         }
                                     }

@@ -3,14 +3,19 @@
 //! Translated from wallet-toolbox/src/monitor/tasks/TaskSendWaiting.ts (133 lines).
 //!
 //! Finds ProvenTxReqs with status "unsent" (and optionally "sending") that
-//! have aged past `aged_msecs`, then calls attempt_to_post_reqs_to_network.
+//! have aged past `aged_msecs`, sorts unconfirmed parents before children,
+//! and calls attempt_to_post_reqs_to_network.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use crate::error::WalletError;
-use crate::monitor::helpers::attempt_to_post_reqs_to_network;
+use crate::monitor::helpers::{
+    attempt_to_post_reqs_to_network, now_msecs, sort_reqs_topologically, PostReqStatus,
+};
 use crate::monitor::{AsyncCallback, ONE_MINUTE, ONE_SECOND};
 use crate::services::traits::WalletServices;
 use crate::status::ProvenTxReqStatus;
@@ -20,10 +25,14 @@ use crate::types::Chain;
 
 use super::super::task_trait::WalletMonitorTask;
 
+/// Default per-run time budget for delayed broadcast under backlog (60 seconds).
+const DEFAULT_RUN_BUDGET_MSECS: u64 = 60_000;
+
 /// Background task that broadcasts pending transactions to the network.
 ///
 /// Periodically queries for ProvenTxReqs with status "unsent" (and optionally
-/// "sending" for retry), filters by age, and posts them via services.post_beef().
+/// "sending" for retry), filters by age, topologically orders parents before
+/// children, and posts them via services.post_beef().
 pub struct TaskSendWaiting {
     /// Storage manager for persistence operations.
     storage: Arc<WalletStorageManager>,
@@ -37,7 +46,7 @@ pub struct TaskSendWaiting {
     sending_msecs: u64,
     /// Last time this task ran (epoch ms).
     last_run_msecs: u64,
-    /// Last time "sending" reqs were included (epoch ms).
+    /// Last time "sending" reqs were actually processed in `run_task` (epoch ms).
     last_sending_run_msecs: Option<u64>,
     /// Whether to include "sending" status in next run.
     include_sending: bool,
@@ -45,6 +54,10 @@ pub struct TaskSendWaiting {
     on_tx_broadcasted: Option<AsyncCallback<String>>,
     /// Chain (main/test) -- reserved for chain-specific broadcast logic.
     _chain: Chain,
+    /// Page size for paginated queries (default 100).
+    page_limit: i64,
+    /// Per-run wall-clock budget in milliseconds.
+    run_budget_msecs: u64,
 }
 
 impl TaskSendWaiting {
@@ -66,6 +79,8 @@ impl TaskSendWaiting {
             include_sending: true,
             on_tx_broadcasted,
             _chain: chain,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
     }
 
@@ -90,7 +105,20 @@ impl TaskSendWaiting {
             include_sending: true,
             on_tx_broadcasted,
             _chain: chain,
+            page_limit: 100,
+            run_budget_msecs: DEFAULT_RUN_BUDGET_MSECS,
         }
+    }
+
+    /// Override page size (useful for tests exercising multi-page pagination).
+    pub fn with_page_limit(mut self, page_limit: i64) -> Self {
+        self.page_limit = page_limit.max(1);
+        self
+    }
+
+    /// Expose whether the next run will include `Sending` status reqs.
+    pub fn will_include_sending(&self) -> bool {
+        self.include_sending
     }
 }
 
@@ -105,17 +133,20 @@ impl WalletMonitorTask for TaskSendWaiting {
     }
 
     fn trigger(&mut self, now_msecs_since_epoch: u64) -> bool {
-        // Determine whether to include "sending" status reqs this cycle
-        self.include_sending = match self.last_sending_run_msecs {
+        // P1-8: Never mutate `last_sending_run_msecs` inside `trigger()`.
+        // Doing so when `trigger()` returned `false` silently dropped the 5-minute
+        // `Sending` retry window on the next tick. Instead, trigger whenever either
+        // the regular `trigger_msecs` OR the `sending_msecs` cadence has elapsed,
+        // and advance `last_sending_run_msecs` inside `run_task()` once `Sending`
+        // reqs are actually processed.
+        let sending_due = match self.last_sending_run_msecs {
             None => true,
             Some(last) => now_msecs_since_epoch > last + self.sending_msecs,
         };
-        if self.include_sending {
-            self.last_sending_run_msecs = Some(now_msecs_since_epoch);
-        }
+        let regular_due = now_msecs_since_epoch > self.last_run_msecs + self.trigger_msecs;
 
-        // Check if trigger interval has elapsed
-        if now_msecs_since_epoch > self.last_run_msecs + self.trigger_msecs {
+        if regular_due || sending_due {
+            self.include_sending = sending_due;
             self.last_run_msecs = now_msecs_since_epoch;
             true
         } else {
@@ -125,21 +156,29 @@ impl WalletMonitorTask for TaskSendWaiting {
 
     async fn run_task(&mut self) -> Result<String, WalletError> {
         let mut log = String::new();
-        let limit = 100i64;
+        let limit = self.page_limit;
         let mut offset = 0i64;
+        let mut seen_ids: HashSet<i64> = HashSet::new();
+        let started_at = Instant::now();
+        let budget = Duration::from_millis(self.run_budget_msecs);
 
         // Calculate the age cutoff
         let aged_limit =
             chrono::Utc::now().naive_utc() - chrono::Duration::milliseconds(self.aged_msecs as i64);
 
-        // Build status filter
-        let statuses = if self.include_sending {
+        let include_sending = self.include_sending;
+        let statuses = if include_sending {
             vec![ProvenTxReqStatus::Unsent, ProvenTxReqStatus::Sending]
         } else {
             vec![ProvenTxReqStatus::Unsent]
         };
 
         loop {
+            if self.run_budget_msecs > 0 && started_at.elapsed() >= budget {
+                log.push_str("time budget reached; deferring remaining broadcasts to next run\n");
+                break;
+            }
+
             let args = FindProvenTxReqsArgs {
                 partial: ProvenTxReqPartial::default(),
                 statuses: Some(statuses.clone()),
@@ -148,15 +187,30 @@ impl WalletMonitorTask for TaskSendWaiting {
             };
 
             let reqs = self.storage.find_proven_tx_reqs(&args).await?;
-            let count = reqs.len();
+            let fetched = reqs.len();
 
             if reqs.is_empty() {
                 break;
             }
 
+            // Filter out IDs already seen in this pass to prevent offset-drift duplicates (P1-5).
+            let mut unseen = Vec::with_capacity(fetched);
+            let mut already_seen_in_page = 0i64;
+            for req in reqs {
+                if seen_ids.insert(req.proven_tx_req_id) {
+                    unseen.push(req);
+                } else {
+                    already_seen_in_page += 1;
+                }
+            }
+
+            if unseen.is_empty() {
+                break;
+            }
+
             log.push_str(&format!(
                 "{} reqs with status {}\n",
-                reqs.len(),
+                unseen.len(),
                 statuses
                     .iter()
                     .map(|s| s.to_string())
@@ -165,10 +219,15 @@ impl WalletMonitorTask for TaskSendWaiting {
             ));
 
             // Filter by age: only process reqs updated before the cutoff
-            let aged_reqs: Vec<_> = reqs
-                .into_iter()
-                .filter(|req| req.updated_at < aged_limit)
-                .collect();
+            let mut aged_reqs = Vec::new();
+            let mut young_count = 0i64;
+            for req in unseen {
+                if req.updated_at < aged_limit {
+                    aged_reqs.push(req);
+                } else {
+                    young_count += 1;
+                }
+            }
 
             log.push_str(&format!(
                 "  Of those, {} aged past {} ms.\n",
@@ -176,25 +235,47 @@ impl WalletMonitorTask for TaskSendWaiting {
                 self.aged_msecs
             ));
 
+            let mut remained_in_query = already_seen_in_page + young_count;
+
             if !aged_reqs.is_empty() {
+                // Sort unconfirmed parents before children so dependent chains broadcast cleanly.
+                let ordered_reqs = sort_reqs_topologically(aged_reqs);
                 let post_result = attempt_to_post_reqs_to_network(
                     &self.storage,
                     self.services.as_ref(),
-                    &aged_reqs,
+                    &ordered_reqs,
                 )
                 .await?;
                 log.push_str(&post_result.log);
 
-                // A failed tx-status cascade leaves the `transactions`
-                // row stuck at its previous value (likely
-                // `unprocessed`) even though the req advanced — the
-                // exact visibility bug this PR is fixing, in a
-                // narrower window. Surface it distinctly in the task
-                // log so operators can detect the condition, and
-                // attempt one best-effort retry (the req state is
-                // already final, so we can't retry via
-                // TaskSendWaiting's main path — this is the only
-                // chance to recover before the next reboot).
+                let status_by_req_id: HashMap<i64, &PostReqStatus> = post_result
+                    .details
+                    .iter()
+                    .map(|d| (d.req_id, &d.status))
+                    .collect();
+
+                for req in &ordered_reqs {
+                    let stayed = match status_by_req_id.get(&req.proven_tx_req_id) {
+                        // Missing source / not posted -> status unchanged, still in query.
+                        None | Some(PostReqStatus::Unknown) => true,
+                        // ServiceError / Orphan keeps status as `Sending`; remains in query
+                        // iff `include_sending` is true.
+                        Some(PostReqStatus::ServiceError | PostReqStatus::Orphan) => {
+                            include_sending
+                        }
+                        // Success -> Unmined, DoubleSpend -> DoubleSpend, Invalid -> Invalid:
+                        // all leave the queried status set.
+                        Some(
+                            PostReqStatus::Success
+                            | PostReqStatus::DoubleSpend
+                            | PostReqStatus::Invalid,
+                        ) => false,
+                    };
+                    if stayed {
+                        remained_in_query += 1;
+                    }
+                }
+
                 for detail in &post_result.details {
                     if detail.cascade_update_failed {
                         log.push_str(&format!(
@@ -209,17 +290,22 @@ impl WalletMonitorTask for TaskSendWaiting {
                 // Fire callback for each successfully posted req
                 if let Some(ref cb) = self.on_tx_broadcasted {
                     for detail in &post_result.details {
-                        if detail.status == crate::monitor::helpers::PostReqStatus::Success {
+                        if detail.status == PostReqStatus::Success {
                             cb(detail.txid.clone()).await;
                         }
                     }
                 }
             }
 
-            if (count as i64) < limit {
+            if (fetched as i64) < limit {
                 break;
             }
-            offset += limit;
+            offset += remained_in_query;
+        }
+
+        // Advance `last_sending_run_msecs` only AFTER `Sending` reqs were actually processed.
+        if include_sending {
+            self.last_sending_run_msecs = Some(now_msecs());
         }
 
         Ok(log)

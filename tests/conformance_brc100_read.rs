@@ -1071,16 +1071,16 @@ async fn seed_certificate(built: &BuiltWallet, f: &VectorFile) -> SeededCertific
     let certifier_wallet = ProtoWallet::new(certifier_key);
     let subject_pub = PrivateKey::from_hex(SUBJECT_ROOT).unwrap().to_public_key();
 
-    // Issuance produces the only parts that must be cryptographically real
-    // for proveCertificate to work: encrypted field values plus the master
-    // keyring encrypted certifier→subject. Type/signature/revocation are
-    // stored as the corpus states them (storage does not verify them).
+    let rev_for_issue = vector_revocation.clone();
     let master = MasterCertificate::issue_certificate_for_subject(
         &cert_type,
         &subject_pub,
         plaintext_fields.clone(),
         &certifier_wallet,
-        bsv::auth::certificates::master::default_get_revocation_outpoint,
+        move |_| {
+            let rev = rev_for_issue.clone();
+            async move { Ok(rev) }
+        },
         Some(serial.clone()),
     )
     .await
@@ -1091,6 +1091,12 @@ async fn seed_certificate(built: &BuiltWallet, f: &VectorFile) -> SeededCertific
         .fields
         .clone()
         .expect("issued cert has fields");
+    let valid_signature = master
+        .certificate
+        .signature
+        .clone()
+        .expect("issued cert has valid signature");
+    let _ = vector_signature;
 
     built
         .wallet
@@ -1102,7 +1108,7 @@ async fn seed_certificate(built: &BuiltWallet, f: &VectorFile) -> SeededCertific
                 fields: encrypted_fields.clone(),
                 serial_number: Some(serial.clone()),
                 revocation_outpoint: Some(vector_revocation),
-                signature: Some(vector_signature),
+                signature: Some(valid_signature),
                 certifier_url: None,
                 keyring_revealer: Some(KeyringRevealer::Certifier),
                 keyring_for_subject: Some(master.master_keyring.clone()),

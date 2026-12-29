@@ -6,7 +6,8 @@
 //! transactions which have not been processed by the wallet. This task periodically
 //! checks if any 'nosend' transaction has managed to get mined externally.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,15 +23,23 @@ use crate::storage::manager::WalletStorageManager;
 use crate::types::Chain;
 
 /// Task that retrieves merkle proofs for 'nosend' transactions.
+///
+/// Maintains its own scheduled clock (`scheduled_last_run_msecs`) separate from
+/// the shared `check_now` flag (TS `#1545`), and never advances the scheduled
+/// clock when skipping an early startup tick due to unknown header height
+/// (`u32::MAX`).
 pub struct TaskCheckNoSends {
     storage: Arc<WalletStorageManager>,
     services: Arc<dyn WalletServices>,
     chain: Chain,
     trigger_msecs: u64,
-    last_run_msecs: u64,
+    /// Last time a *scheduled* sweep actually executed (epoch ms).
+    scheduled_last_run_msecs: u64,
+    /// Whether the most recent `trigger()` fired due to the scheduled timer.
+    pending_scheduled_run: bool,
     unproven_attempts_limit: u32,
-    /// Manual trigger flag.
-    pub check_now: bool,
+    /// Shared trigger flag (nudged by Monitor / TaskNewHeader on new headers).
+    pub check_now: Arc<AtomicBool>,
     /// Shared last header height (u32::MAX = unknown). Same as TaskCheckForProofs.
     last_new_header_height: Arc<AtomicU32>,
 }
@@ -49,17 +58,29 @@ impl TaskCheckNoSends {
             services,
             chain,
             trigger_msecs: ONE_DAY,
-            last_run_msecs: 0,
+            scheduled_last_run_msecs: 0,
+            pending_scheduled_run: false,
             unproven_attempts_limit,
-            check_now: false,
+            check_now: Arc::new(AtomicBool::new(false)),
             last_new_header_height,
         }
+    }
+
+    /// Share an external `check_now` flag (e.g. from `Monitor` / `TaskNewHeader`).
+    pub fn with_check_now(mut self, check_now: Arc<AtomicBool>) -> Self {
+        self.check_now = check_now;
+        self
     }
 
     /// Set the trigger interval in milliseconds.
     pub fn with_trigger_msecs(mut self, msecs: u64) -> Self {
         self.trigger_msecs = msecs;
         self
+    }
+
+    /// Expose the last completed scheduled sweep timestamp (ms) for diagnostics/tests.
+    pub fn scheduled_last_run_msecs(&self) -> u64 {
+        self.scheduled_last_run_msecs
     }
 }
 
@@ -74,18 +95,22 @@ impl WalletMonitorTask for TaskCheckNoSends {
     }
 
     fn trigger(&mut self, now_msecs: u64) -> bool {
-        self.check_now
-            || (self.trigger_msecs > 0 && now_msecs > self.last_run_msecs + self.trigger_msecs)
+        let nudged = self.check_now.load(Ordering::SeqCst);
+        let scheduled_due = self.trigger_msecs > 0
+            && (self.scheduled_last_run_msecs == 0
+                || now_msecs > self.scheduled_last_run_msecs + self.trigger_msecs);
+        if scheduled_due {
+            self.pending_scheduled_run = true;
+        }
+        nudged || scheduled_due
     }
 
     async fn run_task(&mut self) -> Result<String, WalletError> {
-        self.last_run_msecs = now_msecs();
-        let counts_as_attempt = self.check_now;
-        self.check_now = false;
-
         let mut log = String::new();
 
-        // Match TS: skip proof checking when no header height is known.
+        // P1-9: Check header height BEFORE advancing `scheduled_last_run_msecs` so
+        // an early startup tick (before TaskNewHeader knows tip height) does NOT
+        // burn the 24-hour scheduled sweep window.
         let raw_height = self.last_new_header_height.load(Ordering::SeqCst);
         let max_acceptable_height = if raw_height == u32::MAX {
             return Ok(log);
@@ -93,8 +118,12 @@ impl WalletMonitorTask for TaskCheckNoSends {
             Some(raw_height)
         };
 
+        let counts_as_attempt = self.check_now.swap(false, Ordering::SeqCst);
+
         let limit = 100i64;
         let mut offset = 0i64;
+        let mut seen_ids: HashSet<i64> = HashSet::new();
+
         loop {
             let reqs = self
                 .storage
@@ -110,13 +139,27 @@ impl WalletMonitorTask for TaskCheckNoSends {
                 break;
             }
 
-            log.push_str(&format!("{} reqs with status 'nosend'\n", reqs.len()));
+            let fetched = reqs.len();
+            let mut unseen = Vec::with_capacity(fetched);
+            let mut already_seen_in_page = 0i64;
+            for req in reqs {
+                if seen_ids.insert(req.proven_tx_req_id) {
+                    unseen.push(req);
+                } else {
+                    already_seen_in_page += 1;
+                }
+            }
 
-            // Call get_proofs helper to attempt proof collection
+            if unseen.is_empty() {
+                break;
+            }
+
+            log.push_str(&format!("{} reqs with status 'nosend'\n", unseen.len()));
+
             let r = crate::monitor::helpers::get_proofs(
                 &self.storage,
                 &*self.services,
-                &reqs,
+                &unseen,
                 &self.chain,
                 self.unproven_attempts_limit,
                 counts_as_attempt,
@@ -126,10 +169,29 @@ impl WalletMonitorTask for TaskCheckNoSends {
             log.push_str(&r.log);
             log.push('\n');
 
-            if (reqs.len() as i64) < limit {
+            let left_ids: HashSet<i64> = r
+                .proven
+                .iter()
+                .chain(r.invalid.iter())
+                .map(|q| q.proven_tx_req_id)
+                .collect();
+            let remained = already_seen_in_page
+                + unseen
+                    .iter()
+                    .filter(|q| !left_ids.contains(&q.proven_tx_req_id))
+                    .count() as i64;
+
+            if (fetched as i64) < limit {
                 break;
             }
-            offset += limit;
+            offset += remained;
+        }
+
+        // Advance the scheduled clock ONLY after completing a scheduled sweep (TS #1545).
+        // A `check_now` nudge leaves `scheduled_last_run_msecs` untouched.
+        if self.pending_scheduled_run || self.scheduled_last_run_msecs == 0 {
+            self.scheduled_last_run_msecs = now_msecs();
+            self.pending_scheduled_run = false;
         }
 
         Ok(log)

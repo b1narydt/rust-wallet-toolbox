@@ -1,26 +1,32 @@
 //! Permission checking functions for wallet operations.
 //!
-//! Each `ensure_*` function follows the full permission resolution flow:
-//! 1. Admin bypass (return Ok if originator is admin)
-//! 2. Config flag check (skip if disabled)
-//! 3. Cache check (manifest cache hit -> immediate result)
-//! 4. Recent grant check (15-sec window -> Ok)
-//! 5. Deduplication (concurrent identical requests -> wait for first)
-//! 6. P-Module delegation (if protocol starts with "p ")
-//! 7. Token lookup via `token_crud::lookup_permission_tokens`
-//! 8. Fire callback if no token found -> Grant/EphemeralGrant/Deny
+//! Each `ensure_*` function enforces strict fail-closed resolution:
+//! 1. Strict BRC-73 originator validation (`prepare_originator`)
+//! 2. Admin bypass (strict canonical domain equality)
+//! 3. Admin-reserved and P-module (`p `) namespace checks BEFORE security-level-0
+//!    or config-flag bypasses (fail-closed on unregistered `"p "` schemes)
+//! 4. Config flag check
+//! 5. Cache check (manifest cache bounded by token expiry; no ephemeral/deny caching)
+//! 6. Deduplication (Drop-safe RAII handle)
+//! 7. Authenticated token lookup via `token_crud::lookup_permission_tokens`
+//! 8. Callback invocation (only if `seek_permission` is true)
 
-use super::cache::{DeduplicateResult, PermissionCache, MANIFEST_CACHE_TTL};
+use std::time::Duration;
+
+use chrono::Utc;
+
+use super::cache::{
+    wait_for_deduplicated_result, DeduplicateResult, PermissionCache, MANIFEST_CACHE_TTL,
+};
 use super::callbacks::fire_permission_callback;
 use super::config::PermissionsManagerConfig;
-use super::originator::normalize_originator;
-use super::p_module::detect_p_module_scheme;
-use super::token_crud::{lookup_permission_tokens, query_spent_since, TokenLookupFilters};
+use super::originator::prepare_originator;
+use super::p_module::{detect_p_module_scheme, is_p_module_name};
+use super::token_crud::{
+    lookup_permission_tokens, query_spent_since_excluding, TokenLookupFilters, MAX_SATOSHIS,
+};
 use super::types::{PermissionRequest, PermissionResponse, PermissionType};
 use super::WalletPermissionsManager;
-
-/// Short TTL for ephemeral grants (30 seconds).
-const EPHEMERAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Config check helper
@@ -42,51 +48,91 @@ fn config_requires_protocol_check(config: &PermissionsManagerConfig, usage_type:
 }
 
 // ---------------------------------------------------------------------------
-// Admin protocol/basket detection
+// Admin protocol/basket/label detection
 // ---------------------------------------------------------------------------
 
-// Each predicate below decides whether a NON-admin originator is refused
-// outright, so anything these three fail to recognize is reachable by a
-// third-party app. They mirror `WalletPermissionsManager.isAdminProtocol` /
-// `isAdminLabel` / `isAdminBasket` exactly; TS matches on the bare prefix
-// `admin`, and a trailing space here narrowed that to `admin <word>`, letting
-// names like "administrative" through.
-
 /// Check if a protocol is admin-reserved.
-fn is_admin_protocol(protocol: &str) -> bool {
+pub(crate) fn is_admin_protocol(protocol: &str) -> bool {
     protocol.starts_with("admin")
 }
 
 /// Check if a basket name is admin-reserved.
 ///
-/// `default` is the wallet's own change basket. The wallet reaches it as the
-/// admin originator, which is cleared before this is consulted; an app asking
-/// for it by name is asking to enumerate the user's change, so BRC-100
-/// reserves it.
-fn is_admin_basket(basket: &str) -> bool {
-    basket == "default" || basket.starts_with("admin")
+/// `default` is the wallet's change basket, `admin*` are internal permission /
+/// admin baskets, and `specOp*` are reserved special-operation baskets.
+pub(crate) fn is_admin_basket(basket: &str) -> bool {
+    basket == "default" || basket.starts_with("admin") || basket.starts_with("specOp")
 }
 
 /// Check if a label is admin-reserved.
 ///
-/// `p ` is the namespace for labels whose use requires a permission module.
-fn is_admin_label(label: &str) -> bool {
+/// `admin*` is reserved for internal wallet/manager labels and `p ` is reserved
+/// for P-module gated labels.
+pub(crate) fn is_admin_label(label: &str) -> bool {
     label.starts_with("admin") || label.starts_with("p ")
+}
+
+/// Compute a cache TTL bounded by `MANIFEST_CACHE_TTL` and the token's expiry
+/// timestamp (if non-zero). Returns `None` if the token is already expired.
+fn compute_bounded_cache_ttl(expiry: Option<u64>) -> Option<Duration> {
+    match expiry {
+        None | Some(0) => Some(MANIFEST_CACHE_TTL),
+        Some(exp) => {
+            let now = Utc::now().timestamp().max(0) as u64;
+            let remaining = exp.checked_sub(now)?;
+            if remaining == 0 {
+                return None;
+            }
+            Some(Duration::from_secs(remaining).min(MANIFEST_CACHE_TTL))
+        }
+    }
+}
+
+/// Invoke a registered P-module's `on_request` hook for a `"p <scheme>"` name.
+///
+/// Fails closed if the `"p "` name has no valid scheme token, if no module is
+/// registered for that scheme, or if the module denies or errors.
+async fn invoke_p_module_request(
+    mgr: &WalletPermissionsManager,
+    name: &str,
+    request: &PermissionRequest,
+    normalized_originator: &str,
+) -> Result<(), bsv::wallet::error::WalletError> {
+    let scheme_id = detect_p_module_scheme(name).ok_or_else(|| {
+        bsv::wallet::error::WalletError::InvalidParameter(format!(
+            "Malformed P-module identifier \"{name}\": missing scheme ID."
+        ))
+    })?;
+
+    let module = mgr.get_permission_module(scheme_id).ok_or_else(|| {
+        bsv::wallet::error::WalletError::NotImplemented(format!(
+            "No permissions module registered for scheme \"{scheme_id}\"."
+        ))
+    })?;
+
+    match module.on_request(request, normalized_originator).await {
+        Ok(PermissionResponse::Grant { .. } | PermissionResponse::EphemeralGrant) => Ok(()),
+        Ok(PermissionResponse::Deny { reason }) => {
+            Err(bsv::wallet::error::WalletError::NotImplemented(reason))
+        }
+        Err(e) => Err(bsv::wallet::error::WalletError::NotImplemented(format!(
+            "P-module \"{scheme_id}\" rejected request: {e}"
+        ))),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Helper: resolve permission via cache + token + callback flow
 // ---------------------------------------------------------------------------
 
-/// The core resolution flow shared by all ensure* functions.
+/// Core resolution flow shared by DPACP, DBAP, and DCAP checks.
 ///
-/// Steps after admin/config checks:
-/// 1. Cache check
-/// 2. Recent grant check
-/// 3. Deduplication
-/// 4. Token lookup
-/// 5. Fire callback if no token
-/// 6. Process callback response (Grant/EphemeralGrant/Deny)
+/// - Never caches `EphemeralGrant` or `Deny`.
+/// - Caps cache TTL to `min(MANIFEST_CACHE_TTL, token.expiry - now)`.
+/// - Propagates on-chain token mint failures instead of silently granting.
+/// - Respects `seek_permission = false` (denies without invoking callbacks).
+/// - Uses RAII `ActiveRequestHandle` so cancellations/panics wake waiters.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_permission(
     mgr: &WalletPermissionsManager,
     cache_key: &str,
@@ -95,41 +141,31 @@ async fn resolve_permission(
     filters: &TokenLookupFilters,
     request: &PermissionRequest,
     denial_msg: &str,
+    seek_permission: bool,
 ) -> Result<(), bsv::wallet::error::WalletError> {
     let perm_cache = mgr.cache();
 
-    // Step 1: Cache check
-    if let Some(granted) = perm_cache.check_cache(cache_key).await {
-        if granted {
-            return Ok(());
-        } else {
-            return Err(bsv::wallet::error::WalletError::NotImplemented(
-                denial_msg.to_string(),
-            ));
-        }
+    // Step 1: Manifest cache check (only positive grants are cached).
+    if let Some(true) = perm_cache.check_cache(cache_key).await {
+        return Ok(());
     }
 
-    // Step 2: Recent grant check
+    // Step 2: Recent grant check (for persistent grants only).
     if perm_cache.is_recent_grant(cache_key).await {
         return Ok(());
     }
 
-    // Step 3: Deduplication
-    match perm_cache.try_deduplicate(cache_key).await {
+    // Step 3: Deduplication (race-free wait + Drop-safe leader handle).
+    let handle = match perm_cache.try_deduplicate(cache_key).await {
         DeduplicateResult::Wait(notify, result_holder) => {
-            // Wait for the first caller to resolve
-            notify.notified().await;
-            let result_lock = result_holder.lock().await;
-            match result_lock.as_ref() {
+            match wait_for_deduplicated_result(notify, result_holder).await {
                 Some(Ok(true)) => return Ok(()),
                 Some(Ok(false)) => {
                     return Err(bsv::wallet::error::WalletError::NotImplemented(
                         denial_msg.to_string(),
                     ))
                 }
-                Some(Err(e)) => {
-                    return Err(bsv::wallet::error::WalletError::NotImplemented(e.clone()))
-                }
+                Some(Err(e)) => return Err(bsv::wallet::error::WalletError::NotImplemented(e)),
                 None => {
                     return Err(bsv::wallet::error::WalletError::NotImplemented(
                         denial_msg.to_string(),
@@ -137,12 +173,10 @@ async fn resolve_permission(
                 }
             }
         }
-        DeduplicateResult::Proceed(_handle) => {
-            // We are the first caller -- proceed with token lookup + callback
-        }
-    }
+        DeduplicateResult::Proceed(h) => h,
+    };
 
-    // Step 4: Token lookup
+    // Step 4: Cryptographically authenticated on-chain token lookup.
     let tokens = lookup_permission_tokens(
         mgr.inner().as_ref(),
         permission_type,
@@ -154,61 +188,71 @@ async fn resolve_permission(
 
     match tokens {
         Ok(ref t) if !t.is_empty() => {
-            // Token found -- cache and complete
-            perm_cache
-                .insert_cache(cache_key, true, MANIFEST_CACHE_TTL)
-                .await;
-            perm_cache.record_recent_grant(cache_key).await;
-            perm_cache.complete_request(cache_key, Ok(true)).await;
+            // Compute the longest valid bounded TTL across matching tokens.
+            let best_ttl = t
+                .iter()
+                .filter_map(|tok| compute_bounded_cache_ttl(tok.expiry))
+                .max();
+            if let Some(ttl) = best_ttl {
+                perm_cache.insert_cache(cache_key, true, ttl).await;
+                if ttl >= super::cache::RECENT_GRANT_WINDOW {
+                    perm_cache.record_recent_grant(cache_key).await;
+                }
+            }
+            perm_cache.complete_handle(handle, Ok(true)).await;
             return Ok(());
         }
         Err(e) => {
-            // Token lookup error -- complete as failure
             perm_cache
-                .complete_request(cache_key, Err(crate::WalletError::Internal(format!("{e}"))))
+                .complete_handle(handle, Err(crate::WalletError::Internal(format!("{e}"))))
                 .await;
             return Err(e);
         }
-        _ => {
-            // No token found -- continue to callback
-        }
+        _ => {}
     }
 
-    // Step 5: Fire callback
+    // Step 5: Honor `seek_permission: Some(false)` — do not fire user prompts.
+    if !seek_permission {
+        perm_cache.complete_handle(handle, Ok(false)).await;
+        return Err(bsv::wallet::error::WalletError::NotImplemented(
+            denial_msg.to_string(),
+        ));
+    }
+
+    // Step 6: Fire callback.
     let response = fire_permission_callback(mgr.callbacks(), request).await;
 
     match response {
         Ok(PermissionResponse::Grant { expiry }) => {
-            // Create on-chain token via grant_permission
+            // Propagate token minting errors — never silently grant & cache on failure.
             if let Err(e) = mgr.grant_permission(request, expiry).await {
-                tracing::warn!("Failed to create on-chain permission token: {}", e);
-                // Still treat as granted even if on-chain token creation fails
+                perm_cache
+                    .complete_handle(handle, Err(crate::WalletError::Internal(format!("{e}"))))
+                    .await;
+                return Err(e);
             }
-            perm_cache
-                .insert_cache(cache_key, true, MANIFEST_CACHE_TTL)
-                .await;
-            perm_cache.record_recent_grant(cache_key).await;
-            perm_cache.complete_request(cache_key, Ok(true)).await;
+            if let Some(ttl) = compute_bounded_cache_ttl(expiry) {
+                perm_cache.insert_cache(cache_key, true, ttl).await;
+                if ttl >= super::cache::RECENT_GRANT_WINDOW {
+                    perm_cache.record_recent_grant(cache_key).await;
+                }
+            }
+            perm_cache.complete_handle(handle, Ok(true)).await;
             Ok(())
         }
         Ok(PermissionResponse::EphemeralGrant) => {
-            // Cache as granted with short TTL, no on-chain token
-            perm_cache
-                .insert_cache(cache_key, true, EPHEMERAL_CACHE_TTL)
-                .await;
-            perm_cache.complete_request(cache_key, Ok(true)).await;
+            // Single-use ephemeral grant: NEVER cache in manifest_cache or recent_grants.
+            perm_cache.complete_handle(handle, Ok(true)).await;
             Ok(())
         }
         Ok(PermissionResponse::Deny { reason }) => {
-            perm_cache
-                .insert_cache(cache_key, false, MANIFEST_CACHE_TTL)
-                .await;
-            perm_cache.complete_request(cache_key, Ok(false)).await;
+            // Never cache denials — allow user to re-authorize later.
+            perm_cache.complete_handle(handle, Ok(false)).await;
             Err(bsv::wallet::error::WalletError::NotImplemented(reason))
         }
         Err(e) => {
             perm_cache
-                .complete_request(cache_key, Err(crate::WalletError::Internal(format!("{e}"))))
+                .complete_handle(handle, Err(crate::WalletError::Internal(format!("{e}"))))
                 .await;
             Err(bsv::wallet::error::WalletError::NotImplemented(format!(
                 "Callback error: {e}"
@@ -222,9 +266,6 @@ async fn resolve_permission(
 // ---------------------------------------------------------------------------
 
 /// Ensure the originator has protocol usage permission (DPACP).
-///
-/// Flow: admin bypass -> security level 0 bypass -> admin protocol block ->
-/// config flag check -> P-Module delegation -> cache -> token -> callback.
 pub async fn ensure_protocol_permission(
     mgr: &WalletPermissionsManager,
     originator: &str,
@@ -234,7 +275,33 @@ pub async fn ensure_protocol_permission(
     privileged: bool,
     usage_type: &str,
 ) -> Result<(), bsv::wallet::error::WalletError> {
-    let normalized = normalize_originator(originator);
+    ensure_protocol_permission_with_options(
+        mgr,
+        originator,
+        protocol,
+        security_level,
+        counterparty,
+        privileged,
+        usage_type,
+        true,
+    )
+    .await
+}
+
+/// Internal variant honoring `seek_permission`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ensure_protocol_permission_with_options(
+    mgr: &WalletPermissionsManager,
+    originator: &str,
+    protocol: &str,
+    security_level: u8,
+    counterparty: &str,
+    privileged: bool,
+    usage_type: &str,
+    seek_permission: bool,
+) -> Result<(), bsv::wallet::error::WalletError> {
+    let prepared = prepare_originator(originator)?;
+    let normalized = prepared.canonical;
 
     // When privileged/non-privileged operations are not differentiated, collapse
     // the flag to `false` so both share one permission (TS parity).
@@ -245,56 +312,24 @@ pub async fn ensure_protocol_permission(
         return Ok(());
     }
 
-    // 2. Security level 0 is open usage
-    if security_level == 0 {
-        return Ok(());
-    }
-
-    // Counterparty is empty for security level 1
-    let effective_counterparty = if security_level == 1 {
-        ""
-    } else {
-        counterparty
-    };
-
-    // 3. Block admin-reserved protocols
+    // 2. Block admin-reserved protocols BEFORE security-level-0 or config bypasses (P1-06).
     if is_admin_protocol(protocol) {
         return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
             "Protocol \"{protocol}\" is admin-only."
         )));
     }
 
-    // 4. Config flag check
-    if !config_requires_protocol_check(mgr.config(), usage_type) {
-        return Ok(());
+    // Validate security level bounds.
+    if security_level > 2 {
+        return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+            "Invalid protocol security level: {security_level}"
+        )));
     }
 
-    // 5. P-Module delegation
-    if let Some(scheme_id) = detect_p_module_scheme(protocol) {
-        if mgr.has_permission_module(scheme_id) {
-            return Ok(());
-        }
-    }
-
-    // Build cache key and filters. The privileged flag is part of the cache key
-    // so a privileged request never hits a non-privileged cached grant.
-    let details = format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}");
-    let cache_key = PermissionCache::build_cache_key(
-        &PermissionType::ProtocolPermission,
-        &normalized,
-        &details,
-    );
-
-    let filters = TokenLookupFilters {
-        protocol: Some(protocol.to_string()),
-        security_level: Some(security_level),
-        counterparty: if security_level == 2 {
-            Some(effective_counterparty.to_string())
-        } else {
-            None
-        },
-        privileged: Some(privileged),
-        ..Default::default()
+    let effective_counterparty = if security_level == 1 {
+        ""
+    } else {
+        counterparty
     };
 
     let request = PermissionRequest {
@@ -316,6 +351,42 @@ pub async fn ensure_protocol_permission(
         is_new_user: false,
     };
 
+    // 3. P-Module namespace handling BEFORE security-level-0 or config bypasses (P0-07).
+    // Fails closed if unregistered or if the module denies the request.
+    if is_p_module_name(protocol) {
+        return invoke_p_module_request(mgr, protocol, &request, &normalized).await;
+    }
+
+    // 4. Security level 0 is open usage (for non-admin, non-P protocols only).
+    if security_level == 0 {
+        return Ok(());
+    }
+
+    // 5. Config flag check
+    if !config_requires_protocol_check(mgr.config(), usage_type) {
+        return Ok(());
+    }
+
+    // Build cache key and filters.
+    let details = format!("{protocol}:{security_level}:{effective_counterparty}:{privileged}");
+    let cache_key = PermissionCache::build_cache_key(
+        &PermissionType::ProtocolPermission,
+        &normalized,
+        &details,
+    );
+
+    let filters = TokenLookupFilters {
+        protocol: Some(protocol.to_string()),
+        security_level: Some(security_level),
+        counterparty: if security_level == 2 {
+            Some(effective_counterparty.to_string())
+        } else {
+            None
+        },
+        privileged: Some(privileged),
+        ..Default::default()
+    };
+
     let denial_msg = format!(
         "Permission denied: protocol permission required for \"{protocol}\" (originator: {normalized})"
     );
@@ -328,6 +399,7 @@ pub async fn ensure_protocol_permission(
         &filters,
         &request,
         &denial_msg,
+        seek_permission,
     )
     .await
 }
@@ -343,13 +415,49 @@ pub async fn ensure_basket_access(
     basket_name: &str,
     usage_type: &str,
 ) -> Result<(), bsv::wallet::error::WalletError> {
-    let normalized = normalize_originator(originator);
+    ensure_basket_access_with_options(mgr, originator, basket_name, usage_type, true).await
+}
+
+/// Internal variant honoring `seek_permission`.
+pub(crate) async fn ensure_basket_access_with_options(
+    mgr: &WalletPermissionsManager,
+    originator: &str,
+    basket_name: &str,
+    usage_type: &str,
+    seek_permission: bool,
+) -> Result<(), bsv::wallet::error::WalletError> {
+    let prepared = prepare_originator(originator)?;
+    let normalized = prepared.canonical;
 
     if mgr.is_admin(Some(&normalized)) {
         return Ok(());
     }
 
-    // Block admin-reserved baskets
+    let request = PermissionRequest {
+        permission_type: PermissionType::BasketAccess,
+        originator: normalized.clone(),
+        privileged: None,
+        protocol: None,
+        security_level: None,
+        counterparty: None,
+        basket_name: Some(basket_name.to_string()),
+        cert_type: None,
+        cert_fields: None,
+        verifier: None,
+        amount: None,
+        description: Some(format!(
+            "Basket access for \"{basket_name}\" ({usage_type})"
+        )),
+        labels: None,
+        is_new_user: false,
+    };
+
+    // P-module basket namespace BEFORE config bypasses (P0-07).
+    if is_p_module_name(basket_name) {
+        return invoke_p_module_request(mgr, basket_name, &request, &normalized).await;
+    }
+
+    // Block admin-reserved baskets (`default`, `admin*`, `specOp*`) BEFORE config bypasses.
     if is_admin_basket(basket_name) {
         return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
             "Basket \"{basket_name}\" is admin-only."
@@ -376,25 +484,6 @@ pub async fn ensure_basket_access(
         ..Default::default()
     };
 
-    let request = PermissionRequest {
-        permission_type: PermissionType::BasketAccess,
-        originator: normalized.clone(),
-        privileged: None,
-        protocol: None,
-        security_level: None,
-        counterparty: None,
-        basket_name: Some(basket_name.to_string()),
-        cert_type: None,
-        cert_fields: None,
-        verifier: None,
-        amount: None,
-        description: Some(format!(
-            "Basket access for \"{basket_name}\" ({usage_type})"
-        )),
-        labels: None,
-        is_new_user: false,
-    };
-
     let denial_msg = format!(
         "Permission denied: basket access required for \"{basket_name}\" (originator: {normalized})"
     );
@@ -407,6 +496,7 @@ pub async fn ensure_basket_access(
         &filters,
         &request,
         &denial_msg,
+        seek_permission,
     )
     .await
 }
@@ -420,12 +510,38 @@ pub async fn ensure_certificate_access(
     mgr: &WalletPermissionsManager,
     originator: &str,
     cert_type: &str,
-    _cert_fields: Option<&[String]>,
+    cert_fields: Option<&[String]>,
     verifier: Option<&str>,
     privileged: bool,
     usage_type: &str,
 ) -> Result<(), bsv::wallet::error::WalletError> {
-    let normalized = normalize_originator(originator);
+    ensure_certificate_access_with_options(
+        mgr,
+        originator,
+        cert_type,
+        cert_fields,
+        verifier,
+        privileged,
+        usage_type,
+        true,
+    )
+    .await
+}
+
+/// Internal variant honoring `seek_permission` and `cert_fields` subset enforcement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ensure_certificate_access_with_options(
+    mgr: &WalletPermissionsManager,
+    originator: &str,
+    cert_type: &str,
+    cert_fields: Option<&[String]>,
+    verifier: Option<&str>,
+    privileged: bool,
+    usage_type: &str,
+    seek_permission: bool,
+) -> Result<(), bsv::wallet::error::WalletError> {
+    let prepared = prepare_originator(originator)?;
+    let normalized = prepared.canonical;
 
     // Collapse the privileged flag when differentiation is disabled (TS parity).
     let privileged = privileged && mgr.config().differentiate_privileged_operations;
@@ -434,11 +550,11 @@ pub async fn ensure_certificate_access(
         return Ok(());
     }
 
-    // Config flag check
+    // Config flag check (`disclosure` aliases `proving` for backwards compatibility).
     let should_check = match usage_type {
         "acquisition" => mgr.config().require_certificate_access_for_acquisition,
         "listing" => mgr.config().require_certificate_access_for_listing,
-        "proving" => mgr.config().require_certificate_access_for_proving,
+        "proving" | "disclosure" => mgr.config().require_certificate_access_for_proving,
         "relinquishing" => mgr.config().require_certificate_access_for_relinquishing,
         "discovery" => mgr.config().require_certificate_access_for_discovery,
         _ => true,
@@ -447,13 +563,26 @@ pub async fn ensure_certificate_access(
         return Ok(());
     }
 
+    // Canonicalize requested cert_fields for deterministic cache key & subset filter (P0-09 / #35).
+    let canonical_fields: Option<Vec<String>> = cert_fields.map(|fields| {
+        let mut sorted: Vec<String> = fields.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        sorted
+    });
+    let fields_key = match &canonical_fields {
+        Some(f) => serde_json::to_string(f).unwrap_or_else(|_| "[]".to_string()),
+        None => "[]".to_string(),
+    };
+
     let verifier_str = verifier.unwrap_or("");
-    let details = format!("{cert_type}:{verifier_str}:{privileged}");
+    let details = format!("{cert_type}:{verifier_str}:{privileged}:{fields_key}");
     let cache_key =
         PermissionCache::build_cache_key(&PermissionType::CertificateAccess, &normalized, &details);
 
     let filters = TokenLookupFilters {
         cert_type: Some(cert_type.to_string()),
+        cert_fields: canonical_fields.clone(),
         verifier: verifier.map(|v| v.to_string()),
         privileged: Some(privileged),
         ..Default::default()
@@ -468,7 +597,7 @@ pub async fn ensure_certificate_access(
         counterparty: None,
         basket_name: None,
         cert_type: Some(cert_type.to_string()),
-        cert_fields: _cert_fields.map(|f| f.to_vec()),
+        cert_fields: canonical_fields,
         verifier: verifier.map(|v| v.to_string()),
         amount: None,
         description: Some(format!(
@@ -490,6 +619,7 @@ pub async fn ensure_certificate_access(
         &filters,
         &request,
         &denial_msg,
+        seek_permission,
     )
     .await
 }
@@ -504,7 +634,26 @@ pub async fn ensure_spending_authorization(
     originator: &str,
     amount: u64,
 ) -> Result<(), bsv::wallet::error::WalletError> {
-    let normalized = normalize_originator(originator);
+    ensure_spending_authorization_with_options(mgr, originator, amount, true, None).await
+}
+
+/// Internal variant honoring `seek_permission` and `exclude_txid`.
+///
+/// Security invariants (P0-05, #61, #62):
+/// - NEVER uses `recent_grants` or manifest cache (every spend is checked
+///   against on-chain DSAP tokens and live paginated monthly spend).
+/// - Fails closed if `query_spent_since` errors (never `.unwrap_or(0)`).
+/// - Uses checked arithmetic against `MAX_SATOSHIS`.
+/// - Propagates on-chain DSAP minting errors.
+pub(crate) async fn ensure_spending_authorization_with_options(
+    mgr: &WalletPermissionsManager,
+    originator: &str,
+    amount: u64,
+    seek_permission: bool,
+    exclude_txid: Option<&str>,
+) -> Result<(), bsv::wallet::error::WalletError> {
+    let prepared = prepare_originator(originator)?;
+    let normalized = prepared.canonical;
 
     if mgr.is_admin(Some(&normalized)) {
         return Ok(());
@@ -514,17 +663,10 @@ pub async fn ensure_spending_authorization(
         return Ok(());
     }
 
-    let cache_key = PermissionCache::build_cache_key(
-        &PermissionType::SpendingAuthorization,
-        &normalized,
-        &format!("amount:{amount}"),
-    );
-
-    let perm_cache = mgr.cache();
-
-    // Cache check for spending (only check recent grant -- spending amounts vary)
-    if perm_cache.is_recent_grant(&cache_key).await {
-        return Ok(());
+    if amount > MAX_SATOSHIS {
+        return Err(bsv::wallet::error::WalletError::InvalidParameter(format!(
+            "Spending amount {amount} exceeds MAX_SATOSHIS ({MAX_SATOSHIS})"
+        )));
     }
 
     let filters = TokenLookupFilters {
@@ -541,25 +683,40 @@ pub async fn ensure_spending_authorization(
     )
     .await?;
 
-    // Find a token with sufficient authorized_amount
-    for token in &tokens {
-        if let Some(authorized_amount) = token.authorized_amount {
-            // Pass the raw originator so the current-month spend query covers both
-            // its raw and normalized label forms (matches the labels stamped by
-            // create_action).
-            let spent_so_far =
-                query_spent_since(mgr.inner().as_ref(), originator, &mgr.admin_originator())
-                    .await
-                    .unwrap_or(0);
+    if !tokens.is_empty() {
+        // Propagate storage errors (NEVER `.unwrap_or(0)` — #61).
+        let spent_so_far = query_spent_since_excluding(
+            mgr.inner().as_ref(),
+            originator,
+            &mgr.admin_originator(),
+            exclude_txid,
+        )
+        .await?;
 
-            if spent_so_far.saturating_add(amount) <= authorized_amount {
-                perm_cache.record_recent_grant(&cache_key).await;
-                return Ok(());
+        let projected = spent_so_far.checked_add(amount).ok_or_else(|| {
+            bsv::wallet::error::WalletError::InvalidParameter(
+                "Spending total overflowed u64".to_string(),
+            )
+        })?;
+
+        for token in &tokens {
+            if let Some(authorized_amount) = token.authorized_amount {
+                if projected <= authorized_amount {
+                    return Ok(());
+                }
             }
         }
     }
 
-    // No sufficient token found -- fire callback
+    let denial_msg = format!(
+        "Permission denied: spending authorization required for {amount} satoshis (originator: {normalized})"
+    );
+
+    if !seek_permission {
+        return Err(bsv::wallet::error::WalletError::NotImplemented(denial_msg));
+    }
+
+    // No sufficient DSAP token found -- fire callback.
     let request = PermissionRequest {
         permission_type: PermissionType::SpendingAuthorization,
         originator: normalized.clone(),
@@ -581,14 +738,20 @@ pub async fn ensure_spending_authorization(
 
     match response {
         Ok(PermissionResponse::Grant { expiry }) => {
-            if let Err(e) = mgr.grant_permission(&request, expiry).await {
-                tracing::warn!("Failed to create spending authorization token: {}", e);
+            // DSAP tokens do not expire (reject non-zero expiry).
+            if let Some(exp) = expiry {
+                if exp != 0 {
+                    return Err(bsv::wallet::error::WalletError::InvalidParameter(
+                        "DSAP spending authorization must not specify a non-zero expiry"
+                            .to_string(),
+                    ));
+                }
             }
-            perm_cache.record_recent_grant(&cache_key).await;
+            mgr.grant_permission(&request, Some(0)).await?;
             Ok(())
         }
         Ok(PermissionResponse::EphemeralGrant) => {
-            perm_cache.record_recent_grant(&cache_key).await;
+            // Single-use ephemeral spending approval; never cached.
             Ok(())
         }
         Ok(PermissionResponse::Deny { reason }) => {
@@ -605,21 +768,63 @@ pub async fn ensure_spending_authorization(
 // ---------------------------------------------------------------------------
 
 /// Ensure the originator has label usage permission.
-///
-/// Uses the protocol permission system with a label-derived protocol name.
 pub async fn ensure_label_access(
     mgr: &WalletPermissionsManager,
     originator: &str,
     labels: &[String],
     usage_type: &str,
 ) -> Result<(), bsv::wallet::error::WalletError> {
-    let normalized = normalize_originator(originator);
+    ensure_label_access_with_options(mgr, originator, labels, usage_type, true).await
+}
+
+/// Internal variant enforcing admin & P-module label reservations BEFORE config
+/// flag bypasses (P1-05, P0-07) and honoring `seek_permission`.
+pub(crate) async fn ensure_label_access_with_options(
+    mgr: &WalletPermissionsManager,
+    originator: &str,
+    labels: &[String],
+    usage_type: &str,
+    seek_permission: bool,
+) -> Result<(), bsv::wallet::error::WalletError> {
+    let prepared = prepare_originator(originator)?;
+    let normalized = prepared.canonical;
 
     if mgr.is_admin(Some(&normalized)) {
         return Ok(());
     }
 
-    // Config flag check
+    // Step 1: Enforce admin & P-module reservations BEFORE config bypasses (P1-05, P0-07).
+    let mut regular_labels: Vec<&str> = Vec::with_capacity(labels.len());
+    for label in labels {
+        if is_p_module_name(label) {
+            let p_req = PermissionRequest {
+                permission_type: PermissionType::ProtocolPermission,
+                originator: normalized.clone(),
+                privileged: Some(false),
+                protocol: Some(format!("action label {label}")),
+                security_level: Some(1),
+                counterparty: Some("self".to_string()),
+                basket_name: None,
+                cert_type: None,
+                cert_fields: None,
+                verifier: None,
+                amount: None,
+                description: Some(format!("Label access for \"{label}\" ({usage_type})")),
+                labels: Some(vec![label.clone()]),
+                is_new_user: false,
+            };
+            invoke_p_module_request(mgr, label, &p_req, &normalized).await?;
+            continue;
+        }
+        if is_admin_label(label) {
+            return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
+                "Label \"{label}\" is admin-only."
+            )));
+        }
+        regular_labels.push(label.as_str());
+    }
+
+    // Step 2: Config flag check for non-admin, non-P labels.
     let should_check = match usage_type {
         "apply" => mgr.config().require_label_access_for_actions,
         "list" => mgr.config().require_label_access_for_listing,
@@ -629,17 +834,9 @@ pub async fn ensure_label_access(
         return Ok(());
     }
 
-    for label in labels {
-        // Block admin-reserved labels
-        if is_admin_label(label) {
-            return Err(bsv::wallet::error::WalletError::NotImplemented(format!(
-                "Label \"{label}\" is admin-only."
-            )));
-        }
-
-        // Use protocol permission with label-derived protocol name
+    for label in regular_labels {
         let label_protocol = format!("action label {label}");
-        ensure_protocol_permission(
+        ensure_protocol_permission_with_options(
             mgr,
             originator,
             &label_protocol,
@@ -647,6 +844,7 @@ pub async fn ensure_label_access(
             "self",
             false,
             "generic",
+            seek_permission,
         )
         .await?;
     }
@@ -689,6 +887,7 @@ mod tests {
     #[test]
     fn test_is_admin_basket() {
         assert!(is_admin_basket("admin protocol-permission"));
+        assert!(is_admin_basket("specOpWalletBalance"));
         assert!(!is_admin_basket("my-basket"));
     }
 
@@ -698,18 +897,11 @@ mod tests {
         assert!(!is_admin_label("my-label"));
     }
 
-    /// The wallet's change basket is admin-reserved. Nothing else refuses it:
-    /// argument validation cannot, because it never sees the originator, and
-    /// the wallet's own reads of `default` are legitimate. If this predicate
-    /// misses it, any app that asks can enumerate the user's change outputs.
     #[test]
     fn the_default_change_basket_is_admin_reserved() {
         assert!(is_admin_basket("default"));
     }
 
-    /// TS matches the bare prefix `admin`, so a name only has to START with it
-    /// — requiring `admin ` narrows the reservation to `admin <word>` and lets
-    /// the rest through.
     #[test]
     fn admin_reservation_matches_the_bare_prefix_not_admin_space() {
         assert!(is_admin_basket("administrative"));
@@ -717,8 +909,6 @@ mod tests {
         assert!(is_admin_protocol("adminfoo"));
     }
 
-    /// `p ` is reserved for labels gated behind a permission module. The
-    /// trailing space is the reservation: `payments` is an ordinary label.
     #[test]
     fn the_p_namespace_is_reserved_for_labels_but_ordinary_p_names_are_not() {
         assert!(is_admin_label("p thing"));

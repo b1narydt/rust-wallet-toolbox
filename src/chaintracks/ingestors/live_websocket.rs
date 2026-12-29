@@ -153,9 +153,26 @@ pub struct LiveWebSocketIngestor {
 impl LiveWebSocketIngestor {
     /// Create a new WebSocket live ingestor
     pub fn new(options: LiveWebSocketOptions) -> WalletResult<Self> {
-        let http_client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(options.http_timeout_secs))
-            .user_agent(&options.user_agent)
+            .user_agent(&options.user_agent);
+
+        if let Some(ref key) = options.api_key {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                "woc-api-key",
+                reqwest::header::HeaderValue::from_str(key).map_err(|_| {
+                    WalletError::InvalidParameter {
+                        parameter: "api_key".to_string(),
+                        must_be: "a valid HTTP header value".to_string(),
+                    }
+                })?,
+            );
+            builder = builder.default_headers(headers);
+        }
+
+        let http_client = builder
             .build()
             .map_err(|e| WalletError::Internal(e.to_string()))?;
 
@@ -186,7 +203,9 @@ impl LiveWebSocketIngestor {
     fn ws_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_WS_URL_MAIN,
-            Chain::Test => WOC_WS_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_WS_URL_TEST
+            }
         }
     }
 
@@ -194,8 +213,17 @@ impl LiveWebSocketIngestor {
     fn api_url(&self) -> &'static str {
         match self.options.chain {
             Chain::Main => WOC_API_URL_MAIN,
-            Chain::Test => WOC_API_URL_TEST,
+            Chain::Test | Chain::Stn | Chain::Ttn | Chain::Tstn | Chain::Regtest | Chain::Mock => {
+                WOC_API_URL_TEST
+            }
         }
+    }
+
+    /// Compute capped exponential reconnect delay in milliseconds (capped at 60s).
+    pub fn reconnect_delay_for_attempt(&self, attempt: u32) -> u64 {
+        let base = self.options.reconnect_delay_ms.max(500);
+        let shift = attempt.saturating_sub(1).min(6);
+        base.saturating_mul(1u64 << shift).min(60_000)
     }
 
     /// Fetch a header by hash via HTTP (fallback)
@@ -251,52 +279,39 @@ impl LiveWebSocketIngestor {
         }))
     }
 
-    /// Run the WebSocket listener loop with reconnection
+    /// Run the WebSocket listener loop with infinite capped exponential backoff.
     async fn websocket_loop(self: Arc<Self>, live_headers: Arc<RwLock<Vec<BlockHeader>>>) {
         info!("Starting WebSocket listener for {:?}", self.options.chain);
 
-        let mut reconnect_attempts = 0;
+        let mut reconnect_attempts: u32 = 0;
 
         while self.running.load(Ordering::SeqCst) {
             match self.connect_and_listen(&live_headers).await {
-                Ok(true) => {
+                Ok((true, _)) => {
                     // Normal shutdown requested
                     info!("WebSocket listener stopped normally");
                     break;
                 }
-                Ok(false) => {
-                    // Connection lost, try to reconnect
-                    reconnect_attempts += 1;
-                    if reconnect_attempts > self.options.max_reconnect_attempts {
-                        error!("Max reconnection attempts reached");
-                        break;
+                Ok((false, received_any)) => {
+                    if received_any {
+                        reconnect_attempts = 0;
                     }
-
+                    reconnect_attempts = reconnect_attempts.saturating_add(1);
+                    let delay_ms = self.reconnect_delay_for_attempt(reconnect_attempts);
                     warn!(
-                        "WebSocket connection lost, reconnecting (attempt {})",
-                        reconnect_attempts
+                        "WebSocket connection lost, reconnecting in {}ms (attempt {})",
+                        delay_ms, reconnect_attempts
                     );
-                    tokio::time::sleep(tokio::time::Duration::from_millis(
-                        self.options.reconnect_delay_ms,
-                    ))
-                    .await;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                 }
                 Err(e) => {
-                    reconnect_attempts += 1;
+                    reconnect_attempts = reconnect_attempts.saturating_add(1);
+                    let delay_ms = self.reconnect_delay_for_attempt(reconnect_attempts);
                     error!(
-                        "WebSocket error: {}, reconnecting (attempt {})",
-                        e, reconnect_attempts
+                        "WebSocket error: {}, reconnecting in {}ms (attempt {})",
+                        e, delay_ms, reconnect_attempts
                     );
-
-                    if reconnect_attempts > self.options.max_reconnect_attempts {
-                        error!("Max reconnection attempts reached after error");
-                        break;
-                    }
-
-                    tokio::time::sleep(tokio::time::Duration::from_millis(
-                        self.options.reconnect_delay_ms,
-                    ))
-                    .await;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                 }
             }
         }
@@ -305,21 +320,31 @@ impl LiveWebSocketIngestor {
         info!("WebSocket loop terminated");
     }
 
-    /// Connect to WebSocket and listen for messages
+    /// Connect to WebSocket and listen for messages.
     ///
-    /// Returns Ok(true) if stopped normally, Ok(false) if connection lost
+    /// Returns `Ok((true, _))` if stopped normally, `Ok((false, received_any))` if connection lost.
     async fn connect_and_listen(
         &self,
         live_headers: &Arc<RwLock<Vec<BlockHeader>>>,
-    ) -> WalletResult<bool> {
+    ) -> WalletResult<(bool, bool)> {
         use futures::{SinkExt, StreamExt};
         use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         use tokio_tungstenite::tungstenite::Message;
 
         let url = self.ws_url();
         info!("Connecting to WebSocket: {}", url);
 
-        let (ws_stream, _) = connect_async(url)
+        let mut request = url.into_client_request().map_err(|e| {
+            WalletError::NetworkChain(format!("Invalid WebSocket request URL: {e}"))
+        })?;
+        if let Some(ref api_key) = self.options.api_key {
+            if let Ok(val) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(api_key) {
+                request.headers_mut().insert("woc-api-key", val);
+            }
+        }
+
+        let (ws_stream, _) = connect_async(request)
             .await
             .map_err(|e| WalletError::NetworkChain(format!("WebSocket connect failed: {e}")))?;
 
@@ -327,31 +352,44 @@ impl LiveWebSocketIngestor {
 
         let (mut write, mut read) = ws_stream.split();
 
-        // Send initial empty object to trigger connection on server
+        // Send Centrifugo/WoC v2 connect + blockHeaders channel subscription frames
         write
-            .send(Message::Text("{}".to_string()))
+            .send(Message::Text(
+                r#"{"connect":{"name":"bsv-wallet-toolbox"},"id":1}"#.to_string(),
+            ))
             .await
-            .map_err(|e| WalletError::NetworkChain(format!("WebSocket send failed: {e}")))?;
+            .map_err(|e| {
+                WalletError::NetworkChain(format!("WebSocket connect frame failed: {e}"))
+            })?;
+        write
+            .send(Message::Text(
+                r#"{"subscribe":{"channel":"blockHeaders"},"id":2}"#.to_string(),
+            ))
+            .await
+            .map_err(|e| {
+                WalletError::NetworkChain(format!("WebSocket subscribe frame failed: {e}"))
+            })?;
 
         let mut last_message_time = std::time::Instant::now();
         let idle_timeout = std::time::Duration::from_millis(self.options.idle_timeout_ms);
         let ping_interval = std::time::Duration::from_millis(self.options.ping_interval_ms);
         let mut last_ping_time = std::time::Instant::now();
+        let mut received_any = false;
 
         loop {
             // Check if we should stop
             if !self.running.load(Ordering::SeqCst) {
                 info!("Stop signal received, closing WebSocket");
                 let _ = write.close().await;
-                return Ok(true);
+                return Ok((true, received_any));
             }
 
             // Send ping if needed
             if last_ping_time.elapsed() > ping_interval {
                 debug!("Sending ping");
-                if write.send(Message::Text("ping".to_string())).await.is_err() {
+                if write.send(Message::Text("{}".to_string())).await.is_err() {
                     warn!("Failed to send ping");
-                    return Ok(false);
+                    return Ok((false, received_any));
                 }
                 last_ping_time = std::time::Instant::now();
             }
@@ -359,7 +397,7 @@ impl LiveWebSocketIngestor {
             // Check for idle timeout
             if last_message_time.elapsed() > idle_timeout {
                 warn!("WebSocket idle timeout");
-                return Ok(false);
+                return Ok((false, received_any));
             }
 
             // Try to receive a message with timeout
@@ -369,11 +407,11 @@ impl LiveWebSocketIngestor {
             match receive_timeout {
                 Ok(Some(Ok(message))) => {
                     last_message_time = std::time::Instant::now();
+                    received_any = true;
 
                     match message {
                         Message::Text(text) => {
                             if text.is_empty() {
-                                // Ping response
                                 continue;
                             }
 
@@ -390,27 +428,24 @@ impl LiveWebSocketIngestor {
                         }
                         Message::Close(_) => {
                             info!("WebSocket closed by server");
-                            return Ok(false);
+                            return Ok((false, received_any));
                         }
                         Message::Ping(data) => {
                             let _ = write.send(Message::Pong(data)).await;
                         }
-                        Message::Pong(_) => {
-                            // Pong received
-                        }
+                        Message::Pong(_) => {}
                         _ => {}
                     }
                 }
                 Ok(Some(Err(e))) => {
                     warn!("WebSocket receive error: {}", e);
-                    return Ok(false);
+                    return Ok((false, received_any));
                 }
                 Ok(None) => {
                     info!("WebSocket stream ended");
-                    return Ok(false);
+                    return Ok((false, received_any));
                 }
                 Err(_) => {
-                    // Timeout, continue loop
                     continue;
                 }
             }
@@ -438,7 +473,6 @@ impl LiveWebSocketIngestor {
                 5 => debug!("Subscribed to channel"),
                 6 => debug!("Subscribe confirmation received"),
                 7 => {
-                    // Data delivered or error
                     if let Some(data) = msg.get("data") {
                         if let Some(code) = data.get("code").and_then(|v| v.as_i64()) {
                             if code != 200 {
@@ -457,10 +491,12 @@ impl LiveWebSocketIngestor {
         }
 
         // Try to extract header data from nested structures:
-        // pub.data.data  or  data.data  or  message.data
+        // push.pub.data / pub.data / data.data / message.data
         let header_data = msg
-            .get("pub")
+            .get("push")
+            .and_then(|p| p.get("pub"))
             .and_then(|p| p.get("data"))
+            .or_else(|| msg.get("pub").and_then(|p| p.get("data")))
             .or_else(|| msg.get("data").and_then(|d| d.get("data")))
             .or_else(|| msg.get("message").and_then(|m| m.get("data")));
 
@@ -469,20 +505,37 @@ impl LiveWebSocketIngestor {
                 .map_err(|e| WalletError::Internal(format!("Invalid header data: {e}")))?;
 
             let header = ws_header_to_block_header(&woc_header);
+            if !crate::chaintracks::validate_block_header_pow(&header) {
+                warn!(
+                    "LiveWebSocketIngestor skipping header height={} ({}): failed PoW validation",
+                    header.height, header.hash
+                );
+                return Ok(());
+            }
+
             info!(
                 "New block from WebSocket: height={}, hash={}",
                 header.height,
-                &header.hash[..16]
+                &header.hash[..header.hash.len().min(16)]
             );
+
+            let live_header = block_header_to_live_header(header.clone());
+            if let Some(ref stor) = *self.storage.read().await {
+                if let Err(e) = stor.insert_header(live_header.clone()).await {
+                    warn!(
+                        "LiveWebSocketIngestor failed to insert header height={}: {}",
+                        header.height, e
+                    );
+                }
+            }
 
             // Add to live headers
             {
                 let mut live = live_headers.write().await;
-                live.push(header.clone());
+                live.push(header);
             }
 
             // Broadcast to subscribers
-            let live_header = block_header_to_live_header(header);
             let _ = self.sender.send(live_header);
         }
 

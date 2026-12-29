@@ -585,7 +585,15 @@ impl WalletBuilder {
             Some(provider.clone()),
             backups,
         ));
-        storage.make_available().await?;
+        let active_settings = storage.make_available().await?;
+
+        // F-11: Reject cross-chain storage mismatch (TS PR #1812 / WERR_NETWORK_CHAIN).
+        if active_settings.chain != chain {
+            return Err(WalletError::NetworkChain(format!(
+                "Active storage chain ({}) does not match configured wallet chain ({})",
+                active_settings.chain, chain
+            )));
+        }
 
         // Replicate the active store into every backup before handing the
         // wallet out. `make_available` only partitions the stores; without
@@ -626,27 +634,9 @@ impl WalletBuilder {
             None
         };
 
-        // Build WalletArgs -- wallet shares the same Arc<WalletStorageManager>.
-        let wallet_args = WalletArgs {
-            chain: chain.clone(),
-            key_deriver: key_deriver.clone(),
-            signing_provider: self.signing_provider,
-            storage: storage.clone(),
-            services: services.clone(),
-            monitor: None, // Monitor is created after wallet
-            privileged_key_manager: self.privileged_key_manager,
-            settings_manager: None,
-            lookup_resolver: self.lookup_resolver,
-        };
-
-        // Construct wallet
-        let wallet = Wallet::new(wallet_args)?;
-
         // Create AND START the Monitor (default) -- shares the same
-        // Arc<WalletStorageManager>. Started here, before the Arc wrap, so the
-        // wallet broadcasts/proves out of the box: the caller no longer needs the
-        // Arc::get_mut + start_tasks() dance every embedder used to forget (the
-        // rust-mpc#147 faucet never broadcast a single tx that way).
+        // Arc<WalletStorageManager>. Constructed before Wallet::new so
+        // `wallet.monitor` is populated immediately.
         let monitor = if self.monitor_enabled {
             if let Some(ref svc) = services {
                 let mut builder = crate::monitor::Monitor::builder()
@@ -675,6 +665,22 @@ impl WalletBuilder {
         } else {
             None
         };
+
+        // Build WalletArgs -- wallet shares the same Arc<WalletStorageManager>.
+        let wallet_args = WalletArgs {
+            chain: chain.clone(),
+            key_deriver: key_deriver.clone(),
+            signing_provider: self.signing_provider,
+            storage: storage.clone(),
+            services: services.clone(),
+            monitor: monitor.clone(),
+            privileged_key_manager: self.privileged_key_manager,
+            settings_manager: None,
+            lookup_resolver: self.lookup_resolver,
+        };
+
+        // Construct wallet
+        let wallet = Wallet::new(wallet_args)?;
 
         Ok(SetupWallet {
             wallet,

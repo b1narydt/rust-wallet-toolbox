@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use tracing::{error, info, warn};
 
+use crate::chaintracks::ChaintracksClient;
 use crate::error::{WalletError, WalletResult};
 use crate::services::traits::WalletServices;
 use crate::services::types::BlockHeader;
@@ -90,6 +91,9 @@ pub struct MonitorOptions {
     /// `WalletServices` trait exposes no config, so it is set here.
     pub arcade_url: Option<String>,
 
+    /// Optional API key (`Authorization: Bearer <key>`) for Arcade SSE endpoints.
+    pub arc_api_key: Option<String>,
+
     /// Hook called when a transaction is broadcasted.
     pub on_tx_broadcasted: Option<AsyncCallback<String>>,
 
@@ -116,6 +120,7 @@ impl Default for MonitorOptions {
             unproven_attempts_limit_main: 144,
             callback_token: None,
             arcade_url: None,
+            arc_api_key: None,
             on_tx_broadcasted: None,
             on_tx_proven: None,
             on_tx_status_changed: None,
@@ -165,11 +170,18 @@ pub struct Monitor {
     /// Network services for broadcasting and proof retrieval.
     pub services: Arc<dyn WalletServices>,
 
+    /// Optional Chaintracks client for real-time reorg subscriptions (P0-3).
+    pub chaintracks: Option<Arc<dyn ChaintracksClient>>,
+
+    /// Active Chaintracks reorg subscription ID (unsubscribed on `destroy`).
+    reorg_subscription_id: Arc<tokio::sync::Mutex<Option<String>>>,
+
     /// The chain this monitor is configured for.
     pub chain: Chain,
 
-    /// Scheduled tasks -- run by the polling loop and also by `run_task`.
-    tasks: Vec<Box<dyn WalletMonitorTask>>,
+    /// Scheduled tasks -- shared behind `Arc<Mutex>` so `stop_tasks()` preserves them
+    /// across start/stop/restart/run_once cycles (P1-2).
+    tasks: Arc<tokio::sync::Mutex<Vec<Box<dyn WalletMonitorTask>>>>,
 
     /// Other tasks -- only run by `run_task`, not by the scheduler.
     other_tasks: Vec<Box<dyn WalletMonitorTask>>,
@@ -177,9 +189,16 @@ pub struct Monitor {
     /// Flag indicating whether the polling loop is running.
     running: Arc<AtomicBool>,
 
-    /// Flag to nudge proof checking (set by processNewBlockHeader).
+    /// Wakeup notifier so `stop_tasks()` interrupts sleeps immediately (P1-2).
+    stop_notify: Arc<tokio::sync::Notify>,
+
+    /// Flag to nudge proof checking (set by processNewBlockHeader / TaskNewHeader / TaskArcSse).
     /// Shared with TaskCheckForProofs.
     pub check_now: Arc<AtomicBool>,
+
+    /// Flag to nudge no-send proof checking (set by TaskNewHeader / processNewBlockHeader).
+    /// Shared with TaskCheckNoSends (P1-9).
+    pub check_no_sends_now: Arc<AtomicBool>,
 
     /// Shared last header height for max acceptable height guard.
     /// u32::MAX is the sentinel for "no height known".
@@ -200,6 +219,19 @@ pub struct Monitor {
 
     /// Whether async_setup needs to run on first iteration.
     run_async_setup: bool,
+}
+
+/// Run one task's `async_setup()` with PANIC ISOLATION (P1-3).
+async fn run_async_setup_isolated(
+    task: &mut Box<dyn WalletMonitorTask>,
+) -> Result<(), crate::error::WalletError> {
+    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(task.async_setup())).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::error::WalletError::Internal(format!(
+            "monitor task {} asyncSetup PANICKED — isolated; the monitor loop continues",
+            task.name()
+        ))),
+    }
 }
 
 /// Run one monitor task with PANIC ISOLATION (F3, monitor parity audit
@@ -224,20 +256,42 @@ async fn run_task_isolated(
 /// A task may commit part of its work before returning an error, and monitor
 /// event logging itself writes storage, so the barrier intentionally runs only
 /// after both have completed.
+///
+/// Panics inside `callback` (sync or async) are isolated and retried with
+/// backoff, and `stop_notify` interrupts backoff sleeps immediately.
 async fn await_after_task(
     callback: &AsyncResultCallback<String>,
     task_name: &str,
     running: &Arc<AtomicBool>,
+    stop_notify: &Arc<tokio::sync::Notify>,
 ) -> bool {
     let mut retry_delay_secs = 1_u64;
     while running.load(Ordering::SeqCst) {
-        match callback(task_name.to_owned()).await {
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(task_name.to_owned())
+        })) {
+            Ok(fut) => {
+                match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(WalletError::Internal(format!(
+                        "after_task callback PANICKED after {task_name}"
+                    ))),
+                }
+            }
+            Err(_) => Err(WalletError::Internal(format!(
+                "after_task callback constructor PANICKED after {task_name}"
+            ))),
+        };
+        match outcome {
             Ok(()) => return true,
             Err(e) => {
                 error!(
                     "monitor after_task callback failed after {task_name}: {e}; retrying in {retry_delay_secs}s"
                 );
-                tokio::time::sleep(tokio::time::Duration::from_secs(retry_delay_secs)).await;
+                tokio::select! {
+                    _ = stop_notify.notified() => return false,
+                    _ = tokio::time::sleep(tokio::time::Duration::from_secs(retry_delay_secs)) => {}
+                }
                 retry_delay_secs = retry_delay_secs.saturating_mul(2).min(5);
             }
         }
@@ -273,110 +327,202 @@ pub fn default_purge_params() -> PurgeParams {
     }
 }
 
+/// Subscribe `deactivated_headers` to reorg events from `chaintracks` if not already subscribed.
+async fn ensure_chaintracks_reorg_subscription(
+    chaintracks: &Arc<dyn ChaintracksClient>,
+    deactivated_headers: &Arc<tokio::sync::Mutex<Vec<DeactivatedHeader>>>,
+    reorg_subscription_id: &Arc<tokio::sync::Mutex<Option<String>>>,
+) -> WalletResult<()> {
+    let mut sub_guard = reorg_subscription_id.lock().await;
+    if sub_guard.is_some() {
+        return Ok(());
+    }
+    let queue = deactivated_headers.clone();
+    let sub_id = chaintracks
+        .subscribe_reorgs(Box::new(move |event| {
+            let now = now_msecs();
+            let headers: Vec<DeactivatedHeader> = event
+                .deactivated_headers
+                .into_iter()
+                .map(|h| DeactivatedHeader {
+                    when_msecs: now,
+                    tries: 0,
+                    header: BlockHeader {
+                        version: h.version,
+                        previous_hash: h.previous_hash,
+                        merkle_root: h.merkle_root,
+                        time: h.time,
+                        bits: h.bits,
+                        nonce: h.nonce,
+                        height: h.height,
+                        hash: h.hash,
+                    },
+                })
+                .collect();
+            if !headers.is_empty() {
+                if let Ok(mut guard) = queue.try_lock() {
+                    guard.extend(headers);
+                } else {
+                    let q = queue.clone();
+                    tokio::spawn(async move {
+                        let mut guard = q.lock().await;
+                        guard.extend(headers);
+                    });
+                }
+            }
+        }))
+        .await?;
+    *sub_guard = Some(sub_id);
+    Ok(())
+}
+
 impl Monitor {
     /// Returns a new MonitorBuilder for fluent construction.
     pub fn builder() -> MonitorBuilder {
         MonitorBuilder::new()
     }
 
+    /// Explicitly subscribe to Chaintracks reorg events (also called automatically by `start_tasks`).
+    pub async fn subscribe_chaintracks(&self) -> WalletResult<()> {
+        if let Some(ref ct) = self.chaintracks {
+            ensure_chaintracks_reorg_subscription(
+                ct,
+                &self.deactivated_headers,
+                &self.reorg_subscription_id,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Start the polling loop in a background tokio task.
     ///
     /// Validates that the monitor is not already running, then spawns the loop.
+    /// Tasks are preserved behind an `Arc<Mutex<_>>` so calling `stop_tasks()`
+    /// followed by `start_tasks()`, `run_once()`, or `run_task()` works cleanly (P1-2).
     pub fn start_tasks(&mut self) -> WalletResult<()> {
-        if self.running.load(Ordering::SeqCst) {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return Err(WalletError::BadRequest(
                 "monitor tasks are already running".to_string(),
             ));
         }
 
-        self.running.store(true, Ordering::SeqCst);
         self.run_async_setup = true;
 
-        // Move task state into the spawned future.
-        // We need to take ownership of tasks for the spawn.
         let running = self.running.clone();
-        let _check_now = self.check_now.clone();
-        let _deactivated_headers = self.deactivated_headers.clone();
+        let stop_notify = self.stop_notify.clone();
+        let tasks = self.tasks.clone();
         let task_run_wait_msecs = self.options.task_run_wait_msecs;
         let after_task = self.options.after_task.clone();
-
-        // Take tasks out of self for the spawned future.
-        // They will be returned when stop_tasks is called.
-        let mut tasks: Vec<Box<dyn WalletMonitorTask>> = std::mem::take(&mut self.tasks);
         let storage = self.storage.clone();
+        let chaintracks = self.chaintracks.clone();
+        let deactivated_headers = self.deactivated_headers.clone();
+        let reorg_subscription_id = self.reorg_subscription_id.clone();
 
         let handle = tokio::spawn(async move {
             // Ensure the monitor's storage manager is initialized before tasks run.
-            // Tasks created by the builder get fresh WalletStorageManager clones that
-            // need make_available() before they can query the database.
             if let Err(e) = storage.make_available().await {
                 warn!("Monitor storage make_available failed: {e}");
             }
 
-            // First iteration: run async_setup on all tasks
-            for task in tasks.iter_mut() {
-                if !running.load(Ordering::SeqCst) {
-                    break;
+            // Subscribe to Chaintracks reorg notifications if configured (P0-3).
+            if let Some(ref ct) = chaintracks {
+                if let Err(e) = ensure_chaintracks_reorg_subscription(
+                    ct,
+                    &deactivated_headers,
+                    &reorg_subscription_id,
+                )
+                .await
+                {
+                    warn!("Monitor chaintracks subscribe_reorgs failed: {e}");
                 }
-                if let Err(e) = task.async_setup().await {
-                    let details = format!("monitor task {} asyncSetup error: {}", task.name(), e);
-                    warn!("{}", details);
-                    let _ = log_event(&storage, "error0", &details).await;
+            }
+
+            // First iteration: run async_setup on all tasks with panic isolation (P1-3)
+            {
+                let mut guard = tasks.lock().await;
+                for task in guard.iter_mut() {
+                    if !running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Err(e) = run_async_setup_isolated(task).await {
+                        let details =
+                            format!("monitor task {} asyncSetup error: {}", task.name(), e);
+                        warn!("{}", details);
+                        let _ = log_event(&storage, "error0", &details).await;
+                    }
                 }
             }
 
             // Main polling loop
             while running.load(Ordering::SeqCst) {
-                let now = now_msecs();
+                {
+                    let mut guard = tasks.lock().await;
+                    let now = now_msecs();
 
-                // Collect indices of triggered tasks
-                let mut triggered_indices = Vec::new();
-                for (i, task) in tasks.iter_mut().enumerate() {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        task.trigger(now)
-                    })) {
-                        Ok(should_run) => {
-                            if should_run {
-                                triggered_indices.push(i);
+                    // Collect indices of triggered tasks with panic isolation
+                    let mut triggered_indices = Vec::new();
+                    for (i, task) in guard.iter_mut().enumerate() {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            task.trigger(now)
+                        })) {
+                            Ok(should_run) => {
+                                if should_run {
+                                    triggered_indices.push(i);
+                                }
+                            }
+                            Err(_) => {
+                                let details =
+                                    format!("monitor task {} trigger panicked", task.name());
+                                error!("{}", details);
+                                let _ = log_event(&storage, "error0", &details).await;
                             }
                         }
-                        Err(_) => {
-                            let details = format!("monitor task {} trigger panicked", task.name());
-                            error!("{}", details);
-                            let _ = log_event(&storage, "error0", &details).await;
-                        }
                     }
-                }
 
-                // Run triggered tasks sequentially
-                for idx in triggered_indices {
-                    if !running.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let task = &mut tasks[idx];
-                    match run_task_isolated(task).await {
-                        Ok(log) => {
-                            if !log.is_empty() {
-                                info!("Task {} {}", task.name(), truncate_log(&log, 1024));
-                                let _ = log_event(&storage, task.name(), &log).await;
-                            }
-                        }
-                        Err(e) => {
-                            let details =
-                                format!("monitor task {} runTask error: {}", task.name(), e);
-                            error!("{}", details);
-                            let _ = log_event(&storage, "error1", &details).await;
-                        }
-                    }
-                    if let Some(ref callback) = after_task {
-                        if !await_after_task(callback, task.name(), &running).await {
+                    // Run triggered tasks sequentially
+                    for idx in triggered_indices {
+                        if !running.load(Ordering::SeqCst) {
                             break;
                         }
+                        let task = &mut guard[idx];
+                        match run_task_isolated(task).await {
+                            Ok(log) => {
+                                if !log.is_empty() {
+                                    info!("Task {} {}", task.name(), truncate_log(&log, 1024));
+                                    let _ = log_event(&storage, task.name(), &log).await;
+                                }
+                            }
+                            Err(e) => {
+                                let details =
+                                    format!("monitor task {} runTask error: {}", task.name(), e);
+                                error!("{}", details);
+                                let _ = log_event(&storage, "error1", &details).await;
+                            }
+                        }
+                        if let Some(ref callback) = after_task {
+                            if !await_after_task(callback, task.name(), &running, &stop_notify)
+                                .await
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
 
-                // Sleep before next iteration
-                tokio::time::sleep(tokio::time::Duration::from_millis(task_run_wait_msecs)).await;
+                if !running.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                // Interruptible sleep before next iteration (P1-2)
+                tokio::select! {
+                    _ = stop_notify.notified() => break,
+                    _ = tokio::time::sleep(tokio::time::Duration::from_millis(task_run_wait_msecs)) => {}
+                }
             }
 
             info!("Monitor polling loop stopped");
@@ -386,27 +532,38 @@ impl Monitor {
         Ok(())
     }
 
-    /// Stop the polling loop and wait for it to complete.
+    /// Stop the polling loop immediately and wait for it to complete.
+    ///
+    /// Tasks remain intact so `start_tasks()`, `run_once()`, or `run_task()`
+    /// can be called again cleanly after stopping (P1-2).
     pub async fn stop_tasks(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.await;
         }
     }
 
-    /// Destroy the monitor: stops tasks and cleans up subscriptions.
+    /// Destroy the monitor: stops tasks and unsubscribes from Chaintracks reorgs.
     pub async fn destroy(&mut self) {
         self.stop_tasks().await;
-        // Future: unsubscribe from chaintracks events if subscribed.
+        if let Some(ref ct) = self.chaintracks {
+            let sub_id = self.reorg_subscription_id.lock().await.take();
+            if let Some(id) = sub_id {
+                let _ = ct.unsubscribe(&id).await;
+            }
+        }
     }
 
     /// Run one iteration of the polling loop (for testing).
     ///
-    /// Runs async_setup on first call, then triggers and runs tasks once.
+    /// Runs async_setup on first call, then triggers and runs tasks once with
+    /// full panic isolation on `async_setup`, `trigger`, and `run_task` (P1-3).
     pub async fn run_once(&mut self) -> WalletResult<()> {
+        let mut guard = self.tasks.lock().await;
         if self.run_async_setup {
-            for task in self.tasks.iter_mut() {
-                if let Err(e) = task.async_setup().await {
+            for task in guard.iter_mut() {
+                if let Err(e) = run_async_setup_isolated(task).await {
                     let details = format!("monitor task {} asyncSetup error: {}", task.name(), e);
                     warn!("{}", details);
                     let _ = log_event(&self.storage, "error0", &details).await;
@@ -417,17 +574,26 @@ impl Monitor {
 
         let now = now_msecs();
 
-        // Collect triggered tasks
+        // Collect triggered tasks with panic isolation
         let mut triggered_indices = Vec::new();
-        for (i, task) in self.tasks.iter_mut().enumerate() {
-            if task.trigger(now) {
-                triggered_indices.push(i);
+        for (i, task) in guard.iter_mut().enumerate() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task.trigger(now))) {
+                Ok(should_run) => {
+                    if should_run {
+                        triggered_indices.push(i);
+                    }
+                }
+                Err(_) => {
+                    let details = format!("monitor task {} trigger panicked", task.name());
+                    error!("{}", details);
+                    let _ = log_event(&self.storage, "error0", &details).await;
+                }
             }
         }
 
         // Run triggered tasks
         for idx in triggered_indices {
-            let task = &mut self.tasks[idx];
+            let task = &mut guard[idx];
             match run_task_isolated(task).await {
                 Ok(log) => {
                     if !log.is_empty() {
@@ -449,17 +615,20 @@ impl Monitor {
     /// Run a specific task by name (from _tasks or _otherTasks).
     pub async fn run_task(&mut self, name: &str) -> WalletResult<String> {
         // Search in scheduled tasks first
-        for task in self.tasks.iter_mut() {
-            if task.name() == name {
-                task.async_setup().await?;
-                return task.run_task().await;
+        {
+            let mut guard = self.tasks.lock().await;
+            for task in guard.iter_mut() {
+                if task.name() == name {
+                    run_async_setup_isolated(task).await?;
+                    return run_task_isolated(task).await;
+                }
             }
         }
         // Search in other tasks
         for task in self.other_tasks.iter_mut() {
             if task.name() == name {
-                task.async_setup().await?;
-                return task.run_task().await;
+                run_async_setup_isolated(task).await?;
+                return run_task_isolated(task).await;
             }
         }
         Err(WalletError::InvalidParameter {
@@ -470,15 +639,16 @@ impl Monitor {
 
     /// Process a new block header event received from Chaintracks.
     ///
-    /// Stores the header and nudges the proof checker to try again.
+    /// Stores the header and nudges both `TaskCheckForProofs` and `TaskCheckNoSends`.
     pub fn process_new_block_header(&mut self, header: BlockHeader) {
         // Update the shared last header height for the max acceptable height guard.
         self.last_new_header_height
             .store(header.height, Ordering::SeqCst);
         self.last_new_header = Some(header);
         self.last_new_header_when = Some(now_msecs());
-        // Nudge the proof checker to try again.
+        // Nudge the proof checkers to try again.
         self.check_now.store(true, Ordering::SeqCst);
+        self.check_no_sends_now.store(true, Ordering::SeqCst);
     }
 
     /// Process a reorg event received from Chaintracks.
@@ -543,20 +713,28 @@ impl Monitor {
     }
 
     /// Add a task to the scheduled task list.
+    ///
+    /// Returns an error if the monitor is currently executing a tick or if a
+    /// task with the same name already exists.
     pub fn add_task(&mut self, task: Box<dyn WalletMonitorTask>) -> WalletResult<()> {
+        let mut guard = self.tasks.try_lock().map_err(|_| {
+            WalletError::BadRequest("cannot add task while monitor is executing".to_string())
+        })?;
         let name = task.name().to_string();
-        if self.tasks.iter().any(|t| t.name() == name) {
+        if guard.iter().any(|t| t.name() == name) {
             return Err(WalletError::BadRequest(format!(
                 "task {name} has already been added"
             )));
         }
-        self.tasks.push(task);
+        guard.push(task);
         Ok(())
     }
 
     /// Remove a task from the scheduled task list by name.
     pub fn remove_task(&mut self, name: &str) {
-        self.tasks.retain(|t| t.name() != name);
+        if let Ok(mut guard) = self.tasks.try_lock() {
+            guard.retain(|t| t.name() != name);
+        }
     }
 }
 
@@ -567,7 +745,7 @@ impl Monitor {
 /// Fluent builder for constructing a Monitor instance.
 ///
 /// Required fields: chain, storage, services.
-/// Optional: task presets, individual tasks, callback hooks.
+/// Optional: chaintracks, task presets, individual tasks, callback hooks.
 ///
 /// # Example
 ///
@@ -593,6 +771,7 @@ pub struct MonitorBuilder {
     chain: Option<Chain>,
     storage: Option<Arc<WalletStorageManager>>,
     services: Option<Arc<dyn WalletServices>>,
+    chaintracks: Option<Arc<dyn ChaintracksClient>>,
     options: MonitorOptions,
     default_tasks: bool,
     multi_user_tasks: bool,
@@ -606,6 +785,7 @@ impl MonitorBuilder {
             chain: None,
             storage: None,
             services: None,
+            chaintracks: None,
             options: MonitorOptions::default(),
             default_tasks: false,
             multi_user_tasks: false,
@@ -632,6 +812,12 @@ impl MonitorBuilder {
         self
     }
 
+    /// Set an optional Chaintracks client to subscribe for real-time reorg notifications (P0-3).
+    pub fn chaintracks(mut self, chaintracks: Arc<dyn ChaintracksClient>) -> Self {
+        self.chaintracks = Some(chaintracks);
+        self
+    }
+
     /// Set the task run wait interval in milliseconds.
     pub fn task_run_wait_msecs(mut self, msecs: u64) -> Self {
         self.options.task_run_wait_msecs = msecs;
@@ -653,6 +839,12 @@ impl MonitorBuilder {
     /// Stable callback token matching the `X-CallbackToken` sent on broadcast.
     pub fn callback_token(mut self, token: String) -> Self {
         self.options.callback_token = Some(token);
+        self
+    }
+
+    /// Optional API key (`Authorization: Bearer <key>`) for Arcade SSE endpoints.
+    pub fn arc_api_key(mut self, api_key: String) -> Self {
+        self.options.arc_api_key = Some(api_key);
         self
     }
 
@@ -735,6 +927,7 @@ impl MonitorBuilder {
 
         // Shared state for task coordination
         let check_now = Arc::new(AtomicBool::new(false));
+        let check_no_sends_now = Arc::new(AtomicBool::new(false));
         let last_new_header_height = Arc::new(AtomicU32::new(u32::MAX));
         let deactivated_headers: Arc<tokio::sync::Mutex<Vec<DeactivatedHeader>>> =
             Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -745,8 +938,8 @@ impl MonitorBuilder {
 
         // Unproven attempt limits based on chain
         let unproven_limit = match chain {
-            Chain::Test => self.options.unproven_attempts_limit_test,
-            _ => self.options.unproven_attempts_limit_main,
+            Chain::Main => self.options.unproven_attempts_limit_main,
+            _ => self.options.unproven_attempts_limit_test,
         };
 
         // Build task list based on preset.
@@ -760,12 +953,16 @@ impl MonitorBuilder {
             ));
 
             // -- Plan 02 tasks --
-            tasks.push(Box::new(tasks::task_new_header::TaskNewHeader::new(
-                make_storage(&storage),
-                services.clone(),
-                check_now.clone(),
-                last_new_header_height.clone(),
-            )));
+            tasks.push(Box::new(
+                tasks::task_new_header::TaskNewHeader::new(
+                    make_storage(&storage),
+                    services.clone(),
+                    check_now.clone(),
+                    last_new_header_height.clone(),
+                )
+                .with_check_no_sends_now(check_no_sends_now.clone())
+                .with_deactivated_headers(deactivated_headers.clone()),
+            ));
             tasks.push(Box::new(tasks::task_send_waiting::TaskSendWaiting::new(
                 make_storage(&storage),
                 services.clone(),
@@ -783,13 +980,16 @@ impl MonitorBuilder {
                     last_new_header_height.clone(),
                 ),
             ));
-            tasks.push(Box::new(tasks::task_check_no_sends::TaskCheckNoSends::new(
-                make_storage(&storage),
-                services.clone(),
-                chain.clone(),
-                unproven_limit,
-                last_new_header_height.clone(),
-            )));
+            tasks.push(Box::new(
+                tasks::task_check_no_sends::TaskCheckNoSends::new(
+                    make_storage(&storage),
+                    services.clone(),
+                    chain.clone(),
+                    unproven_limit,
+                    last_new_header_height.clone(),
+                )
+                .with_check_now(check_no_sends_now.clone()),
+            ));
             tasks.push(Box::new(
                 tasks::task_fail_abandoned::TaskFailAbandoned::new(
                     make_storage(&storage),
@@ -800,9 +1000,10 @@ impl MonitorBuilder {
                 make_storage(&storage),
                 services.clone(),
             )));
-            tasks.push(Box::new(tasks::task_review_status::TaskReviewStatus::new(
-                make_storage(&storage),
-            )));
+            tasks.push(Box::new(
+                tasks::task_review_status::TaskReviewStatus::new(make_storage(&storage))
+                    .with_services(services.clone()),
+            ));
             tasks.push(Box::new(
                 tasks::task_review_double_spends::TaskReviewDoubleSpends::new(
                     make_storage(&storage),
@@ -826,13 +1027,17 @@ impl MonitorBuilder {
 
             // Default tasks preset includes ARC SSE and SyncWhenIdle
             if self.default_tasks {
-                tasks.push(Box::new(tasks::task_arc_sse::TaskArcSse::new(
-                    make_storage(&storage),
-                    services.clone(),
-                    self.options.callback_token.clone(),
-                    self.options.arcade_url.clone(),
-                    self.options.on_tx_status_changed.clone(),
-                )));
+                tasks.push(Box::new(
+                    tasks::task_arc_sse::TaskArcSse::new(
+                        make_storage(&storage),
+                        services.clone(),
+                        self.options.callback_token.clone(),
+                        self.options.arcade_url.clone(),
+                        self.options.on_tx_status_changed.clone(),
+                    )
+                    .with_arc_api_key(self.options.arc_api_key.clone())
+                    .with_check_now(check_now.clone()),
+                ));
                 tasks.push(Box::new(tasks::task_sync_when_idle::TaskSyncWhenIdle::new()));
             }
 
@@ -855,11 +1060,15 @@ impl MonitorBuilder {
             options: self.options,
             storage,
             services,
+            chaintracks: self.chaintracks,
+            reorg_subscription_id: Arc::new(tokio::sync::Mutex::new(None)),
             chain,
-            tasks,
+            tasks: Arc::new(tokio::sync::Mutex::new(tasks)),
             other_tasks: Vec::new(),
             running: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
             check_now,
+            check_no_sends_now,
             last_new_header_height,
             last_new_header: None,
             last_new_header_when: None,
@@ -1125,10 +1334,52 @@ mod tests {
             })
         });
         let running = Arc::new(AtomicBool::new(true));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
 
-        assert!(await_after_task(&callback, "test-task", &running).await);
+        assert!(await_after_task(&callback, "test-task", &running, &stop_notify).await);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn panicking_async_setup_and_after_task_are_isolated() {
+        struct PanicSetupTask;
+        #[async_trait::async_trait]
+        impl WalletMonitorTask for PanicSetupTask {
+            async fn async_setup(&mut self) -> crate::WalletResult<()> {
+                panic!("setup boom");
+            }
+            fn trigger(&mut self, _now: u64) -> bool {
+                false
+            }
+            async fn run_task(&mut self) -> crate::WalletResult<String> {
+                Ok(String::new())
+            }
+            fn name(&self) -> &'static str {
+                "PanicSetupTask"
+            }
+        }
+        let mut task: Box<dyn WalletMonitorTask> = Box::new(PanicSetupTask);
+        let err = run_async_setup_isolated(&mut task)
+            .await
+            .expect_err("async_setup panic must surface as Err");
+        assert!(err.to_string().contains("PANICKED"), "got: {err}");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let callback: AsyncResultCallback<String> = Arc::new(move |_| {
+            let attempts = Arc::clone(&attempts_cb);
+            Box::pin(async move {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("after_task boom");
+                }
+                Ok(())
+            })
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+        assert!(await_after_task(&callback, "test-task", &running, &stop_notify).await);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

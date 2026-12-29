@@ -90,7 +90,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!("UPDATE users SET {} WHERE userId = ?", sets.join(", "));
             binds.push(BindVal::Int64(id));
@@ -148,7 +148,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE certificates SET {} WHERE certificateId = ?",
@@ -182,7 +182,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE certificate_fields SET {} WHERE certificateId = ? AND fieldName = ?",
@@ -228,7 +228,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE commissions SET {} WHERE commissionId = ?",
@@ -257,7 +257,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!("UPDATE monitor_events SET {} WHERE id = ?", sets.join(", "));
             binds.push(BindVal::Int64(id));
@@ -299,7 +299,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE output_baskets SET {} WHERE basketId = ?",
@@ -336,7 +336,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE output_tags SET {} WHERE outputTagId = ?",
@@ -366,7 +366,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE output_tags_map SET {} WHERE outputId = ? AND outputTagId = ?",
@@ -393,7 +393,9 @@ mod sqlite_impl {
                 sets.push("transactionId = ?");
                 binds.push(BindVal::Int64(*v));
             }
-            if let Some(v) = &update.basket_id {
+            if update.clear_basket_id {
+                sets.push("basketId = NULL");
+            } else if let Some(v) = &update.basket_id {
                 if *v == 0 {
                     // Convention: basket_id=0 means "clear to NULL" (no basket),
                     // same as the spent_by=0 convention below. 0 is never a real
@@ -440,7 +442,7 @@ mod sqlite_impl {
                 sets.push("senderIdentityKey = ?");
                 binds.push(BindVal::String(v.clone()));
             }
-            if update.spendable == Some(true) {
+            if update.clear_spent_by || update.spendable == Some(true) {
                 // A spendable output cannot retain an allocation claim. Keep
                 // this invariant at the shared update boundary as well as in
                 // the guarded release primitive below.
@@ -467,6 +469,14 @@ mod sqlite_impl {
                 sets.push("customInstructions = ?");
                 binds.push(BindVal::String(v.clone()));
             }
+            if let Some(v) = &update.derivation_prefix {
+                sets.push("derivationPrefix = ?");
+                binds.push(BindVal::String(v.clone()));
+            }
+            if let Some(v) = &update.derivation_suffix {
+                sets.push("derivationSuffix = ?");
+                binds.push(BindVal::String(v.clone()));
+            }
             if let Some(v) = &update.script_length {
                 sets.push("scriptLength = ?");
                 binds.push(BindVal::Int64(*v));
@@ -486,7 +496,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!("UPDATE outputs SET {} WHERE outputId = ?", sets.join(", "));
             binds.push(BindVal::Int64(id));
@@ -506,7 +516,7 @@ mod sqlite_impl {
 
             let placeholders = vec!["?"; output_ids.len()].join(", ");
             let sql = format!(
-                "UPDATE outputs SET spendable = ?, spentBy = ?, updated_at = datetime('now') \
+                "UPDATE outputs SET spendable = ?, spentBy = ?, updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now') \
                  WHERE outputId IN ({placeholders}) AND spendable = ? AND spentBy IS NULL \
                  AND userId = ?"
             );
@@ -531,7 +541,7 @@ mod sqlite_impl {
 
             let placeholders = vec!["?"; output_ids.len()].join(", ");
             let sql = format!(
-                "UPDATE outputs SET spendable = ?, spentBy = NULL, updated_at = datetime('now') \
+                "UPDATE outputs SET spendable = ?, spentBy = NULL, updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now') \
                  WHERE outputId IN ({placeholders}) AND (spentBy = ? OR spentBy IS NULL)"
             );
             let mut binds = Vec::with_capacity(output_ids.len() + 2);
@@ -561,6 +571,18 @@ mod sqlite_impl {
                 sets.push("blockHash = ?");
                 binds.push(BindVal::String(v.clone()));
             }
+            if let Some(v) = &update.merkle_path {
+                sets.push("merklePath = ?");
+                binds.push(BindVal::Bytes(v.clone()));
+            }
+            if let Some(v) = &update.merkle_root {
+                sets.push("merkleRoot = ?");
+                binds.push(BindVal::String(v.clone()));
+            }
+            if let Some(v) = &update.index {
+                sets.push("\"index\" = ?");
+                binds.push(BindVal::Int64(*v));
+            }
             match &update.updated_at {
                 Some(v) => {
                     sets.push("updated_at = ?");
@@ -568,7 +590,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE proven_txs SET {} WHERE provenTxId = ?",
@@ -614,6 +636,10 @@ mod sqlite_impl {
                 sets.push("history = ?");
                 binds.push(BindVal::String(v.clone()));
             }
+            if let Some(v) = &update.notify {
+                sets.push("notify = ?");
+                binds.push(BindVal::String(v.clone()));
+            }
             match &update.updated_at {
                 Some(v) => {
                     sets.push("updated_at = ?");
@@ -621,7 +647,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE proven_tx_reqs SET {} WHERE provenTxReqId = ?",
@@ -661,7 +687,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             // Settings has no PK -- update all rows
             let sql = format!("UPDATE settings SET {}", sets.join(", "));
@@ -731,7 +757,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE transactions SET {} WHERE transactionId = ?",
@@ -768,7 +794,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE tx_labels SET {} WHERE txLabelId = ?",
@@ -798,7 +824,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE tx_labels_map SET {} WHERE transactionId = ? AND txLabelId = ?",
@@ -856,7 +882,7 @@ mod sqlite_impl {
                         v.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
                     ));
                 }
-                None => sets.push("updated_at = datetime('now')"),
+                None => sets.push("updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')"),
             }
             let sql = format!(
                 "UPDATE sync_states SET {} WHERE syncStateId = ?",
@@ -1357,7 +1383,9 @@ macro_rules! impl_update_methods {
                         sets.push(format!("{} = {}", qc("transactionId"), ph(idx)));
                         binds.push(BindVal::Int64(*v));
                     }
-                    if let Some(v) = &update.basket_id {
+                    if update.clear_basket_id {
+                        sets.push(format!("{} = NULL", qc("basketId")));
+                    } else if let Some(v) = &update.basket_id {
                         if *v == 0 {
                             // Convention: basket_id=0 means "clear to NULL" (no basket),
                             // same as the spent_by=0 convention below.
@@ -1413,7 +1441,7 @@ macro_rules! impl_update_methods {
                         sets.push(format!("{} = {}", qc("senderIdentityKey"), ph(idx)));
                         binds.push(BindVal::String(v.clone()));
                     }
-                    if update.spendable == Some(true) {
+                    if update.clear_spent_by || update.spendable == Some(true) {
                         // A spendable output cannot retain an allocation claim.
                         sets.push(format!("{} = NULL", qc("spentBy")));
                     } else if let Some(v) = &update.spent_by {
@@ -1439,6 +1467,16 @@ macro_rules! impl_update_methods {
                     if let Some(v) = &update.custom_instructions {
                         idx += 1;
                         sets.push(format!("{} = {}", qc("customInstructions"), ph(idx)));
+                        binds.push(BindVal::String(v.clone()));
+                    }
+                    if let Some(v) = &update.derivation_prefix {
+                        idx += 1;
+                        sets.push(format!("{} = {}", qc("derivationPrefix"), ph(idx)));
+                        binds.push(BindVal::String(v.clone()));
+                    }
+                    if let Some(v) = &update.derivation_suffix {
+                        idx += 1;
+                        sets.push(format!("{} = {}", qc("derivationSuffix"), ph(idx)));
                         binds.push(BindVal::String(v.clone()));
                     }
                     if let Some(v) = &update.script_length {
@@ -1585,6 +1623,21 @@ macro_rules! impl_update_methods {
                         sets.push(format!("{} = {}", qc("blockHash"), ph(idx)));
                         binds.push(BindVal::String(v.clone()));
                     }
+                    if let Some(v) = &update.merkle_path {
+                        idx += 1;
+                        sets.push(format!("{} = {}", qc("merklePath"), ph(idx)));
+                        binds.push(BindVal::Bytes(v.clone()));
+                    }
+                    if let Some(v) = &update.merkle_root {
+                        idx += 1;
+                        sets.push(format!("{} = {}", qc("merkleRoot"), ph(idx)));
+                        binds.push(BindVal::String(v.clone()));
+                    }
+                    if let Some(v) = &update.index {
+                        idx += 1;
+                        sets.push(format!("{} = {}", qc("index"), ph(idx)));
+                        binds.push(BindVal::Int64(*v));
+                    }
                     match &update.updated_at {
                         Some(v) => {
                             idx += 1;
@@ -1646,6 +1699,11 @@ macro_rules! impl_update_methods {
                     if let Some(v) = &update.history {
                         idx += 1;
                         sets.push(format!("{} = {}", qc("history"), ph(idx)));
+                        binds.push(BindVal::String(v.clone()));
+                    }
+                    if let Some(v) = &update.notify {
+                        idx += 1;
+                        sets.push(format!("{} = {}", qc("notify"), ph(idx)));
                         binds.push(BindVal::String(v.clone()));
                     }
                     match &update.updated_at {

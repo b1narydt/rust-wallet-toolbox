@@ -70,8 +70,8 @@ mod sqlite_impl {
         ) -> WalletResult<i64> {
             let sql = "INSERT INTO users (created_at, updated_at, identityKey, activeStorage) \
                        VALUES (?, ?, ?, ?)";
-            let created = user.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = user.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = user.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = user.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert!(
                 self,
                 sql,
@@ -91,8 +91,8 @@ mod sqlite_impl {
             let sql = "INSERT INTO certificates (created_at, updated_at, userId, `type`, \
                        serialNumber, certifier, subject, verifier, revocationOutpoint, \
                        signature, isDeleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            let created = cert.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = cert.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = cert.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = cert.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert!(
                 self,
                 sql,
@@ -118,8 +118,8 @@ mod sqlite_impl {
         ) -> WalletResult<()> {
             let sql = "INSERT INTO certificate_fields (created_at, updated_at, userId, \
                        certificateId, fieldName, fieldValue, masterKey) VALUES (?, ?, ?, ?, ?, ?, ?)";
-            let created = field.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = field.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = field.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = field.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert_no_id!(
                 self,
                 sql,
@@ -143,11 +143,11 @@ mod sqlite_impl {
                        satoshis, keyOffset, isRedeemed, lockingScript) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
             let created = commission
                 .created_at
-                .format("%Y-%m-%d %H:%M:%S")
+                .format("%Y-%m-%d %H:%M:%S%.3f")
                 .to_string();
             let updated = commission
                 .updated_at
-                .format("%Y-%m-%d %H:%M:%S")
+                .format("%Y-%m-%d %H:%M:%S%.3f")
                 .to_string();
             exec_insert!(
                 self,
@@ -171,8 +171,8 @@ mod sqlite_impl {
         ) -> WalletResult<i64> {
             let sql = "INSERT INTO monitor_events (created_at, updated_at, event, details) \
                        VALUES (?, ?, ?, ?)";
-            let created = event.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = event.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = event.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = event.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert!(
                 self,
                 sql,
@@ -192,8 +192,14 @@ mod sqlite_impl {
             let sql = "INSERT INTO output_baskets (created_at, updated_at, userId, name, \
                        numberOfDesiredUTXOs, minimumDesiredUTXOValue, isDeleted) \
                        VALUES (?, ?, ?, ?, ?, ?, ?)";
-            let created = basket.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = basket.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = basket
+                .created_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let updated = basket
+                .updated_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
             exec_insert!(
                 self,
                 sql,
@@ -215,8 +221,8 @@ mod sqlite_impl {
         ) -> WalletResult<i64> {
             let sql = "INSERT INTO output_tags (created_at, updated_at, userId, tag, isDeleted) \
                        VALUES (?, ?, ?, ?, ?)";
-            let created = tag.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = tag.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = tag.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = tag.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert!(
                 self,
                 sql,
@@ -237,8 +243,14 @@ mod sqlite_impl {
             let sql =
                 "INSERT INTO output_tags_map (created_at, updated_at, outputTagId, outputId, \
                        isDeleted) VALUES (?, ?, ?, ?, ?)";
-            let created = tag_map.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = tag_map.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = tag_map
+                .created_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let updated = tag_map
+                .updated_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
             exec_insert_no_id!(
                 self,
                 sql,
@@ -262,8 +274,14 @@ mod sqlite_impl {
                        derivationSuffix, customInstructions, spentBy, sequenceNumber, \
                        spendingDescription, scriptLength, scriptOffset, lockingScript) \
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            let created = output.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = output.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = output
+                .created_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let updated = output
+                .updated_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
             let provided_by_str = output.provided_by.to_string();
             exec_insert!(
                 self,
@@ -304,8 +322,8 @@ mod sqlite_impl {
             let sql = "INSERT INTO proven_txs (created_at, updated_at, txid, height, \
                        \"index\", merklePath, rawTx, blockHash, merkleRoot) \
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            let created = ptx.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = ptx.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = ptx.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = ptx.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert!(
                 self,
                 sql,
@@ -330,8 +348,8 @@ mod sqlite_impl {
             let sql = "INSERT INTO proven_tx_reqs (created_at, updated_at, provenTxId, status, \
                        attempts, notified, txid, batch, history, notify, rawTx, inputBEEF) \
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            let created = req.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = req.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = req.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = req.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             let status_str = req.status.to_string();
             exec_insert!(
                 self,
@@ -362,11 +380,11 @@ mod sqlite_impl {
                        txid, inputBEEF, rawTx) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
             let created = transaction
                 .created_at
-                .format("%Y-%m-%d %H:%M:%S")
+                .format("%Y-%m-%d %H:%M:%S%.3f")
                 .to_string();
             let updated = transaction
                 .updated_at
-                .format("%Y-%m-%d %H:%M:%S")
+                .format("%Y-%m-%d %H:%M:%S%.3f")
                 .to_string();
             let status_str = transaction.status.to_string();
             exec_insert!(
@@ -397,8 +415,8 @@ mod sqlite_impl {
         ) -> WalletResult<i64> {
             let sql = "INSERT INTO tx_labels (created_at, updated_at, userId, label, isDeleted) \
                        VALUES (?, ?, ?, ?, ?)";
-            let created = label.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = label.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = label.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = label.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             exec_insert!(
                 self,
                 sql,
@@ -418,8 +436,14 @@ mod sqlite_impl {
         ) -> WalletResult<()> {
             let sql = "INSERT INTO tx_labels_map (created_at, updated_at, txLabelId, \
                        transactionId, isDeleted) VALUES (?, ?, ?, ?, ?)";
-            let created = label_map.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = label_map.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = label_map
+                .created_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let updated = label_map
+                .updated_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
             exec_insert_no_id!(
                 self,
                 sql,
@@ -441,10 +465,12 @@ mod sqlite_impl {
                        storageIdentityKey, storageName, status, init, refNum, syncMap, \
                        \"when\", satoshis, errorLocal, errorOther) \
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-            let created = ss.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = ss.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = ss.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let updated = ss.updated_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
             let status_str = ss.status.to_string();
-            let when_str = ss.when.map(|w| w.format("%Y-%m-%d %H:%M:%S").to_string());
+            let when_str = ss
+                .when
+                .map(|w| w.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
             exec_insert!(
                 self,
                 sql,
@@ -472,8 +498,14 @@ mod sqlite_impl {
         ) -> WalletResult<()> {
             let sql = "INSERT INTO settings (created_at, updated_at, storageIdentityKey, \
                        storageName, chain, dbtype, maxOutputScript) VALUES (?, ?, ?, ?, ?, ?, ?)";
-            let created = settings.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let updated = settings.updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let created = settings
+                .created_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
+            let updated = settings
+                .updated_at
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string();
             let chain_str = settings.chain.to_string();
             exec_insert_no_id!(
                 self,

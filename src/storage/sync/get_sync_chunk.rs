@@ -369,6 +369,7 @@ pub async fn get_sync_chunk(
                         },
                         since: args.sync_map.certificate.max_updated_at,
                         paged: Some(Paged { limit, offset }),
+                        ..Default::default()
                     },
                     trx,
                 )

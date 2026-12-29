@@ -4,24 +4,33 @@
 //! Coordinates storage.create_action, build_signable_transaction,
 //! complete_signed_transaction, storage.process_action, and BEEF construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use bsv::transaction::Beef;
+use bsv::transaction::beef::{Beef, BEEF_V2};
+use bsv::wallet::interfaces::{
+    ActionResultStatus, ReviewActionResult, ReviewActionResultStatus, SendWithResult,
+};
 
 use crate::error::{WalletError, WalletResult};
 use crate::services::traits::WalletServices;
+use crate::services::types::PostBeefResult;
 use crate::signer::backend::SigningBackend;
+use crate::signer::broadcast_outcome::BroadcastOutcome;
 use crate::signer::build_signable::build_signable_transaction;
 use crate::signer::complete_signed::complete_signed_transaction;
 use crate::signer::provider_signing::{
     build_signable_transaction_with_provider, complete_signed_transaction_with_provider,
 };
+use crate::signer::signing_context::SigningContext;
 use crate::signer::types::{
     PendingSignAction, SignableTransactionRef, SignerCreateActionResult, ValidCreateActionArgs,
 };
 use crate::storage::action_types::{
     StorageCreateActionArgs, StorageCreateActionInput, StorageCreateActionOptions,
     StorageCreateActionOutput, StorageOutPoint, StorageProcessActionArgs,
+};
+use crate::storage::find_args::{
+    FindProvenTxReqsArgs, FindProvenTxsArgs, ProvenTxPartial, ProvenTxReqPartial,
 };
 use crate::storage::manager::WalletStorageManager;
 use crate::wallet::types::AuthId;
@@ -50,8 +59,12 @@ fn parse_outpoint_string(s: &str) -> StorageOutPoint {
 /// Convert ValidCreateActionArgs to StorageCreateActionArgs.
 ///
 /// Strips unlocking scripts (storage only needs the length).
-/// Maps SDK CreateActionOptions to StorageCreateActionOptions.
-pub(crate) fn to_storage_args(args: &ValidCreateActionArgs) -> StorageCreateActionArgs {
+/// Maps SDK CreateActionOptions to StorageCreateActionOptions and threads
+/// wallet-level flags from `ctx`.
+pub(crate) fn to_storage_args(
+    args: &ValidCreateActionArgs,
+    ctx: &SigningContext,
+) -> StorageCreateActionArgs {
     use bsv::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
 
     let opts = &args.options;
@@ -123,45 +136,432 @@ pub(crate) fn to_storage_args(args: &ValidCreateActionArgs) -> StorageCreateActi
         is_send_with: args.is_send_with,
         is_remix_change: false,
         is_test_werr_review_actions: None,
-        include_all_source_transactions: false,
-        random_vals: None,
+        include_all_source_transactions: ctx.include_all_source_transactions,
+        random_vals: ctx.random_vals.clone(),
     }
+}
+
+/// Reconcile `#46`: if storage marked a `sendWith` txid as `Failed` solely
+/// because its `ProvenTxReq` was already archived/absent while a `ProvenTx`
+/// record exists in storage, classify it as `Unproven` (already sent/mined)
+/// matching TS `shareReqsWithWorld`.
+pub(crate) async fn reconcile_proven_send_with_results(
+    storage: &WalletStorageManager,
+    mut results: Vec<SendWithResult>,
+) -> WalletResult<Vec<SendWithResult>> {
+    for swr in &mut results {
+        if matches!(swr.status, ActionResultStatus::Failed) {
+            let proven = storage
+                .find_proven_txs(&FindProvenTxsArgs {
+                    partial: ProvenTxPartial {
+                        txid: Some(swr.txid.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .await?;
+            if !proven.is_empty() {
+                swr.status = ActionResultStatus::Unproven;
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Classify `PostBeefResult` entries scoped to a single `txid` within a batch.
+fn classify_broadcast_results_for_txid(results: &[PostBeefResult], txid: &str) -> BroadcastOutcome {
+    let scoped: Vec<PostBeefResult> = results
+        .iter()
+        .map(|pr| {
+            let matching: Vec<_> = pr
+                .txid_results
+                .iter()
+                .filter(|tr| tr.txid == txid)
+                .cloned()
+                .collect();
+            if matching.is_empty() && !pr.txid_results.is_empty() {
+                // Provider reported results for other txids in the batch but not this one;
+                // do not inherit another txid's provider-level status blindly.
+                PostBeefResult {
+                    name: pr.name.clone(),
+                    status: "error".to_string(),
+                    error: pr.error.clone(),
+                    txid_results: vec![],
+                }
+            } else {
+                PostBeefResult {
+                    name: pr.name.clone(),
+                    status: pr.status.clone(),
+                    error: pr.error.clone(),
+                    txid_results: matching,
+                }
+            }
+        })
+        .collect();
+
+    crate::signer::broadcast_outcome::classify_broadcast_results(&scoped)
+}
+
+/// Broadcast the immediate (`!is_no_send && !is_delayed`) batch of transactions
+/// (the primary tx if present plus any ready `sendWith` txids), update DB state
+/// for every txid (including applying `Success` when chain reconciliation
+/// overrides a false-negative failure — F-02), and return updated
+/// `(send_with_results, not_delayed_results)`.
+pub(crate) async fn broadcast_and_review_action(
+    storage: &WalletStorageManager,
+    services: &(dyn WalletServices + Send + Sync),
+    primary_txid: Option<&str>,
+    primary_beef: Option<&Beef>,
+    is_send_with: bool,
+    initial_send_with_results: Option<Vec<SendWithResult>>,
+) -> WalletResult<(Vec<SendWithResult>, Vec<ReviewActionResult>)> {
+    let mut send_with_results =
+        reconcile_proven_send_with_results(storage, initial_send_with_results.unwrap_or_default())
+            .await?;
+
+    // Collect every txid that needs immediate broadcast (ready sendWith txids + primary txid).
+    let mut batch_txids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for swr in &send_with_results {
+        if matches!(swr.status, ActionResultStatus::Sending) && seen.insert(swr.txid.clone()) {
+            batch_txids.push(swr.txid.clone());
+        }
+    }
+    if let Some(txid) = primary_txid {
+        if seen.insert(txid.to_string()) {
+            batch_txids.push(txid.to_string());
+        }
+    }
+
+    if batch_txids.is_empty() {
+        return Ok((send_with_results, vec![]));
+    }
+
+    // Build combined BEEF containing the primary tx and any queued sendWith txs.
+    let mut combined_beef = primary_beef.cloned().unwrap_or_else(|| Beef::new(BEEF_V2));
+
+    for txid in &batch_txids {
+        if combined_beef.find_txid(txid).is_some() {
+            continue;
+        }
+        let reqs = storage
+            .find_proven_tx_reqs(&FindProvenTxReqsArgs {
+                partial: ProvenTxReqPartial {
+                    txid: Some(txid.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await?;
+        if let Some(req) = reqs.into_iter().next() {
+            if let Some(ref ib) = req.input_beef {
+                if !ib.is_empty() {
+                    let _ = combined_beef.merge_beef_from_binary(ib);
+                }
+            }
+            if !req.raw_tx.is_empty() {
+                let _ = combined_beef.merge_raw_tx(&req.raw_tx, None);
+            }
+        }
+    }
+
+    let broadcast_bytes = serialize_beef_for_broadcast(&combined_beef)?;
+    let post_results = services.post_beef(&broadcast_bytes, &batch_txids).await;
+
+    let mut review_results: Vec<ReviewActionResult> = Vec::with_capacity(batch_txids.len());
+
+    for txid in &batch_txids {
+        let outcome = if batch_txids.len() == 1 {
+            crate::signer::broadcast_outcome::classify_broadcast_results(&post_results)
+        } else {
+            classify_broadcast_results_for_txid(&post_results, txid)
+        };
+
+        let (review_result, sw_status) = match &outcome {
+            BroadcastOutcome::Success => {
+                if let Err(e) = crate::signer::broadcast_outcome::apply_success_or_orphan_outcome(
+                    storage, txid, &outcome,
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        txid = %txid,
+                        "broadcast: failed to update status after successful broadcast"
+                    );
+                }
+                (
+                    ReviewActionResult {
+                        txid: txid.clone(),
+                        status: ReviewActionResultStatus::Success,
+                        competing_txs: None,
+                        competing_beef: None,
+                    },
+                    ActionResultStatus::Unproven,
+                )
+            }
+            BroadcastOutcome::OrphanMempool { .. } => {
+                if let Err(e) = crate::signer::broadcast_outcome::apply_success_or_orphan_outcome(
+                    storage, txid, &outcome,
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        txid = %txid,
+                        "broadcast: failed to update status after orphan mempool outcome"
+                    );
+                }
+                (
+                    ReviewActionResult {
+                        txid: txid.clone(),
+                        status: ReviewActionResultStatus::ServiceError,
+                        competing_txs: None,
+                        competing_beef: None,
+                    },
+                    ActionResultStatus::Sending,
+                )
+            }
+            BroadcastOutcome::DoubleSpend { .. } | BroadcastOutcome::InvalidTx { .. } => {
+                let (orig_is_double_spend, orig_competing_clone) = match &outcome {
+                    BroadcastOutcome::DoubleSpend { competing_txs, .. } => {
+                        (true, competing_txs.clone())
+                    }
+                    _ => (false, vec![]),
+                };
+                match crate::signer::broadcast_outcome::handle_permanent_broadcast_failure(
+                    storage, services, txid, &outcome,
+                )
+                .await
+                {
+                    // F-02: Chain reconciliation proved the tx IS mined/known on-chain —
+                    // advance DB state from Unprocessed/Sending -> Unproven/Unmined!
+                    Ok(BroadcastOutcome::Success) => {
+                        if let Err(e) =
+                            crate::signer::broadcast_outcome::apply_success_or_orphan_outcome(
+                                storage,
+                                txid,
+                                &BroadcastOutcome::Success,
+                            )
+                            .await
+                        {
+                            tracing::error!(
+                                error = %e,
+                                txid = %txid,
+                                "broadcast: failed to apply reconciled Success status"
+                            );
+                        }
+                        (
+                            ReviewActionResult {
+                                txid: txid.clone(),
+                                status: ReviewActionResultStatus::Success,
+                                competing_txs: None,
+                                competing_beef: None,
+                            },
+                            ActionResultStatus::Unproven,
+                        )
+                    }
+                    Ok(BroadcastOutcome::ServiceError { .. }) => (
+                        ReviewActionResult {
+                            txid: txid.clone(),
+                            status: ReviewActionResultStatus::ServiceError,
+                            competing_txs: None,
+                            competing_beef: None,
+                        },
+                        ActionResultStatus::Sending,
+                    ),
+                    Ok(BroadcastOutcome::DoubleSpend { competing_txs, .. }) => (
+                        ReviewActionResult {
+                            txid: txid.clone(),
+                            status: ReviewActionResultStatus::DoubleSpend,
+                            competing_txs: (!competing_txs.is_empty()).then_some(competing_txs),
+                            competing_beef: None,
+                        },
+                        ActionResultStatus::Failed,
+                    ),
+                    Ok(BroadcastOutcome::InvalidTx { .. }) => (
+                        ReviewActionResult {
+                            txid: txid.clone(),
+                            status: ReviewActionResultStatus::InvalidTx,
+                            competing_txs: None,
+                            competing_beef: None,
+                        },
+                        ActionResultStatus::Failed,
+                    ),
+                    Ok(BroadcastOutcome::OrphanMempool { .. }) => (
+                        ReviewActionResult {
+                            txid: txid.clone(),
+                            status: ReviewActionResultStatus::ServiceError,
+                            competing_txs: None,
+                            competing_beef: None,
+                        },
+                        ActionResultStatus::Sending,
+                    ),
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            txid = %txid,
+                            "broadcast: permanent failure handler errored"
+                        );
+                        let status = if orig_is_double_spend {
+                            ReviewActionResultStatus::DoubleSpend
+                        } else {
+                            ReviewActionResultStatus::InvalidTx
+                        };
+                        (
+                            ReviewActionResult {
+                                txid: txid.clone(),
+                                status,
+                                competing_txs: (!orig_competing_clone.is_empty())
+                                    .then_some(orig_competing_clone),
+                                competing_beef: None,
+                            },
+                            ActionResultStatus::Failed,
+                        )
+                    }
+                }
+            }
+            BroadcastOutcome::ServiceError { details } => {
+                if let Err(e) = crate::signer::broadcast_outcome::apply_service_error_outcome(
+                    storage,
+                    txid,
+                    details.clone(),
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %e,
+                        txid = %txid,
+                        "broadcast: service error retry transition failed"
+                    );
+                }
+                (
+                    ReviewActionResult {
+                        txid: txid.clone(),
+                        status: ReviewActionResultStatus::ServiceError,
+                        competing_txs: None,
+                        competing_beef: None,
+                    },
+                    ActionResultStatus::Sending,
+                )
+            }
+        };
+
+        review_results.push(review_result);
+
+        if is_send_with {
+            if let Some(entry) = send_with_results.iter_mut().find(|s| &s.txid == txid) {
+                entry.status = sw_status;
+            } else {
+                send_with_results.push(SendWithResult {
+                    txid: txid.clone(),
+                    status: sw_status,
+                });
+            }
+        }
+    }
+
+    Ok((send_with_results, review_results))
 }
 
 /// Execute the signer-level createAction flow.
 ///
-/// 1. Call storage.create_action to allocate UTXOs and create records
-/// 2. Build the unsigned transaction, deriving change locking scripts via `backend`
-/// 3. Branch based on whether this is a deferred sign action:
-///    - If `is_sign_action`: store `PendingSignAction`, return `SignableTransaction`.
-///    - Otherwise: sign the inputs via `backend`, process, optionally broadcast.
-///
-/// `backend` selects the custody mode. [`SigningBackend::Local`] derives and
-/// signs in-process from a root private key; [`SigningBackend::Delegated`]
-/// hands both to a [`SigningProvider`], so no root key is touched anywhere in
-/// this flow.
-///
-/// `ctx` is who the action is made on behalf of — the transport-authenticated
-/// caller, or the wallet itself. It reaches the provider's ceremony-driving
-/// methods; `auth` is distinct — it is the wallet's own identity, scoping the
-/// storage rows.
-///
-/// [`SigningProvider`]: crate::signer::signing_provider::SigningProvider
+/// 1. Validate option invariants (`noSend && sendWith` rejected) and handle
+///    `!is_new_tx` (`sendWith`-only) calls directly via `storage.process_action`
+/// 2. Call `storage.create_action` to allocate UTXOs and create records
+/// 3. Build the unsigned transaction, deriving change locking scripts via `backend`
+/// 4. Branch based on whether this is a deferred sign action:
+///    - If `is_sign_action`: persist unsigned `raw_tx`/`input_beef`, store `PendingSignAction`,
+///      return `SignableTransaction`.
+///    - Otherwise: sign the inputs via `backend`, process, optionally broadcast,
+///      and surface `WalletError::ReviewActions` if undelayed broadcast requires review.
 pub async fn signer_create_action(
     storage: &WalletStorageManager,
     services: &(dyn WalletServices + Send + Sync),
     backend: &SigningBackend<'_>,
     auth: &str,
     args: &ValidCreateActionArgs,
-    ctx: &crate::signer::signing_context::SigningContext,
+    ctx: &SigningContext,
 ) -> WalletResult<(SignerCreateActionResult, Option<PendingSignAction>)> {
-    // --- Step 1: Storage create action ---
+    if args.is_no_send && args.is_send_with {
+        return Err(WalletError::InvalidParameter {
+            parameter: "options".to_string(),
+            must_be: "not both noSend and sendWith".to_string(),
+        });
+    }
+
     let auth_id = AuthId {
         identity_key: auth.to_string(),
         user_id: None,
         is_active: None,
     };
-    let storage_args = to_storage_args(args);
+
+    // --- F-07: sendWith-only (`!is_new_tx`) branch ---
+    // Releases existing noSend transactions without allocating or creating a new tx.
+    if !args.is_new_tx {
+        let process_args = StorageProcessActionArgs {
+            is_new_tx: false,
+            is_send_with: args.is_send_with,
+            is_no_send: args.is_no_send,
+            is_delayed: args.is_delayed,
+            reference: None,
+            txid: None,
+            raw_tx: None,
+            send_with: if args.is_send_with {
+                args.options.send_with.clone().unwrap_or_default()
+            } else {
+                vec![]
+            },
+        };
+        let process_result = {
+            let _spend_guard = storage.acquire_spend_lock().await?;
+            storage.process_action(&auth_id, &process_args).await?
+        };
+
+        let (send_with_results, not_delayed_results) = if !args.is_delayed && args.is_send_with {
+            let (sw, review) = broadcast_and_review_action(
+                storage,
+                services,
+                None,
+                None,
+                true,
+                process_result.send_with_results,
+            )
+            .await?;
+            (sw, Some(review))
+        } else {
+            let sw = reconcile_proven_send_with_results(
+                storage,
+                process_result.send_with_results.unwrap_or_default(),
+            )
+            .await?;
+            (sw, process_result.not_delayed_results)
+        };
+
+        if !args.is_no_send && !args.is_delayed {
+            crate::wallet::error_helpers::check_undelayed_review_results(
+                not_delayed_results.as_deref(),
+                Some(&send_with_results),
+                None,
+                None,
+                None,
+            )?;
+        }
+
+        let result = SignerCreateActionResult {
+            txid: None,
+            tx: None,
+            no_send_change: vec![],
+            send_with_results,
+            signable_transaction: None,
+            not_delayed_results,
+        };
+        return Ok((result, None));
+    }
+
+    // --- Step 1: Storage create action ---
+    let storage_args = to_storage_args(args, ctx);
     // The spend lock serializes UTXO allocation across concurrent callers.
     // It covers exactly the allocating call (and the read-back of what was
     // allocated) — NOT signing or broadcast, which can take seconds over the
@@ -169,7 +569,7 @@ pub async fn signer_create_action(
     let dcr = {
         let _spend_guard = storage.acquire_spend_lock().await?;
         let mut dcr = storage.create_action(&auth_id, &storage_args).await?;
-        merge_input_beef_signer(storage, &mut dcr).await?;
+        merge_input_beef_signer(storage, auth, &mut dcr).await?;
         dcr
     };
     let reference = dcr.reference.clone();
@@ -206,13 +606,8 @@ pub async fn signer_create_action(
         // Build signable transaction BEEF for the caller
         let signable_beef = build_beef_bytes(&tx, &dcr.input_beef)?;
 
-        // The unsigned transaction's txid — the SAME value the TS reference
-        // computes here (`prior.tx.id('hex')`, used for noSendChange
-        // outpoints). Persisted on the transaction row so a `listActions` row
-        // for a still-'unsigned' action carries a real 64-hex txid instead of
-        // an empty string (the BRC-100 `Action` row requires one).
-        // `process_action` overwrites it with the final txid when signAction
-        // completes, exactly as it already overwrites `status`.
+        // Persist unsigned txid, raw_tx, and input_beef so both `listActions`
+        // and out-of-session `recover_pending_sign_action` work across restarts (F-09).
         let unsigned_txid = tx
             .id()
             .map_err(|e| WalletError::Internal(format!("Failed to compute txid: {e}")))?;
@@ -234,6 +629,8 @@ pub async fn signer_create_action(
                         row.transaction_id,
                         &TransactionPartial {
                             txid: Some(unsigned_txid.clone()),
+                            raw_tx: Some(tx_bytes),
+                            input_beef: dcr.input_beef.clone(),
                             ..Default::default()
                         },
                     )
@@ -304,10 +701,12 @@ pub async fn signer_create_action(
         .id()
         .map_err(|e| WalletError::Internal(format!("Failed to compute txid: {e}")))?;
 
-    // Build BEEF, verify unlock scripts, then serialize
+    // Build BEEF, verify unlock scripts, then serialize client result honoring known_txids (F-10)
     let beef = build_beef(&tx, &dcr.input_beef)?;
     crate::signer::verify_unlock_scripts::verify_unlock_scripts(&txid, &beef)?;
-    let beef_bytes = serialize_beef_atomic(&beef, &txid)?;
+    let known_txids = args.options.known_txids.as_deref().unwrap_or(&[]);
+    let beef_bytes = crate::wallet::beef_helpers::serialize_result_beef(&beef, &txid, known_txids)
+        .map_err(|e| WalletError::Internal(e.to_string()))?;
 
     let no_send_change = if args.is_no_send {
         dcr.no_send_change_output_vouts
@@ -333,100 +732,55 @@ pub async fn signer_create_action(
             vec![]
         },
     };
-    // process_action's status check-then-act (find by reference, verify
-    // Unsigned/Unprocessed, then flip) is not atomic on its own; the spend
-    // lock serializes it against a concurrent duplicate submission. Released
-    // before broadcast — the network must never run under this lock.
     let process_result = {
         let _spend_guard = storage.acquire_spend_lock().await?;
         storage.process_action(&auth_id, &process_args).await?
     };
-    // --- Step 5: Broadcast and update status ---
-    // In the TS implementation, shareReqsWithWorld handles both broadcast
-    // and the post-broadcast status update. The initial status from
-    // processAction is unprocessed/unprocessed. After successful broadcast,
-    // status should transition to unmined/unproven (or sending/unproven
-    // for the non-delayed case). Without this update, outputs remain
-    // invisible to the balance query and UTXO selection.
+
+    let returned_tx = if args.options.return_txid_only.0.unwrap_or(false) {
+        None
+    } else {
+        Some(beef_bytes)
+    };
+
+    // --- Step 5: Broadcast, update status, and check undelayed review results (F-02 / F-07) ---
+    let (send_with_results, not_delayed_results) = if !args.is_no_send && !args.is_delayed {
+        let (sw, review) = broadcast_and_review_action(
+            storage,
+            services,
+            Some(&txid),
+            Some(&beef),
+            args.is_send_with,
+            process_result.send_with_results,
+        )
+        .await?;
+        (sw, Some(review))
+    } else {
+        let sw = reconcile_proven_send_with_results(
+            storage,
+            process_result.send_with_results.unwrap_or_default(),
+        )
+        .await?;
+        (sw, process_result.not_delayed_results)
+    };
+
     if !args.is_no_send && !args.is_delayed {
-        // The network gets the plain sorted broadcast copy (TS ARC.ts posts
-        // plain BEEF); `beef_bytes` — the Atomic frame — is the caller's
-        // return shape only.
-        let broadcast_bytes = serialize_beef_for_broadcast(&beef)?;
-        let post_results = services
-            .post_beef(&broadcast_bytes, std::slice::from_ref(&txid))
-            .await;
-
-        let outcome = crate::signer::broadcast_outcome::classify_broadcast_results(&post_results);
-
-        match &outcome {
-            crate::signer::broadcast_outcome::BroadcastOutcome::Success
-            | crate::signer::broadcast_outcome::BroadcastOutcome::OrphanMempool { .. } => {
-                // Success or transient orphan — transition to unproven/unmined.
-                // OrphanMempool stays in sending for monitor retry.
-                if let Err(e) = crate::signer::broadcast_outcome::apply_success_or_orphan_outcome(
-                    storage, &txid, &outcome,
-                )
-                .await
-                {
-                    tracing::error!(
-                        error = %e,
-                        txid = %txid,
-                        "createAction: failed to update status after successful broadcast"
-                    );
-                }
-            }
-            crate::signer::broadcast_outcome::BroadcastOutcome::DoubleSpend { .. }
-            | crate::signer::broadcast_outcome::BroadcastOutcome::InvalidTx { .. } => {
-                // Permanent failure — mark tx failed, outputs unspendable, reconcile against chain.
-                // Log any handler error for ops visibility; do not propagate — the broadcast
-                // outcome we already have remains authoritative for the caller.
-                if let Err(e) =
-                    crate::signer::broadcast_outcome::handle_permanent_broadcast_failure(
-                        storage, services, &txid, &outcome,
-                    )
-                    .await
-                {
-                    tracing::error!(
-                        error = %e,
-                        txid = %txid,
-                        "createAction: permanent failure handler errored"
-                    );
-                }
-            }
-            crate::signer::broadcast_outcome::BroadcastOutcome::ServiceError { details } => {
-                // Transition tx+req back to Sending and bump attempts so
-                // TaskSendWaiting will actually retry. Log any handler error
-                // but don't propagate — the broadcast already happened and the
-                // caller's contract is to return the classified outcome.
-                if let Err(e) = crate::signer::broadcast_outcome::apply_service_error_outcome(
-                    storage,
-                    &txid,
-                    details.clone(),
-                )
-                .await
-                {
-                    tracing::error!(
-                        error = %e,
-                        txid = %txid,
-                        "createAction: service error retry transition failed"
-                    );
-                }
-            }
-        }
+        crate::wallet::error_helpers::check_undelayed_review_results(
+            not_delayed_results.as_deref(),
+            Some(&send_with_results),
+            Some(txid.clone()),
+            returned_tx.clone(),
+            Some(no_send_change.clone()),
+        )?;
     }
 
     let result = SignerCreateActionResult {
         txid: Some(txid),
-        tx: if args.options.return_txid_only.0.unwrap_or(false) {
-            None
-        } else {
-            Some(beef_bytes)
-        },
+        tx: returned_tx,
         no_send_change,
-        send_with_results: process_result.send_with_results.unwrap_or_default(),
+        send_with_results,
         signable_transaction: None,
-        not_delayed_results: process_result.not_delayed_results,
+        not_delayed_results,
     };
 
     Ok((result, None))
@@ -613,6 +967,7 @@ pub(crate) fn build_beef_bytes(
 /// when our UTXOs came from received payments).
 pub(crate) async fn merge_input_beef_signer(
     storage: &WalletStorageManager,
+    auth: &str,
     dcr: &mut crate::storage::action_types::StorageCreateActionResult,
 ) -> WalletResult<()> {
     use crate::storage::beef::{get_valid_beef_for_txid, TrustSelf};
@@ -668,36 +1023,39 @@ pub(crate) async fn merge_input_beef_signer(
         }
     }
 
-    // Merge any stored inputBEEF from source transactions.
-    // When UTXOs came from received payments, the sender's proof chain
-    // is stored as inputBEEF on the source transaction record.
-    for input in &dcr.inputs {
-        if !input.source_txid.is_empty() {
-            let txs = active
-                .find_transactions(&crate::storage::find_args::FindTransactionsArgs {
-                    partial: crate::storage::find_args::TransactionPartial {
-                        txid: Some(input.source_txid.clone()),
+    // Merge any stored inputBEEF from source transactions belonging to THIS user.
+    // F-16: Scope strictly by `user_id` so multi-tenant storage never merges another
+    // user's transaction records when two users reference the same source txid.
+    if let Some(user) = active.find_user_by_identity_key(auth).await? {
+        for input in &dcr.inputs {
+            if !input.source_txid.is_empty() {
+                let txs = active
+                    .find_transactions(&crate::storage::find_args::FindTransactionsArgs {
+                        partial: crate::storage::find_args::TransactionPartial {
+                            user_id: Some(user.user_id),
+                            txid: Some(input.source_txid.clone()),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| {
-                    WalletError::Internal(format!(
-                        "Failed to look up source tx {}: {e}",
-                        input.source_txid
-                    ))
-                })?;
+                    })
+                    .await
+                    .map_err(|e| {
+                        WalletError::Internal(format!(
+                            "Failed to look up source tx {}: {e}",
+                            input.source_txid
+                        ))
+                    })?;
 
-            for tx_rec in &txs {
-                if let Some(ref ib) = tx_rec.input_beef {
-                    if !ib.is_empty() {
-                        beef.merge_beef_from_binary(ib).map_err(|e| {
-                            WalletError::Internal(format!(
-                                "Failed to merge stored inputBEEF for {}: {e}",
-                                input.source_txid
-                            ))
-                        })?;
+                for tx_rec in &txs {
+                    if let Some(ref ib) = tx_rec.input_beef {
+                        if !ib.is_empty() {
+                            beef.merge_beef_from_binary(ib).map_err(|e| {
+                                WalletError::Internal(format!(
+                                    "Failed to merge stored inputBEEF for {}: {e}",
+                                    input.source_txid
+                                ))
+                            })?;
+                        }
                     }
                 }
             }
