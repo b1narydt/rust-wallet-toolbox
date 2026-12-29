@@ -51,9 +51,7 @@ use bsv::wallet::interfaces::{
     ProveCertificateArgs, SerialNumber, WalletInterface,
 };
 use bsv::wallet::proto_wallet::ProtoWallet;
-use bsv::wallet::substrates::{
-    WalletClient, WalletWire, WalletWireProcessor, WalletWireTransceiver,
-};
+use bsv::wallet::substrates::{WalletClient, WalletWireProcessor, WalletWireTransceiver};
 use bsv_wallet_toolbox::error::WalletResult;
 use bsv_wallet_toolbox::services::traits::WalletServices;
 use bsv_wallet_toolbox::services::types as services_types;
@@ -500,25 +498,6 @@ async fn getnetwork_conformance() {
 // Wire / boundary stubs for binary interoperability vectors
 // ---------------------------------------------------------------------------
 
-struct FrozenWire {
-    expected_request: Vec<u8>,
-    response: Vec<u8>,
-}
-
-#[async_trait]
-impl WalletWire for FrozenWire {
-    async fn transmit_to_wallet(&self, message: &[u8]) -> Result<Vec<u8>, SdkWalletError> {
-        if message != self.expected_request.as_slice() {
-            return Err(SdkWalletError::Internal(format!(
-                "wire request mismatch: expected {}, got {}",
-                hex::encode(&self.expected_request),
-                hex::encode(message),
-            )));
-        }
-        Ok(self.response.clone())
-    }
-}
-
 struct BoundaryResultWallet {
     list_outputs_handler: Option<(ListOutputsArgs, Option<String>, ListOutputsResult)>,
     list_actions_result: Option<ListActionsResult>,
@@ -748,19 +727,8 @@ impl WalletInterface for BoundaryResultWallet {
     }
 }
 
-/// Pinned listOutputs divergences:
-///
-/// - `.146` (external `bsv-sdk@0.8.0` wire serializer bug): Output 1 has
-///   `customInstructions: Some("")` (present empty string) alongside Output 0
-///   with `customInstructions: None` (absent). In `bsv-sdk 0.8.0`
-///   (`src/wallet/serializer/list_outputs.rs:100,129`), `write_string_optional`
-///   collapses `Some("")` to the `None` sentinel (`0xff..ff` instead of `0x00`)
-///   and the decoder maps an empty string (`0x00`) back to `None`. Vectors
-///   `.145`, `.147`, and `.148` match the frozen TS wire bytes identically.
-const KNOWN_LISTOUTPUTS_DIVERGENCES: &[&str] = &[
-    "wallet.brc100.listoutputs.146: transceiver decoded result mismatch:",
-    "wallet.brc100.listoutputs.146: processor response bytes mismatch:",
-];
+/// Pinned listOutputs divergences: none (all 148 vectors pass with `bsv-sdk >= 0.8.1`).
+const KNOWN_LISTOUTPUTS_DIVERGENCES: &[&str] = &[];
 
 #[tokio::test]
 async fn listoutputs_conformance() {
@@ -802,32 +770,57 @@ async fn listoutputs_conformance() {
             let expected_result: ListOutputsResult = serde_json::from_value(v.expected.clone())
                 .unwrap_or_else(|e| panic!("{}: expected ListOutputsResult must parse: {e}", v.id));
 
-            // 1. Caller side: WalletWireTransceiver encodes request & decodes response.
-            let transceiver = WalletWireTransceiver::new(FrozenWire {
-                expected_request: request.clone(),
-                response: response.clone(),
-            });
-            match transceiver
-                .list_outputs(args.clone(), v.input.originator.as_deref())
-                .await
-            {
-                Ok(actual) => {
-                    let got_json = serde_json::to_value(&actual).expect("serialize actual");
-                    let want_json =
-                        serde_json::to_value(&expected_result).expect("serialize expected");
-                    if got_json != want_json {
-                        failures.push(format!(
-                            "{}: transceiver decoded result mismatch:\n  expected: {want_json}\n  got:      {got_json}",
-                            v.id
-                        ));
+            // 1. Legacy frozen TS wire bytes: verify request encoding (frame header +
+            //    legacy args) and response decoding byte-for-byte.
+            let legacy_args =
+                bsv::wallet::serializer::list_outputs::serialize_list_outputs_args(&args)
+                    .expect("serialize legacy listOutputs args");
+            let orig_bytes = v.input.originator.as_deref().unwrap_or("").as_bytes();
+            let mut expected_legacy_frame =
+                Vec::with_capacity(2 + orig_bytes.len() + legacy_args.len());
+            expected_legacy_frame.push(0x06); // WalletWireCall::ListOutputs
+            expected_legacy_frame.push(orig_bytes.len() as u8);
+            expected_legacy_frame.extend_from_slice(orig_bytes);
+            expected_legacy_frame.extend_from_slice(&legacy_args);
+            if expected_legacy_frame != request {
+                failures.push(format!(
+                    "{}: legacy request bytes mismatch:\n  expected: {}\n  got:      {}",
+                    v.id,
+                    hex::encode(&request),
+                    hex::encode(&expected_legacy_frame)
+                ));
+            }
+            if response.first() != Some(&0) {
+                failures.push(format!(
+                    "{}: frozen wire response missing success byte",
+                    v.id
+                ));
+            } else {
+                match bsv::wallet::serializer::list_outputs::deserialize_list_outputs_result(
+                    &response[1..],
+                ) {
+                    Ok(actual) => {
+                        let got_json = serde_json::to_value(&actual).expect("serialize actual");
+                        let want_json =
+                            serde_json::to_value(&expected_result).expect("serialize expected");
+                        if got_json != want_json {
+                            failures.push(format!(
+                                "{}: legacy decoded result mismatch:\n  expected: {want_json}\n  got:      {got_json}",
+                                v.id
+                            ));
+                        }
                     }
+                    Err(e) => failures.push(format!("{}: legacy decode failed: {e}", v.id)),
                 }
-                Err(e) => failures.push(format!("{}: transceiver failed: {e}", v.id)),
             }
 
-            // 2. Processor side: WalletWireProcessor decodes request & encodes response.
+            // 2. Processor side (legacy request -> legacy frozen response).
             let processor = WalletWireProcessor::new(BoundaryResultWallet {
-                list_outputs_handler: Some((args, v.input.originator.clone(), expected_result)),
+                list_outputs_handler: Some((
+                    args.clone(),
+                    v.input.originator.clone(),
+                    expected_result.clone(),
+                )),
                 list_actions_result: None,
             });
             let actual_response = processor.process(&request).await;
@@ -838,6 +831,35 @@ async fn listoutputs_conformance() {
                     hex::encode(&response),
                     hex::encode(&actual_response)
                 ));
+            }
+
+            // 3. Extended bsv-sdk 0.8.1 WalletWireTransceiver <-> WalletWireProcessor
+            //    round-trip (preserves spendable flag and Some("") vs None).
+            let transceiver =
+                WalletWireTransceiver::new(WalletWireProcessor::new(BoundaryResultWallet {
+                    list_outputs_handler: Some((
+                        args.clone(),
+                        v.input.originator.clone(),
+                        expected_result.clone(),
+                    )),
+                    list_actions_result: None,
+                }));
+            match transceiver
+                .list_outputs(args, v.input.originator.as_deref())
+                .await
+            {
+                Ok(actual) => {
+                    let got_json = serde_json::to_value(&actual).expect("serialize actual");
+                    let want_json =
+                        serde_json::to_value(&expected_result).expect("serialize expected");
+                    if got_json != want_json {
+                        failures.push(format!(
+                            "{}: transceiver round-trip mismatch:\n  expected: {want_json}\n  got:      {got_json}",
+                            v.id
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{}: transceiver round-trip failed: {e}", v.id)),
             }
             continue;
         }
@@ -894,14 +916,7 @@ async fn listoutputs_conformance() {
 ///   never executed by the reference — skip_reason on the vector) exceeds
 ///   both implementations. Verdict: corpus bug, flag upstream. Observed:
 ///   `actions[0].labels expected ["payment"], got []`.
-/// - `.17` binary wire boundary (external `bsv-sdk@0.8.0` wire serializer bug):
-///   Direct JSON boundary passes verbatim (preserving `basket: Some("")`), but
-///   `bsv-sdk 0.8.0` (`src/wallet/serializer/list_actions.rs:226`) turns an
-///   empty basket string (`""`) into `None` on binary wire deserialization.
-const KNOWN_LISTACTIONS_DIVERGENCES: &[&str] = &[
-    "wallet.brc100.listactions.14: actions[0].labels",
-    "wallet.brc100.listactions.17: binary wire boundary mismatch:",
-];
+const KNOWN_LISTACTIONS_DIVERGENCES: &[&str] = &["wallet.brc100.listactions.14: actions[0].labels"];
 
 #[tokio::test]
 async fn listactions_conformance() {
